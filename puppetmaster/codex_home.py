@@ -205,7 +205,11 @@ def _string_end(text: str, start: int) -> int:
             break
     i = start + len(delimiter)
     while i < len(text):
+        if text[i] == "\n" and len(delimiter) == 1:
+            break
         if delimiter[0] == '"' and text[i] == "\\":
+            if len(delimiter) == 1 and text.startswith("\n", i + 1):
+                break
             i += 2
         elif text.startswith(delimiter, i):
             i += len(delimiter)
@@ -214,8 +218,6 @@ def _string_end(text: str, start: int) -> int:
             while len(delimiter) == 3 and extra < 2 and text.startswith(delimiter[0], i):
                 i, extra = i + 1, extra + 1
             return i
-        elif text[i] == "\n" and len(delimiter) == 1:
-            break
         else:
             i += 1
     return -1
@@ -316,6 +318,9 @@ def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
             if value is not None and value.startswith("{"):
                 pending.extend((path + keys, inner) for keys, inner in _inline_items(value))
             if path[:len(want)] != want:
+                continue
+            if path == want and value is not None and not value.startswith("{"):
+                # A value that is not a table: the text does not define the table here.
                 continue
             found = {} if found is None else found
             if len(path) == len(want) + 1 and value is not None:

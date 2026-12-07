@@ -229,6 +229,9 @@ _NOT_THE_CODEX_TABLE = (
     "note = \'\'\'\nmcp_servers.puppetmaster.command = 1\n\'\'\'\n",
     '[mcp_servers.puppetmaster_2]\ncommand = "py"\n',
     '[mcp_servers.other]\npuppetmaster = "py"\n',
+    '[mcp_servers]\npuppetmaster = "py"\n',
+    'mcp_servers.puppetmaster = ["py"]\n',
+    'mcp_servers = { puppetmaster = 1 }\n',
     'text = "[mcp_servers.puppetmaster]"\n',
 )
 
@@ -259,6 +262,7 @@ class CodexTableFormTests(unittest.TestCase):
             ('["""-m""", "a\\tb", "c]", 1, "late"]', ["-m", "a\tb", "c]"]),
             ('[\r\n  "-m",\r\n  "x",\r\n]', ["-m", "x"]),
             ('["-m\n", "x"]', []),
+            ('["-m\\\n", "x"]', []),
             ("[]", []),
             ('"-m"', []),
             ("", []),
