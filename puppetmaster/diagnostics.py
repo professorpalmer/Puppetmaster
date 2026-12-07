@@ -448,13 +448,18 @@ def _codex_mcp_registered() -> bool:
     return _codex_mcp_keys(os.environ) is not None
 
 
-def _claude_mcp_registered() -> bool:
+def _json_mcp_registered(path: Path) -> bool:
+    """True when the JSON host file has a Puppetmaster entry in ``mcpServers``."""
     try:
-        data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8-sig"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return False
     servers = data.get("mcpServers") if isinstance(data, dict) else None
     return isinstance(servers, dict) and "puppetmaster" in servers
+
+
+def _claude_mcp_registered() -> bool:
+    return _json_mcp_registered(Path.home() / ".claude.json")
 
 
 def _agent_rules_check(root: Path) -> Check:
@@ -495,7 +500,7 @@ def _agent_rules_check(root: Path) -> Check:
     if rule_present_paths:
         rel = ", ".join(_home_relative(p) for p in rule_present_paths[:2])
         return Check("agent-rules", "ok", f"agent rule present ({rel})")
-    cursor_mcp = (root / ".cursor" / "mcp.json").is_file() or (Path.home() / ".cursor" / "mcp.json").is_file()
+    cursor_mcp = any(_json_mcp_registered(base / ".cursor" / "mcp.json") for base in (root, Path.home()))
     if not (cursor_mcp or _codex_mcp_registered() or _claude_mcp_registered()):
         return Check(
             "agent-rules",

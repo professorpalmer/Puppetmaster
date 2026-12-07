@@ -2508,7 +2508,7 @@ def _read_json_object(path: Path) -> dict:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise json.JSONDecodeError(f"the file cannot be read as UTF-8 text ({exc})", "", 0) from exc
-    if not text.strip():
+    if not text.strip(" \t\r\n"):
         return {}
     loaded = json.loads(text)
     if not isinstance(loaded, dict):

@@ -158,21 +158,25 @@ def _owned_command(node: object) -> bool:
     return isinstance(command, str) and any(marker in command for marker in _OWNED_MARKERS)
 
 
+def _entry_list(value: object) -> list:
+    """The hook entries of one event. A value that is not a list is one entry."""
+    return value if isinstance(value, list) else [] if value is None else [value]
+
+
 def _user_entries(entries: object) -> list:
     """The hook entries of one event without the commands that we wrote.
 
     An entry is a command (Cursor, Hermes) or a group with a ``hooks`` list of
-    commands (Claude Code, Codex). A group keeps the commands of the user. A
-    value that is not a list is one entry.
+    commands (Claude Code, Codex). A group keeps the commands of the user.
     """
     kept = []
-    for entry in entries if isinstance(entries, list) else [] if entries is None else [entries]:
+    for entry in _entry_list(entries):
         if _owned_command(entry):
             continue
         inner = entry.get("hooks") if isinstance(entry, dict) else None
         if isinstance(inner, list) and any(_owned_command(hook) for hook in inner):
             inner = [hook for hook in inner if not _owned_command(hook)]
-            if not inner:
+            if not inner and "command" not in entry:
                 continue
             entry = {**entry, "hooks": inner}
         kept.append(entry)
@@ -324,15 +328,15 @@ def strip_hook_maps(existing: dict) -> tuple[dict, bool]:
     """Remove Puppetmaster hook entries from ``existing['hooks']``.
 
     Returns ``(stripped, changed)``. User-authored hooks are preserved, and so
-    is an event that holds no entry of ours (an empty list, a value that is not
-    a list).
+    is an event that holds no entry of ours (an empty list, a value of the user
+    that is not a list).
     """
     merged = dict(existing) if isinstance(existing, dict) else {}
     hooks = dict(merged["hooks"]) if isinstance(merged.get("hooks"), dict) else {}
     changed = False
     for event, entries in list(hooks.items()):
-        prior = _user_entries(entries) if isinstance(entries, list) else entries
-        if prior == entries:
+        prior = _user_entries(entries)
+        if prior == _entry_list(entries):
             continue
         changed = True
         if prior:
@@ -380,7 +384,7 @@ def _load_hook_file(path: Path) -> dict:
         return {}
     try:
         text = path.read_text(encoding="utf-8-sig")
-        data = json.loads(text) if text.strip() else {}
+        data = json.loads(text) if text.strip(" \t\r\n") else {}
     except (OSError, ValueError) as exc:
         raise ValueError(f"it is not valid JSON ({exc})") from exc
     if not isinstance(data, dict):
@@ -519,8 +523,8 @@ def strip_hermes_hooks(existing_hooks: object) -> tuple[dict, bool]:
     merged = dict(existing_hooks) if isinstance(existing_hooks, dict) else {}
     changed = False
     for event, entries in list(merged.items()):
-        prior = _user_entries(entries) if isinstance(entries, list) else entries
-        if prior == entries:
+        prior = _user_entries(entries)
+        if prior == _entry_list(entries):
             continue
         changed = True
         if prior:

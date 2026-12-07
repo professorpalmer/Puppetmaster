@@ -184,8 +184,20 @@ class AgentRulesHostTests(unittest.TestCase):
 
         self.assertEqual(self._status(write), "warn")
 
+    def test_cursor_entry_is_a_registered_host(self) -> None:
+        def write(home: Path) -> None:
+            (home / ".cursor").mkdir()
+            (home / ".cursor" / "mcp.json").write_text(
+                '{"mcpServers": {"puppetmaster": {"command": "python"}}}', encoding="utf-8")
+
+        self.assertEqual(self._status(write), "warn")
+
     def test_other_servers_are_not_a_registered_host(self) -> None:
         def write(home: Path) -> None:
+            (home / ".cursor").mkdir()
+            (home / ".cursor" / "mcp.json").write_text('{"mcpServers": {"other": {}}}', encoding="utf-8")
+            (home.parent / "proj" / ".cursor").mkdir()
+            (home.parent / "proj" / ".cursor" / "mcp.json").write_text("[]", encoding="utf-8")
             (home / ".codex").mkdir()
             (home / ".codex" / "config.toml").write_text('[mcp_servers.other]\ncommand = "x"\n', encoding="utf-8")
             (home / ".claude.json").write_text('{"mcpServers": {"other": {}}}', encoding="utf-8")
@@ -231,6 +243,10 @@ class CodexTableFormTests(unittest.TestCase):
     def test_a_key_that_ends_with_a_dot_is_not_a_key(self) -> None:
         self.assertIsNone(table_keys("mcp_servers.puppetmaster.= 1\n", _CODEX_TABLE))
 
+    def test_the_first_value_wins_in_an_inline_table(self) -> None:
+        text = 'mcp_servers = { puppetmaster = { x = 1, x = 2 } }\n'
+        self.assertEqual(table_keys(text, _CODEX_TABLE), {"x": "1"})
+
     def test_an_inline_table_of_more_than_one_line(self) -> None:
         text = '[mcp_servers]\npuppetmaster = { command = "py", args = ["-m",\n"b"] }\nnext = 1\n'
         self.assertEqual(table_keys(text, _CODEX_TABLE), {"command": '"py"', "args": '["-m",\n"b"]'})
@@ -241,6 +257,8 @@ class CodexTableFormTests(unittest.TestCase):
             ("[ '-m' , 'x' ]", ["-m", "x"]),
             ('[ # note\n  "-m", # two\n  "x",\n]', ["-m", "x"]),
             ('["""-m""", "a\\tb", "c]", 1, "late"]', ["-m", "a\tb", "c]"]),
+            ('[\r\n  "-m",\r\n  "x",\r\n]', ["-m", "x"]),
+            ('["-m\n", "x"]', []),
             ("[]", []),
             ('"-m"', []),
             ("", []),
@@ -455,6 +473,19 @@ class OtherEncodingAndEmptyFileTests(unittest.TestCase):
             self.assertEqual(install_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "error")
             self.assertEqual(settings.read_bytes(), _UTF16)
 
+    def test_a_file_of_other_blank_characters_is_not_changed(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mcp = root / "mcp.json"
+            mcp.write_text("\u00a0\n", encoding="utf-8")
+            result = install_cursor_mcp(target_path=mcp, python_executable=sys.executable, skip_handshake=True)
+            self.assertEqual(result.status, "error")
+            settings = root / ".claude" / "settings.json"
+            settings.parent.mkdir()
+            settings.write_text("\u00a0\n", encoding="utf-8")
+            self.assertEqual(install_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "error")
+            self.assertEqual(settings.read_text(encoding="utf-8"), "\u00a0\n")
+
     def test_an_install_on_a_path_that_is_a_folder_is_an_error(self) -> None:
         with TemporaryDirectory() as tmp:
             mcp = Path(tmp) / "mcp.json"
@@ -499,6 +530,18 @@ class EventWithNoEntryOfOursTests(unittest.TestCase):
             self.assertEqual(
                 strip_hermes_hooks({"mine": value, "ours": [{"command": _claim_command("/py")}]}),
                 ({"mine": value}, True), value)
+
+    def test_a_removal_takes_our_entry_that_is_not_in_a_list(self) -> None:
+        ours = {"command": _claim_command("/py")}
+        group = {"matcher": "Bash", "hooks": [ours]}
+        self.assertEqual(strip_hook_maps({"x": 1, "hooks": {"Stop": group}}), ({"x": 1}, True))
+        self.assertEqual(strip_hermes_hooks({"mine": [], "ours": ours}), ({"mine": []}, True))
+
+    def test_a_group_with_its_own_command_stays(self) -> None:
+        ours = {"command": _claim_command("/py")}
+        group = {"command": "echo MINE", "hooks": [ours]}
+        merged, _ = merge_hook_maps({"hooks": {"Stop": [group]}}, {"Stop": [ours]})
+        self.assertEqual(merged["hooks"]["Stop"], [{"command": "echo MINE", "hooks": []}, ours])
 
     def test_a_removal_with_hooks_that_are_not_an_object(self) -> None:
         for hooks in (["x"], "x", None):

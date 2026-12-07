@@ -197,8 +197,8 @@ def _key_path(text: str) -> Tuple[list, str]:
 
 
 def _string_end(text: str, start: int) -> int:
-    """The index after the TOML string that starts at ``text[start]``, or the length of
-    the text when the string does not end.
+    """The index after the TOML string that starts at ``text[start]``, or -1 when the
+    string does not end. A string with one quote ends on its line.
     """
     for delimiter in ('"""', "'''", '"', "'"):
         if text.startswith(delimiter, start):
@@ -214,9 +214,11 @@ def _string_end(text: str, start: int) -> int:
             while len(delimiter) == 3 and extra < 2 and text.startswith(delimiter[0], i):
                 i, extra = i + 1, extra + 1
             return i
+        elif text[i] == "\n" and len(delimiter) == 1:
+            break
         else:
             i += 1
-    return len(text)
+    return -1
 
 
 def _line_end(text: str, start: int) -> int:
@@ -232,6 +234,8 @@ def _inline_items(value: str) -> list:
         ch = value[i]
         if ch in "\"'":
             i = _string_end(value, i)
+            if i == -1:
+                break
             continue
         if ch == "#":
             i = _line_end(value, i)
@@ -259,12 +263,14 @@ def array_strings(value: str) -> list:
     i = 1 if value.startswith("[") else len(value)
     while i < len(value):
         ch = value[i]
-        if ch in " \t\n,":
+        if ch in " \t\r\n,":
             i += 1
         elif ch == "#":
             i = _line_end(value, i)
         elif ch in "\"'":
             end = _string_end(value, i)
+            if end == -1:
+                break
             items.append(_toml_string(value[i:end]))
             i = end
         else:
@@ -306,7 +312,7 @@ def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
             if keys and rest.startswith("="):
                 pending.append((header + keys, rest[1:].strip(" \t")))
         while pending:
-            path, value = pending.pop()
+            path, value = pending.pop(0)
             if value is not None and value.startswith("{"):
                 pending.extend((path + keys, inner) for keys, inner in _inline_items(value))
             if path[:len(want)] != want:
