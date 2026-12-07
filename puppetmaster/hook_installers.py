@@ -52,7 +52,7 @@ from puppetmaster.child_python import host_module_args, is_legacy_host_args
 
 _GATE_MARKER = "puppetmaster invocation-gate"
 # A path of only these characters needs no quotes in a POSIX shell, cmd.exe or PowerShell.
-_SHELL_PLAIN = re.compile(r"[A-Za-z0-9_@%+=:,./~-]+\Z")
+_SHELL_PLAIN = re.compile(r"[A-Za-z0-9_@%+:,./~-]+\Z")
 _QUOTED_WORD = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _CLAIM_MARKER = "puppetmaster.claim_hook"
 _OWNED_MARKERS = (_GATE_MARKER, _CLAIM_MARKER)
@@ -102,8 +102,9 @@ def _shell_safe_executable(exe: str) -> str:
     separators everywhere this command runs. Double quotes protect a space
     (``Program Files``-style paths) and each other character that a shell
     reads (``&``, ``(``, ``;``, a tab). The three characters that a POSIX
-    shell reads inside double quotes get a backslash. A ``~`` stays as it
-    is, so the shell expands a path that starts with it, as before.
+    shell reads inside double quotes get a backslash. A ``=`` gets quotes: a
+    shell reads a first word ``NAME=value`` as an assignment. A path with no
+    such character stays bare, and a shell expands a ``~`` at its start.
     """
     safe = exe.replace("\\", "/")
     if _SHELL_PLAIN.match(safe):
@@ -161,10 +162,11 @@ def _user_entries(entries: object) -> list:
     """The hook entries of one event without the commands that we wrote.
 
     An entry is a command (Cursor, Hermes) or a group with a ``hooks`` list of
-    commands (Claude Code, Codex). A group keeps the commands of the user.
+    commands (Claude Code, Codex). A group keeps the commands of the user. A
+    value that is not a list is one entry.
     """
     kept = []
-    for entry in entries if isinstance(entries, list) else []:
+    for entry in entries if isinstance(entries, list) else [] if entries is None else [entries]:
         if _owned_command(entry):
             continue
         inner = entry.get("hooks") if isinstance(entry, dict) else None
@@ -321,27 +323,29 @@ def merge_hook_maps(existing: dict, ours: dict) -> tuple[dict, bool]:
 def strip_hook_maps(existing: dict) -> tuple[dict, bool]:
     """Remove Puppetmaster hook entries from ``existing['hooks']``.
 
-    Returns ``(stripped, changed)``. User-authored hooks are preserved.
+    Returns ``(stripped, changed)``. User-authored hooks are preserved, and so
+    is an event that holds no entry of ours (an empty list, a value that is not
+    a list).
     """
     merged = dict(existing) if isinstance(existing, dict) else {}
-    hooks = dict(merged.get("hooks") or {})
+    hooks = dict(merged["hooks"]) if isinstance(merged.get("hooks"), dict) else {}
     changed = False
     for event, entries in list(hooks.items()):
-        prior = _user_entries(entries)
-        if prior != (entries or []):
-            changed = True
+        prior = _user_entries(entries) if isinstance(entries, list) else entries
+        if prior == entries:
+            continue
+        changed = True
         if prior:
             hooks[event] = prior
-        elif event in hooks:
+        else:
             del hooks[event]
+    if not changed:
+        return merged, False
     if hooks:
         merged["hooks"] = hooks
-    elif "hooks" in merged:
+    else:
         del merged["hooks"]
-        changed = True
-    if json.dumps(existing or {}, sort_keys=True) != json.dumps(merged, sort_keys=True):
-        changed = True
-    return merged, changed
+    return merged, True
 
 
 def _hooks_file_is_empty(data: dict) -> bool:
@@ -375,7 +379,8 @@ def _load_hook_file(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        text = path.read_text(encoding="utf-8-sig")
+        data = json.loads(text) if text.strip() else {}
     except (OSError, ValueError) as exc:
         raise ValueError(f"it is not valid JSON ({exc})") from exc
     if not isinstance(data, dict):
@@ -514,11 +519,10 @@ def strip_hermes_hooks(existing_hooks: object) -> tuple[dict, bool]:
     merged = dict(existing_hooks) if isinstance(existing_hooks, dict) else {}
     changed = False
     for event, entries in list(merged.items()):
-        if not isinstance(entries, list):
+        prior = _user_entries(entries) if isinstance(entries, list) else entries
+        if prior == entries:
             continue
-        prior = _user_entries(entries)
-        if prior != entries:
-            changed = True
+        changed = True
         if prior:
             merged[event] = prior
         else:

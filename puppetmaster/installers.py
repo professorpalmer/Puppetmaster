@@ -2498,12 +2498,18 @@ def build_pi_mcp_entry(python_executable: str, *, prior: Optional[Mapping] = Non
 def _read_json_object(path: Path) -> dict:
     """The JSON object in a config file that an installer writes again.
 
-    A file that holds other JSON raises ``JSONDecodeError`` as a file with
-    bad JSON does: a write would lose the content of the user.
+    A file that holds other JSON, or that cannot be read as UTF-8 text, raises
+    ``JSONDecodeError`` as a file with bad JSON does: a write would lose the
+    content of the user. An empty file is a missing file.
     """
     if not path.exists():
         return {}
-    text = path.read_text(encoding="utf-8-sig")
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise json.JSONDecodeError(f"the file cannot be read as UTF-8 text ({exc})", "", 0) from exc
+    if not text.strip():
+        return {}
     loaded = json.loads(text)
     if not isinstance(loaded, dict):
         raise json.JSONDecodeError("the top-level value is not an object", text, 0)

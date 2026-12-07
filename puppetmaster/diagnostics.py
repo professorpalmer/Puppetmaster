@@ -490,7 +490,7 @@ def _agent_rules_check(root: Path) -> Check:
             text = path.read_text(encoding="utf-8")
             if "puppetmaster:rules:begin" in text or "puppetmaster_route_task" in text:
                 rule_present_paths.append(path)
-        except OSError:
+        except (OSError, ValueError):
             continue
     if rule_present_paths:
         rel = ", ".join(_home_relative(p) for p in rule_present_paths[:2])
@@ -594,6 +594,7 @@ def _legacy_mcp_entries(
 ) -> list[tuple[str, str]]:
     """``(file, fix command)`` for each Puppetmaster MCP entry in the old ``-m`` form."""
     from puppetmaster.child_python import is_legacy_host_args
+    from puppetmaster.codex_home import array_strings
     from puppetmaster.installers import (
         _codex_config_path,
         hermes_config_path,
@@ -630,8 +631,8 @@ def _legacy_mcp_entries(
         entry = servers.get("puppetmaster") if isinstance(servers, dict) else None
         if isinstance(entry, dict) and is_legacy_host_args(entry.get("args") or []):
             found.append((str(hermes), "puppetmaster install-hermes-mcp"))
-    codex_args = (_codex_mcp_keys(env) or {}).get("args", "")
-    if re.match(r"""\[\s*(["'])-m\1\s*,\s*["']""", codex_args):
+    codex_args = array_strings((_codex_mcp_keys(env) or {}).get("args", ""))
+    if is_legacy_host_args(codex_args):
         found.append((str(_codex_config_path(env)), "puppetmaster install-codex-mcp"))
     return found
 

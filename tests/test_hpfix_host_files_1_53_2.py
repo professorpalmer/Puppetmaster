@@ -13,6 +13,15 @@ Second audit round:
 - ``CODEX_HOME`` with ``~`` gives the same rules file that the installer writes.
 - A hook of the user in a group that also holds our command stays.
 - A hook file whose ``hooks`` are in another form is not changed.
+
+Third audit round:
+
+- A TOML statement is read whole: a string with three quotes in an inline
+  table, a comment in an array and a value of more than one line.
+- A host file that is not UTF-8 text gives an error result or is not read. An
+  empty host file is a missing file.
+- A removal keeps an event that holds no entry of ours. A merge keeps an
+  event value that is not a list as one entry.
 """
 
 from __future__ import annotations
@@ -34,7 +43,7 @@ if _HERMETIC_DIR not in sys.path:
 import hermetic_env  # noqa: F401,E402
 
 from puppetmaster.child_python import PACKAGE_ROOT  # noqa: E402
-from puppetmaster.codex_home import table_keys  # noqa: E402
+from puppetmaster.codex_home import array_strings, table_keys  # noqa: E402
 from puppetmaster.diagnostics import _agent_rules_check, _host_command_cwd_check  # noqa: E402
 from puppetmaster.hook_installers import (  # noqa: E402
     _claim_command,
@@ -42,9 +51,11 @@ from puppetmaster.hook_installers import (  # noqa: E402
     executable_from_hook_command,
     install_hooks,
     merge_hermes_hooks,
+    merge_hook_maps,
     owned_legacy_hook_files,
     render_claude_hooks,
     strip_hermes_hooks,
+    strip_hook_maps,
     uninstall_hooks,
 )
 from puppetmaster.installers import (  # noqa: E402
@@ -112,6 +123,10 @@ _SHELL_NAMES = ("Program Files", "R&D(1);x", "a$HOME`b", 'q"q', "tab\there", "en
 
 
 class HookInterpreterQuoteTests(unittest.TestCase):
+    def test_a_first_word_that_a_shell_reads_as_an_assignment_has_quotes(self) -> None:
+        self.assertEqual(_shell_safe_executable("a=b/python"), '"a=b/python"')
+        self.assertEqual(executable_from_hook_command(_claim_command("a=b/python")), "a=b/python")
+
     def test_a_plain_path_has_no_quotes(self) -> None:
         for exe in ("/usr/local/bin/python3", "C:/Py312/python.exe", "/opt/py-3.12_x/bin/python"):
             self.assertEqual(_shell_safe_executable(exe), exe)
@@ -189,6 +204,10 @@ _CODEX_FORMS = (
     '[mcp_servers]\npuppetmaster.command = "py"\n',
     '[mcp_servers]\npuppetmaster = { command = "py" }\n',
     'mcp_servers = { puppetmaster = { command = "py" } }\n',
+    '[mcp_servers.puppetmaster]\r\ncommand = "py"\r\n',
+    '[mcp_servers]\npuppetmaster = { note = """x "y, z" w""", command = "py" }\n',
+    "[mcp_servers]\npuppetmaster = { note = \'\'\'it\'s, ok\'\'\', command = \"py\" }\n",
+    '[mcp_servers]\npuppetmaster = { # note\n  command = "py",\n}\n',
     _BOM + '[mcp_servers.puppetmaster]\ncommand = "py"\n',
 )
 _NOT_THE_CODEX_TABLE = (
@@ -205,7 +224,29 @@ _NOT_THE_CODEX_TABLE = (
 class CodexTableFormTests(unittest.TestCase):
     def test_each_form_gives_the_keys(self) -> None:
         for text in _CODEX_FORMS:
-            self.assertEqual(table_keys(text.lstrip(_BOM), _CODEX_TABLE), {"command": '"py"'}, text)
+            keys = table_keys(text.lstrip(_BOM), _CODEX_TABLE)
+            self.assertEqual(keys.get("command"), '"py"', text)
+            self.assertLessEqual(set(keys), {"command", "note"}, text)
+
+    def test_a_key_that_ends_with_a_dot_is_not_a_key(self) -> None:
+        self.assertIsNone(table_keys("mcp_servers.puppetmaster.= 1\n", _CODEX_TABLE))
+
+    def test_an_inline_table_of_more_than_one_line(self) -> None:
+        text = '[mcp_servers]\npuppetmaster = { command = "py", args = ["-m",\n"b"] }\nnext = 1\n'
+        self.assertEqual(table_keys(text, _CODEX_TABLE), {"command": '"py"', "args": '["-m",\n"b"]'})
+
+    def test_the_strings_of_an_array(self) -> None:
+        cases = (
+            ('["-m", "x"]', ["-m", "x"]),
+            ("[ '-m' , 'x' ]", ["-m", "x"]),
+            ('[ # note\n  "-m", # two\n  "x",\n]', ["-m", "x"]),
+            ('["""-m""", "a\\tb", "c]", 1, "late"]', ["-m", "a\tb", "c]"]),
+            ("[]", []),
+            ('"-m"', []),
+            ("", []),
+        )
+        for value, expected in cases:
+            self.assertEqual(array_strings(value), expected, value)
 
     def test_other_text_is_not_the_table(self) -> None:
         for text in _NOT_THE_CODEX_TABLE:
@@ -224,6 +265,7 @@ class CodexTableFormTests(unittest.TestCase):
         text = '[mcp_servers.puppetmaster]\nargs = [\n  "-c",\n]\nnote = """\nargs = 1\n"""\ncommand = "py"\n'
         self.assertEqual(table_keys(text, _CODEX_TABLE), {
             "args": '[\n  "-c",\n]', "note": '"""\nargs = 1\n"""', "command": '"py"'})
+        self.assertEqual(table_keys(text.replace("\n", "\r\n"), _CODEX_TABLE)["command"], '"py"')
 
     def test_doctor_counts_each_form_as_a_host(self) -> None:
         status = AgentRulesHostTests()._status
@@ -247,6 +289,7 @@ class CodexTableFormTests(unittest.TestCase):
             '[mcp_servers]\npuppetmaster = { command = "/py", args = ["-m", "puppetmaster.mcp_server"] }\n',
             _BOM + '[mcp_servers.puppetmaster]\nargs = ["-m", "puppetmaster.mcp_server"]\n',
             '[mcp_servers.puppetmaster]\nargs = [\n  "-m",\n  "puppetmaster.mcp_server",\n]\ncommand = "/py"\n',
+            '[mcp_servers.puppetmaster]\nargs = [ # note\n  "-m", "puppetmaster.mcp_server" ]\n',
         )
         quiet = (
             '[mcp_servers.puppetmaster]\nargs = ["-c", "code", "-m"]\n',
@@ -392,6 +435,94 @@ class HooksInAnotherFormTests(unittest.TestCase):
             path.parent.mkdir()
             path.write_text('{"hooks": {"Stop": null, "Other": []}}', encoding="utf-8")
             self.assertEqual(install_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "installed")
+
+
+_UTF16 = '{"mcpServers": {"KEEPME": {}}, "hooks": {}}'.encode("utf-16")
+
+
+class OtherEncodingAndEmptyFileTests(unittest.TestCase):
+    def test_an_install_does_not_change_a_file_that_is_not_utf8(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mcp = root / "mcp.json"
+            mcp.write_bytes(_UTF16)
+            result = install_cursor_mcp(target_path=mcp, python_executable=sys.executable, skip_handshake=True)
+            self.assertEqual(result.status, "error")
+            self.assertEqual(mcp.read_bytes(), _UTF16)
+            settings = root / ".claude" / "settings.json"
+            settings.parent.mkdir()
+            settings.write_bytes(_UTF16)
+            self.assertEqual(install_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "error")
+            self.assertEqual(settings.read_bytes(), _UTF16)
+
+    def test_an_install_on_a_path_that_is_a_folder_is_an_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            mcp = Path(tmp) / "mcp.json"
+            mcp.mkdir()
+            result = install_cursor_mcp(target_path=mcp, python_executable=sys.executable, skip_handshake=True)
+            self.assertEqual(result.status, "error")
+            self.assertTrue(mcp.is_dir())
+
+    def test_doctor_goes_to_the_next_rules_file(self) -> None:
+        def write(home: Path) -> None:
+            (home.parent / "proj" / "AGENTS.md").write_bytes("puppetmaster_route_task".encode("utf-16"))
+            (home / ".claude").mkdir()
+            (home / ".claude" / "CLAUDE.md").write_text("puppetmaster_route_task\n", encoding="utf-8")
+
+        self.assertEqual(AgentRulesHostTests()._status(write), "ok")
+
+    def test_an_empty_file_is_a_missing_file(self) -> None:
+        for text in ("", " \n"):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                mcp = root / "mcp.json"
+                mcp.write_text(text, encoding="utf-8")
+                result = install_cursor_mcp(target_path=mcp, python_executable=sys.executable, skip_handshake=True)
+                self.assertNotEqual(result.status, "error", result)
+                self.assertIn("puppetmaster", json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"])
+                settings = root / ".claude" / "settings.json"
+                settings.parent.mkdir()
+                settings.write_text(text, encoding="utf-8")
+                self.assertEqual(install_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "installed")
+
+
+class EventWithNoEntryOfOursTests(unittest.TestCase):
+    def test_a_removal_keeps_it(self) -> None:
+        ours = render_claude_hooks(sys.executable)
+        event = next(iter(ours))
+        for value in ([], {"command": "echo MINE"}, "text", None):
+            data = {"x": 1, "hooks": {"Mine": value}}
+            self.assertEqual(strip_hook_maps(data), (data, False), value)
+            self.assertEqual(strip_hermes_hooks({"mine": value}), ({"mine": value}, False), value)
+            both = {"x": 1, "hooks": {"Mine": value, event: list(ours[event])}}
+            self.assertEqual(strip_hook_maps(both), (data, True), value)
+            self.assertEqual(
+                strip_hermes_hooks({"mine": value, "ours": [{"command": _claim_command("/py")}]}),
+                ({"mine": value}, True), value)
+
+    def test_a_removal_with_hooks_that_are_not_an_object(self) -> None:
+        for hooks in (["x"], "x", None):
+            data = {"hooks": hooks}
+            self.assertEqual(strip_hook_maps(data), (data, False), hooks)
+
+    def test_a_file_with_no_hook_of_ours_is_not_written(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / ".claude" / "settings.json"
+            path.parent.mkdir()
+            text = '{"hooks": {"Stop": []}}'
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual(uninstall_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "unchanged")
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_a_merge_keeps_a_value_that_is_not_a_list(self) -> None:
+        ours = {"pre_llm_call": [{"command": _claim_command("/py")}]}
+        mine = {"command": "echo MINE"}
+        merged, changed = merge_hermes_hooks({"pre_llm_call": mine}, ours)
+        self.assertTrue(changed)
+        self.assertEqual(merged["pre_llm_call"], [mine] + ours["pre_llm_call"])
+        merged, changed = merge_hook_maps({"hooks": {"pre_llm_call": mine}}, ours)
+        self.assertEqual(merged["hooks"]["pre_llm_call"], [mine] + ours["pre_llm_call"])
 
 
 if __name__ == "__main__":

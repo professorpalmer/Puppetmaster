@@ -179,42 +179,96 @@ def _toml_string(text: str) -> str:
 
 
 def _key_path(text: str) -> Tuple[list, str]:
-    """The parts of the TOML key at the start of ``text`` (``a."b".c``), and the text after it."""
+    """The parts of the TOML key at the start of ``text`` (``a."b".c``), and the text after it.
+
+    A key that ends with a dot is not a key: the parts are empty.
+    """
     parts: list = []
+    rest = text
     while True:
-        key, rest = _split_key(text)
+        key, after = _split_key(rest)
         if key is None:
-            return parts, text
+            return ([], text) if parts else (parts, rest)
         parts.append(key)
-        rest = rest.lstrip(" \t")
+        rest = after.lstrip(" \t")
         if not rest.startswith("."):
             return parts, rest
-        text = rest[1:]
+        rest = rest[1:]
+
+
+def _string_end(text: str, start: int) -> int:
+    """The index after the TOML string that starts at ``text[start]``, or the length of
+    the text when the string does not end.
+    """
+    for delimiter in ('"""', "'''", '"', "'"):
+        if text.startswith(delimiter, start):
+            break
+    i = start + len(delimiter)
+    while i < len(text):
+        if delimiter[0] == '"' and text[i] == "\\":
+            i += 2
+        elif text.startswith(delimiter, i):
+            i += len(delimiter)
+            # The content of a multi-line string can end with one or two quote characters.
+            extra = 0
+            while len(delimiter) == 3 and extra < 2 and text.startswith(delimiter[0], i):
+                i, extra = i + 1, extra + 1
+            return i
+        else:
+            i += 1
+    return len(text)
+
+
+def _line_end(text: str, start: int) -> int:
+    end = text.find("\n", start)
+    return len(text) if end == -1 else end
 
 
 def _inline_items(value: str) -> list:
     """``(key path, value text)`` for each item of the inline table at the start of ``value``."""
     items = []
-    i, depth, start, n = 1, 1, 1, len(value)
-    while i < n and depth:
+    i, depth, start = 1, 1, 1
+    while i < len(value) and depth:
         ch = value[i]
-        if ch == '"':
-            i += 1
-            while i < n and value[i] != '"':
-                i += 2 if value[i] == "\\" else 1
-        elif ch == "'":
-            end = value.find("'", i + 1)
-            i = n if end == -1 else end
-        elif ch in "[{":
+        if ch in "\"'":
+            i = _string_end(value, i)
+            continue
+        if ch == "#":
+            i = _line_end(value, i)
+            if not value[start:i].split("#")[0].strip():
+                start = i
+            continue
+        if ch in "[{":
             depth += 1
         elif ch in "]}":
             depth -= 1
         if depth == 0 or (depth == 1 and ch == ","):
-            keys, rest = _key_path(value[start:i])
+            keys, rest = _key_path(value[start:i].lstrip(" \t\n"))
             if keys and rest.startswith("="):
-                items.append((keys, rest[1:].strip(" \t")))
+                items.append((keys, rest[1:].strip(" \t\n")))
             start = i + 1
         i += 1
+    return items
+
+
+def array_strings(value: str) -> list:
+    """The strings at the start of the TOML array in ``value``, up to its first item
+    that is not a string. A comment and a line end between the items do not count.
+    """
+    items: list = []
+    i = 1 if value.startswith("[") else len(value)
+    while i < len(value):
+        ch = value[i]
+        if ch in " \t\n,":
+            i += 1
+        elif ch == "#":
+            i = _line_end(value, i)
+        elif ch in "\"'":
+            end = _string_end(value, i)
+            items.append(_toml_string(value[i:end]))
+            i = end
+        else:
+            break
     return items
 
 
@@ -224,41 +278,42 @@ def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
 
     A table is read in each form that TOML has for it: a header (``[a.b]``,
     ``["a".b]``, ``[ a . b ]``), a key with dots (``a.b.c = 1`` at the top level,
-    ``b.c = 1`` under ``[a]``) and an inline table (``a = { b = { c = 1 } }``). A line
-    in a multi-line string is not a statement. A value of more than one line keeps
-    its lines. The first value of a key wins. A table below this one has no key here.
+    ``b.c = 1`` under ``[a]``) and an inline table (``a = { b = { c = 1 } }``). A
+    statement ends where no array, inline table or multi-line string is open, so a
+    line in a multi-line string is not a statement and a value keeps all its lines.
+    The first value of a key wins. A table below this one has no key here.
     """
     want = list(table)
     found: Optional[dict] = None
     depth = 0
     quote: Optional[str] = None
     header: list = []
-    open_key: Optional[str] = None
+    lines: list = []
     for line in text.split("\n"):
-        if (depth or quote is not None) and open_key is not None and found is not None:
-            found[open_key] += "\n" + line
-        if depth == 0 and quote is None:
-            open_key = None
-            stripped = line.strip(" \t")
-            pending: list = []
-            if stripped.startswith("["):
-                header, _ = _key_path(stripped.lstrip("["))
-                pending.append((header, None))
-            else:
-                keys, rest = _key_path(stripped)
-                if keys and rest.startswith("="):
-                    pending.append((header + keys, rest[1:].strip(" \t")))
-            while pending:
-                path, value = pending.pop()
-                if value is not None and value.startswith("{"):
-                    pending.extend((path + keys, inner) for keys, inner in _inline_items(value))
-                if path[:len(want)] != want:
-                    continue
-                found = {} if found is None else found
-                if len(path) == len(want) + 1 and value is not None and path[-1] not in found:
-                    found[path[-1]] = value
-                    open_key = path[-1]
+        line = line[:-1] if line.endswith("\r") else line
+        lines.append(line)
         depth, quote = _toml_scan(line, depth, quote)
+        if depth or quote is not None:
+            continue
+        statement = "\n".join(lines).strip(" \t")
+        lines = []
+        pending: list = []
+        if statement.startswith("["):
+            header, _ = _key_path(statement.lstrip("["))
+            pending.append((header, None))
+        else:
+            keys, rest = _key_path(statement)
+            if keys and rest.startswith("="):
+                pending.append((header + keys, rest[1:].strip(" \t")))
+        while pending:
+            path, value = pending.pop()
+            if value is not None and value.startswith("{"):
+                pending.extend((path + keys, inner) for keys, inner in _inline_items(value))
+            if path[:len(want)] != want:
+                continue
+            found = {} if found is None else found
+            if len(path) == len(want) + 1 and value is not None:
+                found.setdefault(path[-1], value)
     return found
 
 
