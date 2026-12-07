@@ -104,6 +104,8 @@ class OpenCodeGoNormalizeAndRouteTests(unittest.TestCase):
             ("qwen3.6-plus", go.ANTHROPIC_MESSAGES),
             ("gpt-5.6-luna", go.OPENAI_RESPONSES),
             ("opencode-go/gpt-5.6-luna", go.OPENAI_RESPONSES),
+            ("subq-savant-1.4-free", go.OPENAI_RESPONSES),
+            ("subquadratic/subq-savant-1.4", go.OPENAI_RESPONSES),
             ("", go.CHAT_COMPLETIONS),
         )
         for model, mode in cases:
