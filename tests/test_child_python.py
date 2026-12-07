@@ -163,6 +163,17 @@ class ChildStartTests(unittest.TestCase):
             self.assertEqual(Path(target), repo.resolve())
             self.assertEqual(Path(popen.call_args.kwargs["cwd"]), repo.resolve())
 
+    def test_codegraph_autosync_reports_a_lock_directory_failure(self) -> None:
+        from puppetmaster import codegraph
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(codegraph, "codegraph_available", return_value=True), \
+                    patch.object(codegraph, "codegraph_lock_path", side_effect=NotADirectoryError("lock dir")), \
+                    patch.object(codegraph.subprocess, "Popen") as popen:
+                result = codegraph._spawn_codegraph_autosync(tmp)
+            self.assertEqual(result["action"], "error")
+            popen.assert_not_called()
+
     def test_doctor_hook_interpreter_probe_ignores_workspace_modules(self) -> None:
         from puppetmaster.diagnostics import _probe_hook_interpreter
 

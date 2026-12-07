@@ -2035,14 +2035,15 @@ def _spawn_codegraph_autosync(cwd: Union[Path, str]) -> dict[str, Any]:
     cwd = Path(cwd).expanduser().resolve()
     if not codegraph_available():
         return {"ok": False, "action": "skipped", "reason": "codegraph unavailable"}
-    lock_path = codegraph_lock_path(cwd)
     try:
+        # codegraph_lock_path makes the lock directory, which can fail.
+        lock_path = codegraph_lock_path(cwd)
         lock = acquire_codegraph_lock(lock_path=lock_path)
     except CodegraphLockBusy:
         # An indexer is already running for this repo — the self-heal we'd
         # trigger is effectively already underway.
         return {"ok": True, "action": "skipped", "reason": "indexer already running"}
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:
         return {"ok": False, "action": "error", "reason": f"lock error: {exc}"}
     # We only acquired the lock to validate availability; the launched process
     # re-acquires and holds it for its lifetime.
