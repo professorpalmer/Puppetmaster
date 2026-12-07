@@ -13209,9 +13209,14 @@ class InstallerTests(unittest.TestCase):
     """
 
     def test_handshake_returns_tool_count_for_working_server(self):
+        from puppetmaster.child_python import PACKAGE_ROOT
         from puppetmaster.installers import handshake_mcp_server
 
-        result = handshake_mcp_server(timeout_seconds=15.0)
+        # The launch command does not put the cwd on the module path. A test run
+        # from a checkout with no installed package gives the path of the package.
+        path = os.pathsep.join(p for p in (PACKAGE_ROOT, os.environ.get("PYTHONPATH")) if p)
+        with patch.dict(os.environ, {"PYTHONPATH": path}):
+            result = handshake_mcp_server(timeout_seconds=15.0)
         self.assertTrue(result.ok, msg=f"handshake failed: {result.error}")
         self.assertGreater(
             result.tool_count,
