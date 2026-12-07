@@ -4,6 +4,15 @@
   JSON object: the content of the user stays.
 - A hook command quotes an interpreter path with a character that a shell reads.
 - ``doctor`` counts a Codex or Claude Code MCP entry as a registered host.
+
+Second audit round:
+
+- A host file that starts with a UTF-8 byte order mark is read.
+- The Codex MCP table is found in each TOML form, and a line in a string is not
+  a table.
+- ``CODEX_HOME`` with ``~`` gives the same rules file that the installer writes.
+- A hook of the user in a group that also holds our command stays.
+- A hook file whose ``hooks`` are in another form is not changed.
 """
 
 from __future__ import annotations
@@ -25,12 +34,18 @@ if _HERMETIC_DIR not in sys.path:
 import hermetic_env  # noqa: F401,E402
 
 from puppetmaster.child_python import PACKAGE_ROOT  # noqa: E402
-from puppetmaster.diagnostics import _agent_rules_check  # noqa: E402
+from puppetmaster.codex_home import table_keys  # noqa: E402
+from puppetmaster.diagnostics import _agent_rules_check, _host_command_cwd_check  # noqa: E402
 from puppetmaster.hook_installers import (  # noqa: E402
     _claim_command,
     _shell_safe_executable,
     executable_from_hook_command,
     install_hooks,
+    merge_hermes_hooks,
+    owned_legacy_hook_files,
+    render_claude_hooks,
+    strip_hermes_hooks,
+    uninstall_hooks,
 )
 from puppetmaster.installers import (  # noqa: E402
     bundled_pi_package_dir,
@@ -93,7 +108,7 @@ class InstallKeepsAFileItCannotMergeTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["env"], {"A": "1"})
 
 
-_SHELL_NAMES = ("Program Files", "R&D(1);x", "a$HOME`b", 'q"q', "tab\there")
+_SHELL_NAMES = ("Program Files", "R&D(1);x", "a$HOME`b", 'q"q', "tab\there", "end space ")
 
 
 class HookInterpreterQuoteTests(unittest.TestCase):
@@ -161,6 +176,222 @@ class AgentRulesHostTests(unittest.TestCase):
             (home / ".claude.json").write_text('{"mcpServers": {"other": {}}}', encoding="utf-8")
 
         self.assertEqual(self._status(write), "optional")
+
+
+_BOM = "\ufeff"
+_CODEX_TABLE = ("mcp_servers", "puppetmaster")
+_CODEX_FORMS = (
+    '[mcp_servers.puppetmaster]\ncommand = "py"\n',
+    '[mcp_servers."puppetmaster"]\ncommand = "py"\n',
+    "['mcp_servers'.puppetmaster]\ncommand = \"py\"\n",
+    '[ mcp_servers . puppetmaster ]\ncommand = "py"\n',
+    'mcp_servers.puppetmaster.command = "py"\n',
+    '[mcp_servers]\npuppetmaster.command = "py"\n',
+    '[mcp_servers]\npuppetmaster = { command = "py" }\n',
+    'mcp_servers = { puppetmaster = { command = "py" } }\n',
+    _BOM + '[mcp_servers.puppetmaster]\ncommand = "py"\n',
+)
+_NOT_THE_CODEX_TABLE = (
+    "",
+    '# [mcp_servers.puppetmaster]\n',
+    'note = """\n[mcp_servers.puppetmaster]\ncommand = "py"\n"""\n',
+    "note = \'\'\'\nmcp_servers.puppetmaster.command = 1\n\'\'\'\n",
+    '[mcp_servers.puppetmaster_2]\ncommand = "py"\n',
+    '[mcp_servers.other]\npuppetmaster = "py"\n',
+    'text = "[mcp_servers.puppetmaster]"\n',
+)
+
+
+class CodexTableFormTests(unittest.TestCase):
+    def test_each_form_gives_the_keys(self) -> None:
+        for text in _CODEX_FORMS:
+            self.assertEqual(table_keys(text.lstrip(_BOM), _CODEX_TABLE), {"command": '"py"'}, text)
+
+    def test_other_text_is_not_the_table(self) -> None:
+        for text in _NOT_THE_CODEX_TABLE:
+            self.assertIsNone(table_keys(text, _CODEX_TABLE), text)
+
+    def test_the_first_value_wins_and_a_lower_table_has_no_key(self) -> None:
+        text = (
+            '[mcp_servers.puppetmaster]\nargs = ["-c", "x"] # note\nenv = { A = "1" }\n'
+            '[mcp_servers.puppetmaster.tools]\nargs = ["-m"]\n'
+        )
+        keys = table_keys(text, _CODEX_TABLE)
+        self.assertEqual(sorted(keys), ["args", "env"])
+        self.assertTrue(keys["args"].startswith('["-c", "x"]'))
+
+    def test_a_value_of_more_than_one_line_keeps_its_lines(self) -> None:
+        text = '[mcp_servers.puppetmaster]\nargs = [\n  "-c",\n]\nnote = """\nargs = 1\n"""\ncommand = "py"\n'
+        self.assertEqual(table_keys(text, _CODEX_TABLE), {
+            "args": '[\n  "-c",\n]', "note": '"""\nargs = 1\n"""', "command": '"py"'})
+
+    def test_doctor_counts_each_form_as_a_host(self) -> None:
+        status = AgentRulesHostTests()._status
+        for text in _CODEX_FORMS:
+            def write(home: Path, text: str = text) -> None:
+                (home / ".codex").mkdir()
+                (home / ".codex" / "config.toml").write_text(text, encoding="utf-8")
+
+            self.assertEqual(status(write), "warn", text)
+        for text in _NOT_THE_CODEX_TABLE:
+            def write_other(home: Path, text: str = text) -> None:
+                (home / ".codex").mkdir()
+                (home / ".codex" / "config.toml").write_text(text, encoding="utf-8")
+
+            self.assertEqual(status(write_other), "optional", text)
+
+    def test_doctor_finds_an_old_entry_in_each_form(self) -> None:
+        old = (
+            '[mcp_servers."puppetmaster"]\ncommand = "/py"\nargs = ["-m", "puppetmaster.mcp_server"]\n',
+            "mcp_servers.puppetmaster.args = [ '-m', 'puppetmaster.mcp_server' ]\n",
+            '[mcp_servers]\npuppetmaster = { command = "/py", args = ["-m", "puppetmaster.mcp_server"] }\n',
+            _BOM + '[mcp_servers.puppetmaster]\nargs = ["-m", "puppetmaster.mcp_server"]\n',
+            '[mcp_servers.puppetmaster]\nargs = [\n  "-m",\n  "puppetmaster.mcp_server",\n]\ncommand = "/py"\n',
+        )
+        quiet = (
+            '[mcp_servers.puppetmaster]\nargs = ["-c", "code", "-m"]\n',
+            'note = """\n[mcp_servers.puppetmaster]\nargs = ["-m", "puppetmaster.mcp_server"]\n"""\n',
+            '[mcp_servers.other]\nargs = ["-m", "puppetmaster.mcp_server"]\n',
+        )
+        for texts, expected in ((old, "warn"), (quiet, "ok")):
+            for text in texts:
+                with TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "codex").mkdir()
+                    (root / "codex" / "config.toml").write_text(text, encoding="utf-8")
+                    env = {"CODEX_HOME": str(root / "codex"), "PI_CODING_AGENT_DIR": str(root / "pi"),
+                           "OMP_AGENT_DIR": str(root / "omp"), "HERMES_HOME": str(root / "hermes")}
+                    with patch.dict(os.environ, env):
+                        check = _host_command_cwd_check(root, home=root / "home", env=env)
+                    self.assertEqual(check.status, expected, (text, check.detail))
+
+
+class CodexHomeWithTildeTests(unittest.TestCase):
+    def test_doctor_reads_the_rules_file_that_the_installer_writes(self) -> None:
+        from puppetmaster.rules import _install_codex_global, codex_global_rules_path
+
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            root = Path(tmp) / "proj"
+            home.mkdir()
+            root.mkdir()
+            env = {"HOME": str(home), "USERPROFILE": str(home), "CODEX_HOME": "~/cx"}
+            with patch.dict(os.environ, env), patch.object(Path, "home", return_value=home):
+                self.assertEqual(codex_global_rules_path(), home / "cx" / "AGENTS.md")
+                (home / "cx").mkdir()
+                (home / "cx" / "config.toml").write_text('[mcp_servers.puppetmaster]\ncommand = "py"\n',
+                                                          encoding="utf-8")
+                self.assertEqual(_agent_rules_check(root).status, "warn")
+                _install_codex_global(dry_run=False, force=False)
+                self.assertTrue((home / "cx" / "AGENTS.md").is_file())
+                self.assertEqual(_agent_rules_check(root).status, "ok")
+
+
+class ByteOrderMarkTests(unittest.TestCase):
+    def test_mcp_install_keeps_the_other_servers(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mcp.json"
+            path.write_text(_BOM + '{"mcpServers": {"other": {"command": "x"}}}', encoding="utf-8")
+            result = install_cursor_mcp(target_path=path, python_executable=sys.executable, skip_handshake=True)
+            self.assertNotEqual(result.status, "error", result)
+            servers = json.loads(path.read_text(encoding="utf-8-sig"))["mcpServers"]
+            self.assertEqual(sorted(servers), ["other", "puppetmaster"])
+
+    def test_hook_install_and_removal_keep_the_settings(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / ".claude" / "settings.json"
+            path.parent.mkdir()
+            path.write_text(_BOM + '{"env": {"A": "1"}}', encoding="utf-8")
+            self.assertEqual(install_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "installed")
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            self.assertEqual(data["env"], {"A": "1"})
+            self.assertIn("hooks", data)
+            path.write_text(_BOM + json.dumps(data), encoding="utf-8")
+            self.assertEqual(uninstall_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "removed")
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8-sig")), {"env": {"A": "1"}})
+
+    def test_doctor_reads_such_host_files(self) -> None:
+        def claude(home: Path) -> None:
+            (home / ".claude.json").write_text(
+                _BOM + '{"mcpServers": {"puppetmaster": {"command": "python"}}}', encoding="utf-8")
+
+        self.assertEqual(AgentRulesHostTests()._status(claude), "warn")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / ".claude" / "settings.json"
+            path.parent.mkdir()
+            old = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/py -m puppetmaster.claim_hook"}]}]}}
+            path.write_text(_BOM + json.dumps(old), encoding="utf-8")
+            self.assertEqual(len(owned_legacy_hook_files(root, root / "home")), 1)
+
+
+def _commands(entries: list) -> list:
+    return [hook["command"] for entry in entries for hook in entry.get("hooks", [entry])]
+
+
+class UserHookInOurGroupTests(unittest.TestCase):
+    def test_install_and_removal_keep_the_hook_of_the_user(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / ".claude" / "settings.json"
+            install_hooks(cwd=root, targets=["claude"], python=sys.executable)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            event = next(iter(data["hooks"]))
+            mine = {"type": "command", "command": "echo MINE"}
+            data["hooks"][event][0]["hooks"].append(mine)
+            data["hooks"][event].append({"matcher": "Bash", "hooks": [dict(mine, command="echo ALONE")]})
+            ours = len(_commands(render_claude_hooks(sys.executable)[event]))
+            path.write_text(json.dumps(data), encoding="utf-8")
+
+            install_hooks(cwd=root, targets=["claude"], python=sys.executable)
+            after = _commands(json.loads(path.read_text(encoding="utf-8"))["hooks"][event])
+            self.assertEqual(after.count("echo MINE"), 1)
+            self.assertEqual(after.count("echo ALONE"), 1)
+            self.assertEqual(len(after), ours + 2)
+
+            self.assertEqual(uninstall_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "removed")
+            left = json.loads(path.read_text(encoding="utf-8"))["hooks"]
+            self.assertEqual(list(left), [event])
+            self.assertEqual(_commands(left[event]), ["echo MINE", "echo ALONE"])
+
+    def test_a_second_install_changes_nothing(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_hooks(cwd=root, targets=["claude", "cursor"], python=sys.executable)
+            again = install_hooks(cwd=root, targets=["claude", "cursor"], python=sys.executable)
+            self.assertEqual([outcome.status for outcome in again.outcomes], ["unchanged", "unchanged"])
+
+    def test_hermes_entries(self) -> None:
+        ours = {"pre_llm_call": [{"command": _claim_command("/py")}]}
+        existing = {"pre_llm_call": [{"command": "echo MINE"}, {"command": "/old -m puppetmaster.claim_hook"}]}
+        merged, changed = merge_hermes_hooks(existing, ours)
+        self.assertTrue(changed)
+        self.assertEqual(_commands(merged["pre_llm_call"]), ["echo MINE", _claim_command("/py")])
+        stripped, changed = strip_hermes_hooks(merged)
+        self.assertTrue(changed)
+        self.assertEqual(stripped, {"pre_llm_call": [{"command": "echo MINE"}]})
+
+
+class HooksInAnotherFormTests(unittest.TestCase):
+    def test_the_file_is_not_changed(self) -> None:
+        for hooks in ('["KEEPME"]', '{"Stop": {"KEEPME": 1}}', '"KEEPME"', '{"Stop": "KEEPME"}'):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / ".claude" / "settings.json"
+                path.parent.mkdir()
+                text = '{"hooks": %s}\n' % hooks
+                path.write_text(text, encoding="utf-8")
+                self.assertEqual(install_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "error", hooks)
+                self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_an_event_with_no_list_still_installs(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / ".claude" / "settings.json"
+            path.parent.mkdir()
+            path.write_text('{"hooks": {"Stop": null, "Other": []}}', encoding="utf-8")
+            self.assertEqual(install_hooks(cwd=root, targets=["claude"]).outcomes[0].status, "installed")
 
 
 if __name__ == "__main__":

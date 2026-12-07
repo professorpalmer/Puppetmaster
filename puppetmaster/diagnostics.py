@@ -432,19 +432,25 @@ def _home_relative(path: Path) -> str:
     return str(path)
 
 
-def _codex_mcp_registered() -> bool:
+def _codex_mcp_keys(env: Mapping[str, str]) -> Optional[dict]:
+    """The keys of the Puppetmaster MCP table in the Codex config, or None with no table."""
+    from puppetmaster.codex_home import table_keys
     from puppetmaster.installers import _codex_config_path
 
     try:
-        text = _codex_config_path(os.environ).read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return re.search(r"^\s*\[mcp_servers\.puppetmaster\]", text, re.M) is not None
+        text = _codex_config_path(env).read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return None
+    return table_keys(text, ("mcp_servers", "puppetmaster"))
+
+
+def _codex_mcp_registered() -> bool:
+    return _codex_mcp_keys(os.environ) is not None
 
 
 def _claude_mcp_registered() -> bool:
     try:
-        data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
+        data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return False
     servers = data.get("mcpServers") if isinstance(data, dict) else None
@@ -464,11 +470,13 @@ def _agent_rules_check(root: Path) -> Check:
     detected either (no MCP = no point in rules), and ``ok`` once any
     rule file is present at one of the canonical locations.
     """
+    from puppetmaster.rules import codex_global_rules_path
+
     candidate_paths = [
         root / ".cursor" / "rules" / "puppetmaster.mdc",
         root / "AGENTS.md",
         root / "CLAUDE.md",
-        Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "AGENTS.md",
+        codex_global_rules_path(),
         Path.home() / ".claude" / "CLAUDE.md",
     ]
     rule_present_paths: list[Path] = []
@@ -603,7 +611,7 @@ def _legacy_mcp_entries(
     found: list[tuple[str, str]] = []
     for path, fix in json_files:
         try:
-            data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            data = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
         except (OSError, ValueError):
             continue
         servers = data.get("mcpServers") if isinstance(data, dict) else None
@@ -622,16 +630,9 @@ def _legacy_mcp_entries(
         entry = servers.get("puppetmaster") if isinstance(servers, dict) else None
         if isinstance(entry, dict) and is_legacy_host_args(entry.get("args") or []):
             found.append((str(hermes), "puppetmaster install-hermes-mcp"))
-    codex = _codex_config_path(env)
-    if codex.is_file():
-        try:
-            text = codex.read_text(encoding="utf-8")
-        except OSError:
-            text = ""
-        table = re.search(r"^\s*\[mcp_servers\.puppetmaster\]\s*$(.*?)(?=^\s*\[|\Z)", text, re.M | re.S)
-        args = re.search(r'^\s*args\s*=\s*\[\s*"-m"', table.group(1), re.M) if table else None
-        if args:
-            found.append((str(codex), "puppetmaster install-codex-mcp"))
+    codex_args = (_codex_mcp_keys(env) or {}).get("args", "")
+    if re.match(r"""\[\s*(["'])-m\1\s*,\s*["']""", codex_args):
+        found.append((str(_codex_config_path(env)), "puppetmaster install-codex-mcp"))
     return found
 
 

@@ -2503,7 +2503,7 @@ def _read_json_object(path: Path) -> dict:
     """
     if not path.exists():
         return {}
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     loaded = json.loads(text)
     if not isinstance(loaded, dict):
         raise json.JSONDecodeError("the top-level value is not an object", text, 0)

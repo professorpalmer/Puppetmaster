@@ -37,7 +37,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 from puppetmaster.interprocess_lock import InterProcessFileLock
 
@@ -176,6 +176,90 @@ def _toml_string(text: str) -> str:
         else:
             i += 1
     return ""
+
+
+def _key_path(text: str) -> Tuple[list, str]:
+    """The parts of the TOML key at the start of ``text`` (``a."b".c``), and the text after it."""
+    parts: list = []
+    while True:
+        key, rest = _split_key(text)
+        if key is None:
+            return parts, text
+        parts.append(key)
+        rest = rest.lstrip(" \t")
+        if not rest.startswith("."):
+            return parts, rest
+        text = rest[1:]
+
+
+def _inline_items(value: str) -> list:
+    """``(key path, value text)`` for each item of the inline table at the start of ``value``."""
+    items = []
+    i, depth, start, n = 1, 1, 1, len(value)
+    while i < n and depth:
+        ch = value[i]
+        if ch == '"':
+            i += 1
+            while i < n and value[i] != '"':
+                i += 2 if value[i] == "\\" else 1
+        elif ch == "'":
+            end = value.find("'", i + 1)
+            i = n if end == -1 else end
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        if depth == 0 or (depth == 1 and ch == ","):
+            keys, rest = _key_path(value[start:i])
+            if keys and rest.startswith("="):
+                items.append((keys, rest[1:].strip(" \t")))
+            start = i + 1
+        i += 1
+    return items
+
+
+def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
+    """The keys of one table of TOML text, each with the text of its value, or None when
+    the text does not define the table.
+
+    A table is read in each form that TOML has for it: a header (``[a.b]``,
+    ``["a".b]``, ``[ a . b ]``), a key with dots (``a.b.c = 1`` at the top level,
+    ``b.c = 1`` under ``[a]``) and an inline table (``a = { b = { c = 1 } }``). A line
+    in a multi-line string is not a statement. A value of more than one line keeps
+    its lines. The first value of a key wins. A table below this one has no key here.
+    """
+    want = list(table)
+    found: Optional[dict] = None
+    depth = 0
+    quote: Optional[str] = None
+    header: list = []
+    open_key: Optional[str] = None
+    for line in text.split("\n"):
+        if (depth or quote is not None) and open_key is not None and found is not None:
+            found[open_key] += "\n" + line
+        if depth == 0 and quote is None:
+            open_key = None
+            stripped = line.strip(" \t")
+            pending: list = []
+            if stripped.startswith("["):
+                header, _ = _key_path(stripped.lstrip("["))
+                pending.append((header, None))
+            else:
+                keys, rest = _key_path(stripped)
+                if keys and rest.startswith("="):
+                    pending.append((header + keys, rest[1:].strip(" \t")))
+            while pending:
+                path, value = pending.pop()
+                if value is not None and value.startswith("{"):
+                    pending.extend((path + keys, inner) for keys, inner in _inline_items(value))
+                if path[:len(want)] != want:
+                    continue
+                found = {} if found is None else found
+                if len(path) == len(want) + 1 and value is not None and path[-1] not in found:
+                    found[path[-1]] = value
+                    open_key = path[-1]
+        depth, quote = _toml_scan(line, depth, quote)
+    return found
 
 
 def lean_config(text: str) -> str:

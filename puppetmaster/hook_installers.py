@@ -102,7 +102,8 @@ def _shell_safe_executable(exe: str) -> str:
     separators everywhere this command runs. Double quotes protect a space
     (``Program Files``-style paths) and each other character that a shell
     reads (``&``, ``(``, ``;``, a tab). The three characters that a POSIX
-    shell reads inside double quotes get a backslash.
+    shell reads inside double quotes get a backslash. A ``~`` stays as it
+    is, so the shell expands a path that starts with it, as before.
     """
     safe = exe.replace("\\", "/")
     if _SHELL_PLAIN.match(safe):
@@ -151,10 +152,29 @@ def owned_legacy_hook_files(root: Path, home: Optional[Path] = None) -> list[str
     ]
 
 
-def _is_ours(entry: object) -> bool:
-    """True if a hook entry is one we wrote (matched by the gate or claim command)."""
-    text = json.dumps(entry)
-    return any(marker in text for marker in _OWNED_MARKERS)
+def _owned_command(node: object) -> bool:
+    command = node.get("command") if isinstance(node, dict) else None
+    return isinstance(command, str) and any(marker in command for marker in _OWNED_MARKERS)
+
+
+def _user_entries(entries: object) -> list:
+    """The hook entries of one event without the commands that we wrote.
+
+    An entry is a command (Cursor, Hermes) or a group with a ``hooks`` list of
+    commands (Claude Code, Codex). A group keeps the commands of the user.
+    """
+    kept = []
+    for entry in entries if isinstance(entries, list) else []:
+        if _owned_command(entry):
+            continue
+        inner = entry.get("hooks") if isinstance(entry, dict) else None
+        if isinstance(inner, list) and any(_owned_command(hook) for hook in inner):
+            inner = [hook for hook in inner if not _owned_command(hook)]
+            if not inner:
+                continue
+            entry = {**entry, "hooks": inner}
+        kept.append(entry)
+    return kept
 
 
 def _collect_owned_commands(node: object) -> list[str]:
@@ -176,7 +196,7 @@ def executable_from_hook_command(command: str) -> Optional[str]:
     quoted = _QUOTED_WORD.match(command.lstrip())
     if quoted:
         # shlex keeps the backslash before $ and `, a shell does not.
-        return re.sub(r'\\(["$`\\])', r"\1", quoted.group(1)).strip() or None
+        return re.sub(r'\\(["$`\\])', r"\1", quoted.group(1)) or None
     try:
         parts = shlex.split(command, posix=True)
     except ValueError:
@@ -292,8 +312,7 @@ def merge_hook_maps(existing: dict, ours: dict) -> tuple[dict, bool]:
     merged = dict(existing) if isinstance(existing, dict) else {}
     hooks = dict(merged.get("hooks") or {})
     for event, our_entries in ours.items():
-        prior = [e for e in (hooks.get(event) or []) if not _is_ours(e)]
-        hooks[event] = prior + list(our_entries)
+        hooks[event] = _user_entries(hooks.get(event)) + list(our_entries)
     merged["hooks"] = hooks
     changed = json.dumps(existing or {}, sort_keys=True) != json.dumps(merged, sort_keys=True)
     return merged, changed
@@ -308,8 +327,8 @@ def strip_hook_maps(existing: dict) -> tuple[dict, bool]:
     hooks = dict(merged.get("hooks") or {})
     changed = False
     for event, entries in list(hooks.items()):
-        prior = [e for e in (entries or []) if not _is_ours(e)]
-        if len(prior) != len(entries or []):
+        prior = _user_entries(entries)
+        if prior != (entries or []):
             changed = True
         if prior:
             hooks[event] = prior
@@ -340,7 +359,7 @@ def _read_json(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except (json.JSONDecodeError, OSError, ValueError):
         return {}
@@ -349,17 +368,23 @@ def _read_json(path: Path) -> dict:
 def _load_hook_file(path: Path) -> dict:
     """The JSON object in a hook file that an installer writes again.
 
-    A missing file is an empty object. A file that holds other text raises
-    ``ValueError``: a write would lose the content of the user.
+    A missing file is an empty object. A file that holds other text, or hooks
+    in another form, raises ``ValueError``: a write would lose the content of
+    the user.
     """
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"it is not valid JSON ({exc})") from exc
     if not isinstance(data, dict):
         raise ValueError("it does not hold a JSON object")
+    hooks = data.get("hooks")
+    if hooks is not None and not (
+        isinstance(hooks, dict) and all(value is None or isinstance(value, list) for value in hooks.values())
+    ):
+        raise ValueError("its hooks are not an object of lists")
     return data
 
 
@@ -475,9 +500,7 @@ def merge_hermes_hooks(existing_hooks: object, ours: dict) -> tuple[dict, bool]:
     """
     merged = dict(existing_hooks) if isinstance(existing_hooks, dict) else {}
     for event, our_entries in ours.items():
-        prior_list = merged.get(event)
-        prior = [e for e in (prior_list or []) if not _is_ours(e)] if isinstance(prior_list, list) else []
-        merged[event] = prior + list(our_entries)
+        merged[event] = _user_entries(merged.get(event)) + list(our_entries)
     changed = json.dumps(existing_hooks if isinstance(existing_hooks, dict) else {}, sort_keys=True) != json.dumps(merged, sort_keys=True)
     return merged, changed
 
@@ -493,8 +516,8 @@ def strip_hermes_hooks(existing_hooks: object) -> tuple[dict, bool]:
     for event, entries in list(merged.items()):
         if not isinstance(entries, list):
             continue
-        prior = [e for e in entries if not _is_ours(e)]
-        if len(prior) != len(entries):
+        prior = _user_entries(entries)
+        if prior != entries:
             changed = True
         if prior:
             merged[event] = prior
