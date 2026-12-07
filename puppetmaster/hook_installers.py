@@ -27,9 +27,9 @@ subpath hangs off:
   ``<cwd>/.claude/settings.json``. Covers this repo only; can be checked in.
 * ``global`` — ``~/.cursor/hooks.json`` and ``~/.claude/settings.json``. Covers
   every repo the user opens, so they don't re-run setup per project. Our hook
-  command is an absolute ``python -m puppetmaster invocation-gate`` (no relative
-  script path), so it resolves identically regardless of the host's cwd — which
-  is what makes a user-level Cursor hook (run from ``~/.cursor/``) work.
+  command names an absolute interpreter and starts the module through
+  :func:`puppetmaster.child_python.host_module_args`, which removes the cwd
+  from ``sys.path``. So it resolves identically regardless of the host's cwd.
 
 Both writers are **idempotent and non-destructive**: they merge our entries in,
 identified by the ``puppetmaster invocation-gate`` command string, and leave any
@@ -41,13 +41,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Optional, Sequence
 
+from puppetmaster.child_python import host_module_args, is_legacy_host_args
+
 _GATE_MARKER = "puppetmaster invocation-gate"
+# A path of only these characters needs no quotes in a POSIX shell, cmd.exe or PowerShell.
+_SHELL_PLAIN = re.compile(r"[A-Za-z0-9_@%+:,./~-]+\Z")
+_QUOTED_WORD = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _CLAIM_MARKER = "puppetmaster.claim_hook"
 _OWNED_MARKERS = (_GATE_MARKER, _CLAIM_MARKER)
 
@@ -93,26 +99,88 @@ def _shell_safe_executable(exe: str) -> str:
     that's Git Bash, where unquoted backslashes are escape characters, so
     ``C:\\Users\\me\\python.exe`` arrives as ``C:Usersmepython.exe`` (field
     report: Claude Code on Windows). Forward slashes are valid Windows path
-    separators everywhere this command runs, and quoting protects spaces
-    (``Program Files``-style paths) in any shell.
+    separators everywhere this command runs. Double quotes protect a space
+    (``Program Files``-style paths) and each other character that a shell
+    reads (``&``, ``(``, ``;``, a tab). The three characters that a POSIX
+    shell reads inside double quotes get a backslash. A ``=`` gets quotes: a
+    shell reads a first word ``NAME=value`` as an assignment. A path with no
+    such character stays bare, and a shell expands a ``~`` at its start.
     """
     safe = exe.replace("\\", "/")
-    return f'"{safe}"' if " " in safe else safe
+    if _SHELL_PLAIN.match(safe):
+        return safe
+    return '"' + re.sub(r'(["$`])', r"\\\1", safe) + '"'
+
+
+def _host_command(python: Optional[str], module: str, *args: str) -> str:
+    """Shell string that starts ``module`` without the host cwd on the path."""
+    flag, code, *rest = host_module_args(module, *args)
+    exe = _shell_safe_executable(python or sys.executable or "python3")
+    return " ".join([exe, flag, f'"{code}"', *rest])
 
 
 def _gate_command(host: str, event: str, python: Optional[str] = None) -> str:
-    exe = _shell_safe_executable(python or sys.executable or "python3")
-    return f"{exe} -m puppetmaster invocation-gate --host {host} --event {event}"
+    return _host_command(python, "puppetmaster", "invocation-gate", "--host", host, "--event", event)
 
 
 def _claim_command(python: Optional[str] = None) -> str:
-    return f"{_shell_safe_executable(python or sys.executable or 'python3')} -m {_CLAIM_MARKER}"
+    return _host_command(python, _CLAIM_MARKER)
 
 
-def _is_ours(entry: object) -> bool:
-    """True if a hook entry is one we wrote (matched by the gate or claim command)."""
-    text = json.dumps(entry)
-    return any(marker in text for marker in _OWNED_MARKERS)
+def is_legacy_hook_command(command: str) -> bool:
+    """True for an owned hook command in the ``python -m`` form of releases up to 1.53.1."""
+    try:
+        parts = shlex.split(command, posix=True)
+    except ValueError:
+        return False
+    return is_legacy_host_args(parts[1:])
+
+
+def owned_legacy_hook_files(root: Path, home: Optional[Path] = None) -> list[str]:
+    """Labels of the hook files that hold an owned command in the old ``-m`` form."""
+    home_dir = home if home is not None else Path.home()
+    files: Sequence[tuple[str, Path]] = (
+        (".cursor/hooks.json", root / ".cursor" / "hooks.json"),
+        (".claude/settings.json", root / ".claude" / "settings.json"),
+        ("~/.cursor/hooks.json", home_dir / ".cursor" / "hooks.json"),
+        ("~/.claude/settings.json", home_dir / ".claude" / "settings.json"),
+        (str(codex_hooks_path(home)), codex_hooks_path(home)),
+    )
+    return [
+        label
+        for label, path in files
+        if any(is_legacy_hook_command(c) for c in _collect_owned_commands(_read_json(path).get("hooks")))
+    ]
+
+
+def _owned_command(node: object) -> bool:
+    command = node.get("command") if isinstance(node, dict) else None
+    return isinstance(command, str) and any(marker in command for marker in _OWNED_MARKERS)
+
+
+def _entry_list(value: object) -> list:
+    """The hook entries of one event. A value that is not a list is one entry."""
+    return value if isinstance(value, list) else [] if value is None else [value]
+
+
+def _user_entries(entries: object) -> list:
+    """The hook entries of one event without the commands that we wrote.
+
+    An entry is a command (Cursor, Hermes) or a group with a ``hooks`` list of
+    commands (Claude Code, Codex). A group keeps the commands of the user.
+    """
+    kept = []
+    for entry in _entry_list(entries):
+        if _owned_command(entry):
+            continue
+        inner = entry.get("hooks") if isinstance(entry, dict) else None
+        if isinstance(inner, list) and any(_owned_command(hook) for hook in inner):
+            inner = [hook for hook in inner if not _owned_command(hook)]
+            if not inner and "command" not in entry:
+                continue
+            entry = {**entry, "hooks": inner}
+        kept.append(entry)
+    return kept
 
 
 def _collect_owned_commands(node: object) -> list[str]:
@@ -131,6 +199,10 @@ def _collect_owned_commands(node: object) -> list[str]:
 
 def executable_from_hook_command(command: str) -> Optional[str]:
     """Leading interpreter from a gate command we wrote."""
+    quoted = _QUOTED_WORD.match(command.lstrip())
+    if quoted:
+        # shlex keeps the backslash before $ and `, a shell does not.
+        return re.sub(r'\\(["$`\\])', r"\1", quoted.group(1)) or None
     try:
         parts = shlex.split(command, posix=True)
     except ValueError:
@@ -246,8 +318,7 @@ def merge_hook_maps(existing: dict, ours: dict) -> tuple[dict, bool]:
     merged = dict(existing) if isinstance(existing, dict) else {}
     hooks = dict(merged.get("hooks") or {})
     for event, our_entries in ours.items():
-        prior = [e for e in (hooks.get(event) or []) if not _is_ours(e)]
-        hooks[event] = prior + list(our_entries)
+        hooks[event] = _user_entries(hooks.get(event)) + list(our_entries)
     merged["hooks"] = hooks
     changed = json.dumps(existing or {}, sort_keys=True) != json.dumps(merged, sort_keys=True)
     return merged, changed
@@ -256,27 +327,29 @@ def merge_hook_maps(existing: dict, ours: dict) -> tuple[dict, bool]:
 def strip_hook_maps(existing: dict) -> tuple[dict, bool]:
     """Remove Puppetmaster hook entries from ``existing['hooks']``.
 
-    Returns ``(stripped, changed)``. User-authored hooks are preserved.
+    Returns ``(stripped, changed)``. User-authored hooks are preserved, and so
+    is an event that holds no entry of ours (an empty list, a value of the user
+    that is not a list).
     """
     merged = dict(existing) if isinstance(existing, dict) else {}
-    hooks = dict(merged.get("hooks") or {})
+    hooks = dict(merged["hooks"]) if isinstance(merged.get("hooks"), dict) else {}
     changed = False
     for event, entries in list(hooks.items()):
-        prior = [e for e in (entries or []) if not _is_ours(e)]
-        if len(prior) != len(entries or []):
-            changed = True
+        prior = _user_entries(entries)
+        if prior == _entry_list(entries):
+            continue
+        changed = True
         if prior:
             hooks[event] = prior
-        elif event in hooks:
+        else:
             del hooks[event]
+    if not changed:
+        return merged, False
     if hooks:
         merged["hooks"] = hooks
-    elif "hooks" in merged:
+    else:
         del merged["hooks"]
-        changed = True
-    if json.dumps(existing or {}, sort_keys=True) != json.dumps(merged, sort_keys=True):
-        changed = True
-    return merged, changed
+    return merged, True
 
 
 def _hooks_file_is_empty(data: dict) -> bool:
@@ -294,10 +367,34 @@ def _read_json(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except (json.JSONDecodeError, OSError, ValueError):
         return {}
+
+
+def _load_hook_file(path: Path) -> dict:
+    """The JSON object in a hook file that an installer writes again.
+
+    A missing file is an empty object. A file that holds other text, or hooks
+    in another form, raises ``ValueError``: a write would lose the content of
+    the user.
+    """
+    if not path.is_file():
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        data = json.loads(text) if text.strip(" \t\r\n") else {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"it is not valid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise ValueError("it does not hold a JSON object")
+    hooks = data.get("hooks")
+    if hooks is not None and not (
+        isinstance(hooks, dict) and all(value is None or isinstance(value, list) for value in hooks.values())
+    ):
+        raise ValueError("its hooks are not an object of lists")
+    return data
 
 
 def _write_atomic(path: Path, content: str) -> None:
@@ -315,7 +412,10 @@ def _scoped_label(scope: str, relpath: str) -> str:
 def _install_cursor(base_dir: Path, *, scope: str, dry_run: bool, force: bool, python: Optional[str]) -> HookOutcome:
     path = base_dir / ".cursor" / "hooks.json"
     label = _scoped_label(scope, ".cursor/hooks.json")
-    existing = _read_json(path)
+    try:
+        existing = _load_hook_file(path)
+    except ValueError as exc:
+        return HookOutcome("cursor", str(path), "error", f"{label} is not changed: {exc}")
     if "version" not in existing:
         existing = {"version": 1, **existing}
     merged, changed = merge_hook_maps(existing, render_cursor_hooks(python))
@@ -330,7 +430,10 @@ def _install_cursor(base_dir: Path, *, scope: str, dry_run: bool, force: bool, p
 def _install_claude(base_dir: Path, *, scope: str, dry_run: bool, force: bool, python: Optional[str]) -> HookOutcome:
     path = base_dir / ".claude" / "settings.json"
     label = _scoped_label(scope, ".claude/settings.json")
-    existing = _read_json(path)
+    try:
+        existing = _load_hook_file(path)
+    except ValueError as exc:
+        return HookOutcome("claude", str(path), "error", f"{label} is not changed: {exc}")
     merged, changed = merge_hook_maps(existing, render_claude_hooks(python))
     if not changed and not force:
         return HookOutcome("claude", str(path), "unchanged", f"{label} already current")
@@ -345,7 +448,10 @@ def _install_codex(home: Optional[Path], *, scope: str, dry_run: bool, force: bo
     if scope != "global":
         return HookOutcome("codex", "", "skipped", "Codex reads hooks from $CODEX_HOME only; use --global")
     path = codex_hooks_path(home)
-    existing = _read_json(path)
+    try:
+        existing = _load_hook_file(path)
+    except ValueError as exc:
+        return HookOutcome("codex", str(path), "error", f"{path} is not changed: {exc}")
     merged, changed = merge_hook_maps(existing, render_codex_hooks(python))
     if not changed and not force:
         return HookOutcome("codex", str(path), "unchanged", f"{path} already current")
@@ -403,9 +509,7 @@ def merge_hermes_hooks(existing_hooks: object, ours: dict) -> tuple[dict, bool]:
     """
     merged = dict(existing_hooks) if isinstance(existing_hooks, dict) else {}
     for event, our_entries in ours.items():
-        prior_list = merged.get(event)
-        prior = [e for e in (prior_list or []) if not _is_ours(e)] if isinstance(prior_list, list) else []
-        merged[event] = prior + list(our_entries)
+        merged[event] = _user_entries(merged.get(event)) + list(our_entries)
     changed = json.dumps(existing_hooks if isinstance(existing_hooks, dict) else {}, sort_keys=True) != json.dumps(merged, sort_keys=True)
     return merged, changed
 
@@ -419,11 +523,10 @@ def strip_hermes_hooks(existing_hooks: object) -> tuple[dict, bool]:
     merged = dict(existing_hooks) if isinstance(existing_hooks, dict) else {}
     changed = False
     for event, entries in list(merged.items()):
-        if not isinstance(entries, list):
+        prior = _user_entries(entries)
+        if prior == _entry_list(entries):
             continue
-        prior = [e for e in entries if not _is_ours(e)]
-        if len(prior) != len(entries):
-            changed = True
+        changed = True
         if prior:
             merged[event] = prior
         else:

@@ -13209,9 +13209,14 @@ class InstallerTests(unittest.TestCase):
     """
 
     def test_handshake_returns_tool_count_for_working_server(self):
+        from puppetmaster.child_python import PACKAGE_ROOT
         from puppetmaster.installers import handshake_mcp_server
 
-        result = handshake_mcp_server(timeout_seconds=15.0)
+        # The launch command does not put the cwd on the module path. A test run
+        # from a checkout with no installed package gives the path of the package.
+        path = os.pathsep.join(p for p in (PACKAGE_ROOT, os.environ.get("PYTHONPATH")) if p)
+        with patch.dict(os.environ, {"PYTHONPATH": path}):
+            result = handshake_mcp_server(timeout_seconds=15.0)
         self.assertTrue(result.ok, msg=f"handshake failed: {result.error}")
         self.assertGreater(
             result.tool_count,
@@ -13246,9 +13251,11 @@ class InstallerTests(unittest.TestCase):
                 data["mcpServers"]["puppetmaster"]["command"],
                 sys.executable,
             )
+            from puppetmaster.installers import mcp_server_args
+
             self.assertEqual(
                 data["mcpServers"]["puppetmaster"]["args"],
-                ["-m", "puppetmaster.mcp_server"],
+                mcp_server_args(),
             )
 
     def test_install_cursor_preserves_other_servers_and_existing_env(self):
@@ -13373,7 +13380,7 @@ class InstallerTests(unittest.TestCase):
         log and assert the installer called ``codex mcp add puppetmaster
         -- <sys.executable> -m puppetmaster.mcp_server``.
         """
-        from puppetmaster.installers import install_codex_mcp
+        from puppetmaster.installers import install_codex_mcp, mcp_server_args
 
         with TemporaryDirectory() as tmp:
             stub_log = Path(tmp) / "codex_calls.log"
@@ -13401,7 +13408,8 @@ class InstallerTests(unittest.TestCase):
             log = stub_log.read_text("utf-8")
             self.assertIn("mcp get puppetmaster", log)
             self.assertIn(
-                f"mcp add puppetmaster -- {sys.executable} -m puppetmaster.mcp_server",
+                f"mcp add puppetmaster -- {sys.executable} "
+                + " ".join(mcp_server_args()),
                 log,
                 msg=f"unexpected codex args. full log:\n{log}",
             )
@@ -13413,15 +13421,16 @@ class InstallerTests(unittest.TestCase):
     )
     def test_install_codex_idempotent_when_entry_already_matches(self):
         """When `codex mcp get` reports an existing matching entry, skip."""
-        from puppetmaster.installers import install_codex_mcp
+        from puppetmaster.installers import install_codex_mcp, mcp_server_args
 
+        args = mcp_server_args()
         with TemporaryDirectory() as tmp:
             codex_home = Path(tmp) / "codex"
             codex_home.mkdir()
             (codex_home / "config.toml").write_text(
                 "[mcp_servers.puppetmaster]\n"
                 f'command = "{sys.executable}"\n'
-                'args = ["-m", "puppetmaster.mcp_server"]\n'
+                f"args = {json.dumps(args)}\n"
                 "startup_timeout_sec = 30\n"
                 "tool_timeout_sec = 300\n",
                 encoding="utf-8",
@@ -13432,7 +13441,7 @@ class InstallerTests(unittest.TestCase):
                 'if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then\n'
                 '  echo "name: puppetmaster"\n'
                 f'  echo "command: {sys.executable}"\n'
-                '  echo "args: -m puppetmaster.mcp_server"\n'
+                f'  echo "args: {" ".join(args)}"\n'
                 "  exit 0\n"
                 "fi\n"
                 "exit 0\n",
@@ -13737,7 +13746,7 @@ class InstallerTests(unittest.TestCase):
     )
     def test_install_claude_invokes_mcp_add_user_scope_via_stub(self):
         """Stub the `claude` CLI and verify the user-scope `mcp add` argv."""
-        from puppetmaster.installers import install_claude_mcp
+        from puppetmaster.installers import install_claude_mcp, mcp_server_args
 
         with TemporaryDirectory() as tmp:
             stub_log = Path(tmp) / "claude_calls.log"
@@ -13765,7 +13774,8 @@ class InstallerTests(unittest.TestCase):
             log = stub_log.read_text("utf-8")
             self.assertIn("mcp get puppetmaster", log)
             self.assertIn(
-                f"mcp add --scope user puppetmaster -- {sys.executable} -m puppetmaster.mcp_server",
+                f"mcp add --scope user puppetmaster -- {sys.executable} "
+                + " ".join(mcp_server_args()),
                 log,
                 msg=f"unexpected claude args. full log:\n{log}",
             )
@@ -13777,7 +13787,7 @@ class InstallerTests(unittest.TestCase):
     )
     def test_install_claude_idempotent_when_entry_already_matches(self):
         """When `claude mcp get` reports a matching entry, skip the rewrite."""
-        from puppetmaster.installers import install_claude_mcp
+        from puppetmaster.installers import install_claude_mcp, mcp_server_args
 
         with TemporaryDirectory() as tmp:
             stub = Path(tmp) / "claude"
@@ -13787,7 +13797,7 @@ class InstallerTests(unittest.TestCase):
                 '  echo "puppetmaster:"\n'
                 '  echo "  Type: stdio"\n'
                 f'  echo "  Command: {sys.executable}"\n'
-                '  echo "  Args: -m puppetmaster.mcp_server"\n'
+                f'  echo "  Args: {" ".join(mcp_server_args())}"\n'
                 "  exit 0\n"
                 "fi\n"
                 "exit 0\n",
@@ -27021,15 +27031,17 @@ class HookInstallerTests(unittest.TestCase):
         command = _gate_command(
             "claude", "user-prompt", python=r"C:\Program Files\Python312\python.exe"
         )
-        self.assertTrue(command.startswith('"C:/Program Files/Python312/python.exe" -m'))
+        self.assertTrue(command.startswith('"C:/Program Files/Python312/python.exe" -c "'))
+        import shlex
+
+        self.assertEqual(shlex.split(command)[0], "C:/Program Files/Python312/python.exe")
 
     def test_gate_command_leaves_posix_paths_untouched(self):
         from puppetmaster.hook_installers import _gate_command
 
         command = _gate_command("cursor", "user-prompt", python="/usr/local/bin/python3")
-        self.assertTrue(
-            command.startswith("/usr/local/bin/python3 -m puppetmaster invocation-gate")
-        )
+        self.assertTrue(command.startswith('/usr/local/bin/python3 -c "'))
+        self.assertTrue(command.endswith(" puppetmaster invocation-gate --host cursor --event user-prompt"))
 
 class HermesHookInstallerTests(unittest.TestCase):
     """Tests for the Hermes YAML hooks installer (idempotent + non-destructive)."""

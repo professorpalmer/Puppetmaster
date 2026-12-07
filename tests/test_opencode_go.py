@@ -104,11 +104,24 @@ class OpenCodeGoNormalizeAndRouteTests(unittest.TestCase):
             ("qwen3.6-plus", go.ANTHROPIC_MESSAGES),
             ("gpt-5.6-luna", go.OPENAI_RESPONSES),
             ("opencode-go/gpt-5.6-luna", go.OPENAI_RESPONSES),
+            ("subq-savant-1.4-free", go.OPENAI_RESPONSES),
+            ("subquadratic/subq-savant-1.4", go.OPENAI_RESPONSES),
             ("", go.CHAT_COMPLETIONS),
         )
         for model, mode in cases:
             with self.subTest(model=model):
                 self.assertEqual(go.api_mode_for_model(model), mode)
+
+    def test_a_free_alias_is_the_wire_id_on_responses(self) -> None:
+        # The Go relay serves the alias that its catalog lists. The paid id
+        # ``subquadratic/subq-savant-1.4`` is not in the plan.
+        for model in ("subq-savant-1.4-free", "opencode-go/subq-savant-1.4-free"):
+            bare, mode, _prepared, url = providers._prepare_opencode_go_call(
+                model=model, extra={}, base_url="https://opencode.ai/zen/go/v1",
+            )
+            self.assertEqual(bare, "subq-savant-1.4-free")
+            self.assertEqual(mode, go.OPENAI_RESPONSES)
+            self.assertEqual(url, "https://opencode.ai/zen/go/v1")
 
     def test_every_curated_model_routes_somewhere_known(self) -> None:
         modes = {go.api_mode_for_model(m) for m in go.CURATED_MODELS}

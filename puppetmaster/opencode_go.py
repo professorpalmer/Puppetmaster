@@ -60,7 +60,10 @@ CURATED_MODELS = (
 # exact allow-list so a newly added sibling (qwen3.8-plus, minimax-m4) routes
 # correctly before the curated list catches up.
 _ANTHROPIC_MESSAGES_PREFIXES = ("minimax-", "qwen")
-_OPENAI_RESPONSES_PREFIXES = ("gpt-",)
+# On chat/completions the Go relay gives each tool result of a ``subq-`` model
+# an ``output`` that the model server refuses (HTTP 400
+# ``input/N/output: must be string``), so the second request of a worker fails.
+_OPENAI_RESPONSES_PREFIXES = ("gpt-", "subq-")
 
 # Per-model completion ceiling. The relay's default of 262144 exceeds what
 # Xiaomi serves for MiMo Pro (131072) and the request 400s.

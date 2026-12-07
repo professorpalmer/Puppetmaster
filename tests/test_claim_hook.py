@@ -143,7 +143,9 @@ class InstallTests(unittest.TestCase):
 
         claude = render_claude_hooks("/py")
         edit = [e for e in claude["PostToolUse"] if e["matcher"] == "Write|Edit|MultiEdit|NotebookEdit"]
-        self.assertEqual(edit[0]["hooks"][0]["command"], "/py -m puppetmaster.claim_hook")
+        from puppetmaster.child_python import _HOST_START
+
+        self.assertEqual(edit[0]["hooks"][0]["command"], f'/py -c "{_HOST_START}" puppetmaster.claim_hook')
         codex = render_codex_hooks("/py")
         self.assertIn("apply_patch", [e["matcher"] for e in codex["PostToolUse"]])
         self.assertIn("puppetmaster.claim_hook", commands(render_cursor_hooks("/py")["afterFileEdit"]))

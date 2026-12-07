@@ -163,10 +163,14 @@ def _puppetmaster_command() -> Optional[list]:
     args = entry.get("args") if isinstance(entry, dict) else None
     if not isinstance(command, str) or not Path(command).is_file():
         return None
-    # `puppetmaster setup` writes ["-m", "puppetmaster.mcp_server"]; any
-    # puppetmaster module shows an interpreter that has the package.
-    if (isinstance(args, list) and len(args) >= 2 and args[0] == "-m"
-            and str(args[1]).split(".")[0] == "puppetmaster"):
+    # Up to 1.53.1 setup wrote ["-m", "puppetmaster.mcp_server"]; later
+    # releases write ["-c", <start code>, "puppetmaster.mcp_server"].
+    module = None
+    if isinstance(args, list) and len(args) >= 2 and args[0] == "-m":
+        module = str(args[1])
+    elif isinstance(args, list) and len(args) >= 3 and args[0] == "-c":
+        module = str(args[2])
+    if module is not None and module.split(".")[0] == "puppetmaster":
         return [command, "-c", _MODULE_START]
     if Path(command).name.startswith("puppetmaster"):
         return [command]
