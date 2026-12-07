@@ -628,21 +628,16 @@ def install_cursor_mcp(
         "command": python,
         "args": mcp_server_args(),
     }
-    if target_path.exists():
-        try:
-            existing = json.loads(target_path.read_text(encoding="utf-8"))
-            if not isinstance(existing, dict):
-                existing = {}
-        except json.JSONDecodeError as exc:
-            messages.append(f"existing config at {target_path} is not valid JSON: {exc!r}")
-            return InstallResult(
-                status="error",
-                target=str(target_path),
-                python_executable=python,
-                messages=messages,
-            )
-    else:
-        existing = {}
+    try:
+        existing = _read_json_object(target_path)
+    except json.JSONDecodeError as exc:
+        messages.append(f"existing config at {target_path} is not valid JSON: {exc!r}")
+        return InstallResult(
+            status="error",
+            target=str(target_path),
+            python_executable=python,
+            messages=messages,
+        )
     mcp_servers = existing.setdefault("mcpServers", {})
     if not isinstance(mcp_servers, dict):
         messages.append(f"'mcpServers' in {target_path} is not an object; cannot merge")
@@ -2501,10 +2496,18 @@ def build_pi_mcp_entry(python_executable: str, *, prior: Optional[Mapping] = Non
 
 
 def _read_json_object(path: Path) -> dict:
+    """The JSON object in a config file that an installer writes again.
+
+    A file that holds other JSON raises ``JSONDecodeError`` as a file with
+    bad JSON does: a write would lose the content of the user.
+    """
     if not path.exists():
         return {}
-    loaded = json.loads(path.read_text(encoding="utf-8"))
-    return loaded if isinstance(loaded, dict) else {}
+    text = path.read_text(encoding="utf-8")
+    loaded = json.loads(text)
+    if not isinstance(loaded, dict):
+        raise json.JSONDecodeError("the top-level value is not an object", text, 0)
+    return loaded
 
 
 def _write_json(path: Path, payload: dict) -> None:

@@ -432,6 +432,25 @@ def _home_relative(path: Path) -> str:
     return str(path)
 
 
+def _codex_mcp_registered() -> bool:
+    from puppetmaster.installers import _codex_config_path
+
+    try:
+        text = _codex_config_path(os.environ).read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return re.search(r"^\s*\[mcp_servers\.puppetmaster\]", text, re.M) is not None
+
+
+def _claude_mcp_registered() -> bool:
+    try:
+        data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return isinstance(servers, dict) and "puppetmaster" in servers
+
+
 def _agent_rules_check(root: Path) -> Check:
     """Warn when MCP is wired but no agent rule file is present.
 
@@ -469,7 +488,7 @@ def _agent_rules_check(root: Path) -> Check:
         rel = ", ".join(_home_relative(p) for p in rule_present_paths[:2])
         return Check("agent-rules", "ok", f"agent rule present ({rel})")
     cursor_mcp = (root / ".cursor" / "mcp.json").is_file() or (Path.home() / ".cursor" / "mcp.json").is_file()
-    if not cursor_mcp:
+    if not (cursor_mcp or _codex_mcp_registered() or _claude_mcp_registered()):
         return Check(
             "agent-rules",
             "optional",

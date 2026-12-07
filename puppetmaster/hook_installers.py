@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 from dataclasses import dataclass, field
@@ -50,6 +51,9 @@ from typing import Iterable, Mapping, Optional, Sequence
 from puppetmaster.child_python import host_module_args, is_legacy_host_args
 
 _GATE_MARKER = "puppetmaster invocation-gate"
+# A path of only these characters needs no quotes in a POSIX shell, cmd.exe or PowerShell.
+_SHELL_PLAIN = re.compile(r"[A-Za-z0-9_@%+=:,./~-]+\Z")
+_QUOTED_WORD = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _CLAIM_MARKER = "puppetmaster.claim_hook"
 _OWNED_MARKERS = (_GATE_MARKER, _CLAIM_MARKER)
 
@@ -95,11 +99,15 @@ def _shell_safe_executable(exe: str) -> str:
     that's Git Bash, where unquoted backslashes are escape characters, so
     ``C:\\Users\\me\\python.exe`` arrives as ``C:Usersmepython.exe`` (field
     report: Claude Code on Windows). Forward slashes are valid Windows path
-    separators everywhere this command runs, and quoting protects spaces
-    (``Program Files``-style paths) in any shell.
+    separators everywhere this command runs. Double quotes protect a space
+    (``Program Files``-style paths) and each other character that a shell
+    reads (``&``, ``(``, ``;``, a tab). The three characters that a POSIX
+    shell reads inside double quotes get a backslash.
     """
     safe = exe.replace("\\", "/")
-    return f'"{safe}"' if " " in safe else safe
+    if _SHELL_PLAIN.match(safe):
+        return safe
+    return '"' + re.sub(r'(["$`])', r"\\\1", safe) + '"'
 
 
 def _host_command(python: Optional[str], module: str, *args: str) -> str:
@@ -165,6 +173,10 @@ def _collect_owned_commands(node: object) -> list[str]:
 
 def executable_from_hook_command(command: str) -> Optional[str]:
     """Leading interpreter from a gate command we wrote."""
+    quoted = _QUOTED_WORD.match(command.lstrip())
+    if quoted:
+        # shlex keeps the backslash before $ and `, a shell does not.
+        return re.sub(r'\\(["$`\\])', r"\1", quoted.group(1)).strip() or None
     try:
         parts = shlex.split(command, posix=True)
     except ValueError:
@@ -334,6 +346,23 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
+def _load_hook_file(path: Path) -> dict:
+    """The JSON object in a hook file that an installer writes again.
+
+    A missing file is an empty object. A file that holds other text raises
+    ``ValueError``: a write would lose the content of the user.
+    """
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"it is not valid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise ValueError("it does not hold a JSON object")
+    return data
+
+
 def _write_atomic(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -349,7 +378,10 @@ def _scoped_label(scope: str, relpath: str) -> str:
 def _install_cursor(base_dir: Path, *, scope: str, dry_run: bool, force: bool, python: Optional[str]) -> HookOutcome:
     path = base_dir / ".cursor" / "hooks.json"
     label = _scoped_label(scope, ".cursor/hooks.json")
-    existing = _read_json(path)
+    try:
+        existing = _load_hook_file(path)
+    except ValueError as exc:
+        return HookOutcome("cursor", str(path), "error", f"{label} is not changed: {exc}")
     if "version" not in existing:
         existing = {"version": 1, **existing}
     merged, changed = merge_hook_maps(existing, render_cursor_hooks(python))
@@ -364,7 +396,10 @@ def _install_cursor(base_dir: Path, *, scope: str, dry_run: bool, force: bool, p
 def _install_claude(base_dir: Path, *, scope: str, dry_run: bool, force: bool, python: Optional[str]) -> HookOutcome:
     path = base_dir / ".claude" / "settings.json"
     label = _scoped_label(scope, ".claude/settings.json")
-    existing = _read_json(path)
+    try:
+        existing = _load_hook_file(path)
+    except ValueError as exc:
+        return HookOutcome("claude", str(path), "error", f"{label} is not changed: {exc}")
     merged, changed = merge_hook_maps(existing, render_claude_hooks(python))
     if not changed and not force:
         return HookOutcome("claude", str(path), "unchanged", f"{label} already current")
@@ -379,7 +414,10 @@ def _install_codex(home: Optional[Path], *, scope: str, dry_run: bool, force: bo
     if scope != "global":
         return HookOutcome("codex", "", "skipped", "Codex reads hooks from $CODEX_HOME only; use --global")
     path = codex_hooks_path(home)
-    existing = _read_json(path)
+    try:
+        existing = _load_hook_file(path)
+    except ValueError as exc:
+        return HookOutcome("codex", str(path), "error", f"{path} is not changed: {exc}")
     merged, changed = merge_hook_maps(existing, render_codex_hooks(python))
     if not changed and not force:
         return HookOutcome("codex", str(path), "unchanged", f"{path} already current")
