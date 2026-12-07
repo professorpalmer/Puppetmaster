@@ -1,3 +1,10 @@
+## v1.53.3 — 2026-12-07
+
+**The `puppetmaster-learn` Hermes plugin is version 0.2.2.**
+
+- The plugin code did not change in this release. v1.53.2 changed how the plugin finds the Puppetmaster CLI: its fallback reads both forms of the MCP entry and starts the CLI without the session folder on `sys.path`. The plugin version stayed 0.2.1 there. It is now 0.2.2 (`puppetmaster/hermes_plugin/puppetmaster-learn/plugin.yaml`), so the copy that `install-hermes-mcp` writes and the copy that the Hermes catalog pins have one version label for one code state.
+- Hermes catalog. The pin update is NousResearch/hermes-agent#165658 (commit `f7b1332a`). Until it merges, a catalog install has the 0.2.1 code. With an MCP entry in the new form and no `puppetmaster` executable on `PATH`, that code finds no CLI and writes no skill candidate. Before the merge, put `puppetmaster` on the `PATH` of Hermes: the first lookup of the plugin is the executable on `PATH`.
+
 ## v1.53.2 — 2026-12-07
 
 **A file in a user repository cannot load as a module in a command that a host starts.**
