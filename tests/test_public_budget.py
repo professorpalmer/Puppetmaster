@@ -224,7 +224,7 @@ class PublicBudgetTests(unittest.TestCase):
             detach_analysis_swarm(goal='test', roles=['explore'], adapter='local',
                                   state_dir=Path(root), cwd=root, budget_policy=POLICY)
             command = spawn.call_args.args[0]
-            parsed = build_parser().parse_args(command[4:])
+            parsed = build_parser().parse_args(command[command.index("puppetmaster", 1) + 1:])
             self.assertEqual(budget_policy_from_inputs(vars(parsed)), POLICY)
 
     def test_orchestrator_persistence_and_replay(self):

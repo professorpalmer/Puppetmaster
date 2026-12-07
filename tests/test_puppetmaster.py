@@ -15000,7 +15000,7 @@ class PuppetmasterLearnPluginTests(unittest.TestCase):
                 with self.subTest(label), patch.object(mod.shutil, "which", return_value=None), \
                         patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"),
                                                       "hermes_cli.config": config}):
-                    expected = None if label == "missing" else [str(python), "-m", "puppetmaster"]
+                    expected = None if label == "missing" else [str(python), "-c", mod._MODULE_START]
                     self.assertEqual(mod._puppetmaster_command(), expected)
 
 class EnableHermesLearnPluginTests(unittest.TestCase):

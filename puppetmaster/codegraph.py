@@ -28,6 +28,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from puppetmaster.child_python import module_argv
 from puppetmaster.fs_permissions import mkdir_private, open_private
 from puppetmaster.worker_fence import stamp_worker_env
 
@@ -2044,13 +2045,7 @@ def _spawn_codegraph_autosync(cwd: Union[Path, str]) -> dict[str, Any]:
     # re-acquires and holds it for its lifetime.
     lock.release()
 
-    launcher = [
-        sys.executable,
-        "-m",
-        "puppetmaster.codegraph_index_runner",
-        str(cwd),
-        str(lock_path),
-    ]
+    launcher = module_argv("puppetmaster.codegraph_index_runner", str(cwd), str(lock_path))
     try:
         subprocess.Popen(
             launcher,

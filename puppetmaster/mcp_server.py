@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from puppetmaster.budget import budget_cli_flags, budget_policy_from_inputs, budget_schema_properties
+from puppetmaster.child_python import module_argv
 from puppetmaster.codegraph import (
     CODEGRAPH_MISSING_HINT,
     CODEGRAPH_NATIVE_SQLITE_HINT,
@@ -2320,13 +2321,7 @@ def _spawn_codegraph_indexer(args: JsonObject, target_cwd: str) -> JsonObject:
     run_id, stdout_path, stderr_path, stdout_handle, stderr_handle = reserve_run_logs(
         run_dir, "codegraph_index"
     )
-    launcher = [
-        sys.executable,
-        "-m",
-        "puppetmaster.codegraph_index_runner",
-        target_cwd,
-        str(lock_path),
-    ]
+    launcher = module_argv("puppetmaster.codegraph_index_runner", target_cwd, str(lock_path))
     try:
         process = subprocess.Popen(
             launcher,
@@ -4034,8 +4029,8 @@ def run_cli(command: list[str], args: JsonObject) -> JsonObject:
     reference_flags = ["--job-ref", json.dumps(args["job_ref"])] if args.get("job_ref") is not None else []
     try:
         process = subprocess.run(
-            [sys.executable, "-m", "puppetmaster", "--state-dir", state_dir,
-             "--backend", str(args.get("backend") or "sqlite")] + reference_flags + command,
+            module_argv("puppetmaster", "--state-dir", state_dir,
+                        "--backend", str(args.get("backend") or "sqlite"), *reference_flags, *command),
             cwd=cwd(args),
             env=launcher_environment(args),
             stdin=subprocess.DEVNULL,
@@ -4282,9 +4277,7 @@ def run_dashboard(args: JsonObject) -> JsonObject:
                 )
 
     if not already_running:
-        command = [
-            sys.executable,
-            "-m",
+        command = module_argv(
             "puppetmaster",
             "--state-dir",
             state_dir,
@@ -4293,7 +4286,7 @@ def run_dashboard(args: JsonObject) -> JsonObject:
             str(port),
             "--no-open",
             "--write-runfile",
-        ]
+        )
         if auto_port:
             command.append("--port-search")
         if host != "127.0.0.1":
@@ -4616,10 +4609,7 @@ def start_cli(command: list[str], args: JsonObject) -> JsonObject:
         command = [command[0], *command[2:], "--goal-file", str(goal_file)]
     if launch_key and command and command[0] == "run":
         command.extend(["--launch-key", str(launch_key)])
-    full_command = [
-        sys.executable,
-        "-u",
-        "-m",
+    full_command = module_argv(
         "puppetmaster",
         "--state-dir",
         state_dir,
@@ -4628,7 +4618,8 @@ def start_cli(command: list[str], args: JsonObject) -> JsonObject:
         "--store-incarnation",
         incarnation,
         "--emit-job-id-early",
-    ]
+        unbuffered=True,
+    )
     if launch_key and not (command and command[0] == "run"):
         full_command.extend(["--launch-key", str(launch_key)])
     full_command.extend(command)

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from puppetmaster.budget import BudgetPolicy, rebill_allowance, stamp_payload_budget_allowance
+from puppetmaster.child_python import module_argv
 from puppetmaster.hermes_spawn_tree import emit_spawn_tree
 from puppetmaster.liveness import record_orchestrator_heartbeat
 from puppetmaster.models import (
@@ -2994,9 +2994,7 @@ class Orchestrator:
         lease_seconds: int = 5,
         crash_after_claim: bool = False,
     ) -> subprocess.Popen:
-        command = [
-            sys.executable,
-            "-m",
+        command = module_argv(
             "puppetmaster.worker_runtime",
             "--state-dir",
             str(self.store.root),
@@ -3008,7 +3006,7 @@ class Orchestrator:
             role,
             "--lease-seconds",
             str(lease_seconds),
-        ]
+        )
         if crash_after_claim:
             command.append("--crash-after-claim")
         # Always hand the worker (and any agent it spawns) a PYTHONPATH that puts

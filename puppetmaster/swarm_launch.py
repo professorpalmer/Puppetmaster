@@ -13,12 +13,12 @@ import json
 import os
 import re
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from puppetmaster.budget import BudgetPolicy, budget_cli_flags
+from puppetmaster.child_python import module_argv
 from puppetmaster.run_id import reserve_run_logs, write_exclusive_run_text
 from puppetmaster.state import state_identity
 from puppetmaster.playbooks import recipe_for, stamp_payload
@@ -395,10 +395,7 @@ def detach_analysis_swarm(
     )
     goal_path = run_dir / f"{run_id}.goal"
     goal_path.write_text(goal, encoding="utf-8")
-    full_command = [
-        sys.executable,
-        "-u",
-        "-m",
+    full_command = module_argv(
         "puppetmaster",
         "--state-dir",
         str(state_dir),
@@ -414,7 +411,8 @@ def detach_analysis_swarm(
         str(config_path),
         "--worker-mode",
         worker_mode,
-    ]
+        unbuffered=True,
+    )
     full_command.extend(budget_cli_flags(budget_policy))
     if disable_memory:
         full_command.append("--disable-memory")

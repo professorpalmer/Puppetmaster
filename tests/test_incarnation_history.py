@@ -378,7 +378,7 @@ class IncarnationHistoryTests(unittest.TestCase):
             with patch('puppetmaster.mcp_server.subprocess.run', return_value=subprocess.CompletedProcess([],0,'{}','')) as run:
                 run_cli(['status', job.id], dict(state_dir=str(store.root), job_ref=ref.as_dict()))
             args = run.call_args.args[0]
-            parsed = build_parser().parse_args(args[3:])
+            parsed = build_parser().parse_args(args[args.index('puppetmaster', 1) + 1:])
             self.assertEqual(json.loads(parsed.job_ref), ref.as_dict())
         schema = job_schema()['properties']['job_ref']
         self.assertEqual(schema['required'], ['job_id', 'state_id'])
