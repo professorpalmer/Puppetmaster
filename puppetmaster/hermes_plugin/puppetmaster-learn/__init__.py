@@ -132,6 +132,16 @@ def _hermes_home() -> Path:
     return get_hermes_home()
 
 
+# The CLI runs in the session cwd, a user repository. ``python -m`` puts the
+# cwd first on sys.path, so a repository ``json.py`` would load in place of the
+# real module. This start code removes the cwd entry first. The plugin runs in
+# the Hermes interpreter, so it cannot import ``puppetmaster.child_python``.
+_MODULE_START = (
+    "import sys; sys.path[:1] = [p for p in sys.path[:1] if p]; import runpy; "
+    "runpy.run_module('puppetmaster', run_name='__main__', alter_sys=True)"
+)
+
+
 def _puppetmaster_command() -> Optional[list]:
     """Return the argv prefix that runs the Puppetmaster CLI, or None.
 
@@ -153,8 +163,11 @@ def _puppetmaster_command() -> Optional[list]:
     args = entry.get("args") if isinstance(entry, dict) else None
     if not isinstance(command, str) or not Path(command).is_file():
         return None
-    if isinstance(args, list) and args[:2] == ["-m", "puppetmaster"]:
-        return [command, "-m", "puppetmaster"]
+    # `puppetmaster setup` writes ["-m", "puppetmaster.mcp_server"]; any
+    # puppetmaster module shows an interpreter that has the package.
+    if (isinstance(args, list) and len(args) >= 2 and args[0] == "-m"
+            and str(args[1]).split(".")[0] == "puppetmaster"):
+        return [command, "-c", _MODULE_START]
     if Path(command).name.startswith("puppetmaster"):
         return [command]
     return None

@@ -28,6 +28,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from puppetmaster.child_python import module_argv
 from puppetmaster.fs_permissions import mkdir_private, open_private
 from puppetmaster.worker_fence import stamp_worker_env
 
@@ -2029,28 +2030,26 @@ def maybe_autosync_codegraph(
 
 def _spawn_codegraph_autosync(cwd: Union[Path, str]) -> dict[str, Any]:
     """Launch a detached `codegraph index` re-sync, guarded by the repo lock."""
+    # The runner resolves its target from its own cwd, so a relative path
+    # would name <cwd>/<cwd>. The lock key is the resolved path too.
+    cwd = Path(cwd).expanduser().resolve()
     if not codegraph_available():
         return {"ok": False, "action": "skipped", "reason": "codegraph unavailable"}
-    lock_path = codegraph_lock_path(cwd)
     try:
+        # codegraph_lock_path makes the lock directory, which can fail.
+        lock_path = codegraph_lock_path(cwd)
         lock = acquire_codegraph_lock(lock_path=lock_path)
     except CodegraphLockBusy:
         # An indexer is already running for this repo — the self-heal we'd
         # trigger is effectively already underway.
         return {"ok": True, "action": "skipped", "reason": "indexer already running"}
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:
         return {"ok": False, "action": "error", "reason": f"lock error: {exc}"}
     # We only acquired the lock to validate availability; the launched process
     # re-acquires and holds it for its lifetime.
     lock.release()
 
-    launcher = [
-        sys.executable,
-        "-m",
-        "puppetmaster.codegraph_index_runner",
-        str(cwd),
-        str(lock_path),
-    ]
+    launcher = module_argv("puppetmaster.codegraph_index_runner", str(cwd), str(lock_path))
     try:
         subprocess.Popen(
             launcher,

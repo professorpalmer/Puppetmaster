@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional, TextIO
 
 from puppetmaster.budget import BUDGET_FIELDS, budget_policy_from_inputs
+from puppetmaster.child_python import module_argv
 from puppetmaster.codegraph_repair import repair_codegraph_sqlite
 from puppetmaster.config import load_config
 from puppetmaster.diagnostics import adapter_status, run_doctor, starter_config
@@ -335,9 +336,7 @@ def _start_background_dashboard(
     # child; clearing first made a failed retarget (--mobile after a live
     # loopback board, or a busy explicit --port) untrack the old server.
 
-    command = [
-        sys.executable,
-        "-m",
+    command = module_argv(
         "puppetmaster",
         "--state-dir",
         str(state_dir),
@@ -348,7 +347,7 @@ def _start_background_dashboard(
         str(port),
         "--no-open",
         "--write-runfile",
-    ]
+    )
     if auto_port:
         command.append("--port-search")
     if host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}:

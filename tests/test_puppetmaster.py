@@ -14986,6 +14986,8 @@ class PuppetmasterLearnPluginTests(unittest.TestCase):
     def test_puppetmaster_command_skips_a_missing_mcp_interpreter(self):
         import types
 
+        from puppetmaster.installers import build_hermes_mcp_entry
+
         mod = self._load_plugin_module()
         with TemporaryDirectory() as tmp:
             python = Path(tmp) / "python"
@@ -14993,6 +14995,8 @@ class PuppetmasterLearnPluginTests(unittest.TestCase):
             entries = {
                 "missing": {"command": str(Path(tmp) / "gone" / "python"), "args": ["-m", "puppetmaster", "mcp"]},
                 "present": {"command": str(python), "args": ["-m", "puppetmaster", "mcp"]},
+                # The entry that `puppetmaster setup` writes for Hermes.
+                "setup": build_hermes_mcp_entry(str(python)),
             }
             for label, entry in entries.items():
                 config = types.ModuleType("hermes_cli.config")
@@ -15000,7 +15004,7 @@ class PuppetmasterLearnPluginTests(unittest.TestCase):
                 with self.subTest(label), patch.object(mod.shutil, "which", return_value=None), \
                         patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"),
                                                       "hermes_cli.config": config}):
-                    expected = None if label == "missing" else [str(python), "-m", "puppetmaster"]
+                    expected = None if label == "missing" else [str(python), "-c", mod._MODULE_START]
                     self.assertEqual(mod._puppetmaster_command(), expected)
 
 class EnableHermesLearnPluginTests(unittest.TestCase):

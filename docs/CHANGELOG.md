@@ -1,3 +1,23 @@
+## v1.53.1 — 2026-12-07
+
+**A file in a user repository cannot load as a module in a Puppetmaster child.**
+
+- Child starts. `python -m` puts the cwd first on `sys.path`. Puppetmaster started its own Python children with a user repository or worktree as the cwd: the flow walker, the worker runtime, the detached swarm, the CodeGraph indexer, the MCP CLI calls and the dashboard. A repository `json.py` or `puppetmaster/` folder then ran in place of the real module. Probe before the fix: `mcp_server.run_cli(["jobs"])` in a folder with a `json.py` that raises gave return code 1 and `workspace json.py ran`. The new `puppetmaster/child_python.py` (`module_argv`) starts the module through `-c` code that removes the cwd entry first. It puts the package root on the path only when no path entry has the same real path (an uninstalled checkout). `-P` needs Python 3.11, and the floor is 3.9.
+- The doctor hook interpreter probe (`-c import puppetmaster`) and the `puppetmaster-learn` Hermes fallback remove the cwd entry the same way. The Hermes catalog pin must move to deliver the plugin change.
+- Not changed: the MCP server entries and hook commands that `install-*` and `install-hooks` write (`-m puppetmaster.mcp_server`, `-m puppetmaster.claim_hook`, `-m puppetmaster invocation-gate`). The host starts them, usually with the project as the cwd, so they have the same hazard. A change needs a migration of installed entries. Also not changed: `setup_verification` (its own temporary folder, where an uninstalled checkout must fail), the read helper (`-I -S` already), and `self-update` (`-m pip`, printed for the user).
+- Test `tests/test_child_python.py`: each changed child start runs in a folder with a hostile `json.py` and `puppetmaster/`. Five call-site tests fail on v1.53.0. A source guard fails when a `[sys.executable, ..., "-m", ...]` list comes back.
+
+Release audit (`hpf audit` on `v1.53.0..043a5799`: 9 functions, 2 confirmed bugs, both older than the change, $1.85 API-equivalent on the Claude plan). Both are fixed, each with a test:
+
+- `codegraph._spawn_codegraph_autosync` passed a relative cwd as the child cwd and as the runner target, so the runner looked for `<cwd>/<cwd>`. It now resolves the path once.
+- The `puppetmaster-learn` fallback accepted only `["-m", "puppetmaster"]`, but `puppetmaster setup` writes `["-m", "puppetmaster.mcp_server"]` for Hermes, so the fallback gave None. It now accepts any `puppetmaster` module.
+
+The audit of these fixes (`a2776f20`: $0.65) confirmed one more older bug, fixed with a test:
+
+- `codegraph._spawn_codegraph_autosync` made the lock directory outside its `try` block, so an unusable directory raised out of `maybe_autosync_codegraph`, which promises that it never raises. It now gives an error result.
+
+The audit of that fix (`ca289998`: $0.10) confirmed 0 bugs. `hpf gate` passes on the release commit for all rounds: 3 confirmed, 3 closed, 0 waived, $2.60 API-equivalent in total.
+
 ## v1.53.0 — 2026-11-20
 
 **Flow runs write an event log with lineage and gate approval records. New CLI

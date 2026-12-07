@@ -63,6 +63,7 @@ from typing import Any, Callable, Optional
 
 from puppetmaster import flow_events
 from puppetmaster.adapters._prompts import FINISH_INSTRUCTIONS
+from puppetmaster.child_python import module_argv
 from puppetmaster.conflicts import path_in_scope
 from puppetmaster.models import ArtifactType, JobStatus, TaskStatus, now_iso
 from puppetmaster.proc_identity import pid_reused, process_identity
@@ -1609,8 +1610,8 @@ def spawn_background_walk(state_dir: Path, run_id: str, *, answer: Optional[str]
     """
     popen = popen or subprocess.Popen
     run = load_run(state_dir, run_id)
-    command = [sys.executable, "-m", "puppetmaster", "--state-dir", str(state_dir),
-               "--backend", run.backend, "flow", "resume", run_id]
+    command = module_argv("puppetmaster", "--state-dir", str(state_dir),
+                          "--backend", run.backend, "flow", "resume", run_id)
     if answer is not None:
         command.append(f"--answer={answer}")
     if restart:
