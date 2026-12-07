@@ -138,10 +138,30 @@ class ChildStartTests(unittest.TestCase):
                     patch.object(codegraph, "acquire_codegraph_lock", return_value=MagicMock()), \
                     patch.object(codegraph.subprocess, "Popen") as popen:
                 codegraph._spawn_codegraph_autosync(tmp)
-            self.assertEqual(popen.call_args.kwargs["cwd"], tmp)
+            self.assertEqual(Path(popen.call_args.kwargs["cwd"]), Path(tmp).resolve())
             result = _run_start(popen.call_args.args[0], "puppetmaster.codegraph_index_runner", root)
             self.assertEqual(_markers(root), [])
             self.assertNotIn("workspace module ran", result.stderr)
+
+    def test_codegraph_index_child_gets_an_absolute_target_for_a_relative_cwd(self) -> None:
+        from puppetmaster import codegraph
+
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            before = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with patch.object(codegraph, "codegraph_available", return_value=True), \
+                        patch.object(codegraph, "acquire_codegraph_lock", return_value=MagicMock()), \
+                        patch.object(codegraph.subprocess, "Popen") as popen:
+                    codegraph._spawn_codegraph_autosync("repo")
+            finally:
+                os.chdir(before)
+            argv = popen.call_args.args[0]
+            target = argv[argv.index("puppetmaster.codegraph_index_runner") + 1]
+            self.assertEqual(Path(target), repo.resolve())
+            self.assertEqual(Path(popen.call_args.kwargs["cwd"]), repo.resolve())
 
     def test_doctor_hook_interpreter_probe_ignores_workspace_modules(self) -> None:
         from puppetmaster.diagnostics import _probe_hook_interpreter

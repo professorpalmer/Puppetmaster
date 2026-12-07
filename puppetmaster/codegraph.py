@@ -2030,6 +2030,9 @@ def maybe_autosync_codegraph(
 
 def _spawn_codegraph_autosync(cwd: Union[Path, str]) -> dict[str, Any]:
     """Launch a detached `codegraph index` re-sync, guarded by the repo lock."""
+    # The runner resolves its target from its own cwd, so a relative path
+    # would name <cwd>/<cwd>. The lock key is the resolved path too.
+    cwd = Path(cwd).expanduser().resolve()
     if not codegraph_available():
         return {"ok": False, "action": "skipped", "reason": "codegraph unavailable"}
     lock_path = codegraph_lock_path(cwd)
