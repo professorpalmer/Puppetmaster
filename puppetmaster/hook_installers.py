@@ -27,9 +27,9 @@ subpath hangs off:
   ``<cwd>/.claude/settings.json``. Covers this repo only; can be checked in.
 * ``global`` — ``~/.cursor/hooks.json`` and ``~/.claude/settings.json``. Covers
   every repo the user opens, so they don't re-run setup per project. Our hook
-  command is an absolute ``python -m puppetmaster invocation-gate`` (no relative
-  script path), so it resolves identically regardless of the host's cwd — which
-  is what makes a user-level Cursor hook (run from ``~/.cursor/``) work.
+  command names an absolute interpreter and starts the module through
+  :func:`puppetmaster.child_python.host_module_args`, which removes the cwd
+  from ``sys.path``. So it resolves identically regardless of the host's cwd.
 
 Both writers are **idempotent and non-destructive**: they merge our entries in,
 identified by the ``puppetmaster invocation-gate`` command string, and leave any
@@ -46,6 +46,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Optional, Sequence
+
+from puppetmaster.child_python import host_module_args, is_legacy_host_args
 
 _GATE_MARKER = "puppetmaster invocation-gate"
 _CLAIM_MARKER = "puppetmaster.claim_hook"
@@ -100,13 +102,45 @@ def _shell_safe_executable(exe: str) -> str:
     return f'"{safe}"' if " " in safe else safe
 
 
-def _gate_command(host: str, event: str, python: Optional[str] = None) -> str:
+def _host_command(python: Optional[str], module: str, *args: str) -> str:
+    """Shell string that starts ``module`` without the host cwd on the path."""
+    flag, code, *rest = host_module_args(module, *args)
     exe = _shell_safe_executable(python or sys.executable or "python3")
-    return f"{exe} -m puppetmaster invocation-gate --host {host} --event {event}"
+    return " ".join([exe, flag, f'"{code}"', *rest])
+
+
+def _gate_command(host: str, event: str, python: Optional[str] = None) -> str:
+    return _host_command(python, "puppetmaster", "invocation-gate", "--host", host, "--event", event)
 
 
 def _claim_command(python: Optional[str] = None) -> str:
-    return f"{_shell_safe_executable(python or sys.executable or 'python3')} -m {_CLAIM_MARKER}"
+    return _host_command(python, _CLAIM_MARKER)
+
+
+def is_legacy_hook_command(command: str) -> bool:
+    """True for an owned hook command in the ``python -m`` form of releases up to 1.53.1."""
+    try:
+        parts = shlex.split(command, posix=True)
+    except ValueError:
+        return False
+    return is_legacy_host_args(parts[1:])
+
+
+def owned_legacy_hook_files(root: Path, home: Optional[Path] = None) -> list[str]:
+    """Labels of the hook files that hold an owned command in the old ``-m`` form."""
+    home_dir = home if home is not None else Path.home()
+    files: Sequence[tuple[str, Path]] = (
+        (".cursor/hooks.json", root / ".cursor" / "hooks.json"),
+        (".claude/settings.json", root / ".claude" / "settings.json"),
+        ("~/.cursor/hooks.json", home_dir / ".cursor" / "hooks.json"),
+        ("~/.claude/settings.json", home_dir / ".claude" / "settings.json"),
+        (str(codex_hooks_path(home)), codex_hooks_path(home)),
+    )
+    return [
+        label
+        for label, path in files
+        if any(is_legacy_hook_command(c) for c in _collect_owned_commands(_read_json(path).get("hooks")))
+    ]
 
 
 def _is_ours(entry: object) -> bool:

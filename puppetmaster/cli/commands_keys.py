@@ -113,7 +113,9 @@ def _write_env_key(path: Path, env_var: str, value: str) -> None:
         raise ValueError(f"'mcpServers' in {path} is not an object; cannot merge")
     entry = servers.get(_PUPPETMASTER_ENTRY)
     if not isinstance(entry, dict):
-        entry = {"command": sys.executable, "args": ["-m", "puppetmaster.mcp_server"]}
+        from puppetmaster.installers import mcp_server_args
+
+        entry = {"command": sys.executable, "args": mcp_server_args()}
         servers[_PUPPETMASTER_ENTRY] = entry
     env = entry.get("env")
     if not isinstance(env, dict):

@@ -21,6 +21,7 @@ from puppetmaster.diagnostics import (
     run_doctor,
 )
 from puppetmaster.installers import (
+    mcp_server_args,
     HandshakeResult,
     build_omp_mcp_entry,
     install_omp_mcp,
@@ -44,7 +45,7 @@ class OmpInstallerTests(unittest.TestCase):
     def test_entry_targets_stdio_module(self):
         entry = build_omp_mcp_entry("/opt/py")
         self.assertEqual(entry["command"], "/opt/py")
-        self.assertEqual(entry["args"], ["-m", "puppetmaster.mcp_server"])
+        self.assertEqual(entry["args"], mcp_server_args())
         self.assertEqual(entry["type"], "stdio")
 
     def test_install_is_idempotent_under_temp_home(self):
@@ -57,7 +58,7 @@ class OmpInstallerTests(unittest.TestCase):
             self.assertTrue(mcp_path.is_file())
             mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
             entry = mcp["mcpServers"]["puppetmaster"]
-            self.assertEqual(entry["args"], ["-m", "puppetmaster.mcp_server"])
+            self.assertEqual(entry["args"], mcp_server_args())
             self.assertEqual(entry["type"], "stdio")
             resolved_target = Path(first.target).resolve()
             self.assertTrue(_same_path(resolved_target, mcp_path))

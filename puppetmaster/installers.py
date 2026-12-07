@@ -36,7 +36,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
 
+from puppetmaster.child_python import host_module_args
 from puppetmaster.redaction import redact_secrets, register_secret_value
+
+MCP_SERVER_MODULE = "puppetmaster.mcp_server"
+
+
+def mcp_server_args() -> list[str]:
+    """Args of a written MCP entry: start the server without the host cwd on the path."""
+    return host_module_args(MCP_SERVER_MODULE)
+
+
+def _same_cli_args(existing: list, desired: list) -> bool:
+    # `codex mcp get` and `claude mcp get` print args joined by spaces.
+    return " ".join(str(a) for a in existing).split() == " ".join(desired).split()
 
 
 # Codex's MCP client enforces a hard per-tool timeout (`tool_timeout_sec`,
@@ -510,7 +523,7 @@ def handshake_mcp_server(
 ) -> HandshakeResult:
     """Smoke-test the registered MCP launch command.
 
-    Spawns ``<python> -m puppetmaster.mcp_server`` as a subprocess,
+    Spawns the MCP server in the form that the installers write,
     sends a single ``tools/list`` JSON-RPC request on stdin, reads one
     line from stdout, and parses the response. The puppetmaster MCP
     server is designed to answer ``tools/list`` without requiring a
@@ -532,7 +545,7 @@ def handshake_mcp_server(
     ) + "\n"
     try:
         completed = subprocess.run(
-            [python, "-m", "puppetmaster.mcp_server"],
+            [python, *mcp_server_args()],
             input=request,
             capture_output=True,
             text=True,
@@ -613,7 +626,7 @@ def install_cursor_mcp(
     messages: list[str] = []
     desired_entry = {
         "command": python,
-        "args": ["-m", "puppetmaster.mcp_server"],
+        "args": mcp_server_args(),
     }
     if target_path.exists():
         try:
@@ -930,7 +943,7 @@ def install_codex_mcp(
     wrapper_path = _CODEX_WRAPPER_PATH
     managed_env_path = _CODEX_MANAGED_ENV_PATH
     desired_command = python
-    desired_args = [str(wrapper_path)] if use_wrapper else ["-m", "puppetmaster.mcp_server"]
+    desired_args = [str(wrapper_path)] if use_wrapper else mcp_server_args()
     if use_wrapper:
         # Wrapper mode exists specifically to keep secret-like values and
         # env-file contents out of Codex TOML. Put the full effective env in
@@ -975,7 +988,7 @@ def install_codex_mcp(
                 existing_args = arg_blob.split()
         if (
             existing_command == desired_command
-            and existing_args == desired_args
+            and _same_cli_args(existing_args, desired_args)
             and existing_env == desired_env
             and managed_files_current
             and not force
@@ -1461,7 +1474,7 @@ def install_claude_mcp(
         )
 
     desired_command = python
-    desired_args = ["-m", "puppetmaster.mcp_server"]
+    desired_args = mcp_server_args()
 
     get_result: Optional[subprocess.CompletedProcess] = None
     try:
@@ -1480,7 +1493,7 @@ def install_claude_mcp(
         existing_command, existing_args = _parse_claude_mcp_get(get_result.stdout)
         if (
             existing_command == desired_command
-            and existing_args == desired_args
+            and _same_cli_args(existing_args, desired_args)
             and not force
         ):
             messages.append(
@@ -2132,7 +2145,7 @@ def build_hermes_mcp_entry(python_executable: str, *, prior: Optional[Mapping] =
     entry.pop("url", None)
     entry.pop("headers", None)
     entry["command"] = python_executable
-    entry["args"] = ["-m", "puppetmaster.mcp_server"]
+    entry["args"] = mcp_server_args()
     return entry
 
 
@@ -2482,7 +2495,7 @@ def build_pi_mcp_entry(python_executable: str, *, prior: Optional[Mapping] = Non
     entry.pop("url", None)
     entry.pop("headers", None)
     entry["command"] = python_executable
-    entry["args"] = ["-m", "puppetmaster.mcp_server"]
+    entry["args"] = mcp_server_args()
     entry["transport"] = "stdio"
     return entry
 
@@ -2817,12 +2830,12 @@ def omp_agent_dir(env: Optional[Mapping[str, str]] = None) -> Path:
 
 
 def build_omp_mcp_entry(python_executable: str, *, prior: Optional[Mapping] = None) -> dict:
-    """Build the OMP-native stdio MCP entry (``python -m puppetmaster.mcp_server``)."""
+    """Build the OMP-native stdio MCP entry (``mcp_server_args``)."""
     entry: dict = dict(prior) if isinstance(prior, Mapping) else {}
     entry.pop("url", None)
     entry.pop("headers", None)
     entry["command"] = python_executable
-    entry["args"] = ["-m", "puppetmaster.mcp_server"]
+    entry["args"] = mcp_server_args()
     entry["type"] = "stdio"
     return entry
 

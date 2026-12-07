@@ -21,6 +21,7 @@ from puppetmaster.diagnostics import (
     run_doctor,
 )
 from puppetmaster.installers import (
+    mcp_server_args,
     HandshakeResult,
     _package_paths_equivalent,
     _settings_has_package,
@@ -55,7 +56,7 @@ class PiInstallerTests(unittest.TestCase):
     def test_entry_targets_stdio_module(self) -> None:
         entry = build_pi_mcp_entry("/opt/py")
         self.assertEqual(entry["command"], "/opt/py")
-        self.assertEqual(entry["args"], ["-m", "puppetmaster.mcp_server"])
+        self.assertEqual(entry["args"], mcp_server_args())
         self.assertEqual(entry["transport"], "stdio")
 
     def test_install_is_idempotent(self) -> None:
@@ -67,7 +68,7 @@ class PiInstallerTests(unittest.TestCase):
             self.assertEqual(first.status, "installed")
             mcp = json.loads((agent / "mcp.json").read_text(encoding="utf-8"))
             entry = mcp["mcpServers"]["puppetmaster"]
-            self.assertEqual(entry["args"], ["-m", "puppetmaster.mcp_server"])
+            self.assertEqual(entry["args"], mcp_server_args())
             settings = json.loads((agent / "settings.json").read_text(encoding="utf-8"))
             packed = " ".join(str(item) for item in settings["packages"])
             self.assertTrue(str(pkg.resolve()) in packed or str(pkg) in packed)

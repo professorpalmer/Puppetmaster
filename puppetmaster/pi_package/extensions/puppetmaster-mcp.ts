@@ -24,6 +24,12 @@ function agentDir(): string {
   return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
 
+// Same text as _HOST_START in puppetmaster/child_python.py: start the server without the cwd on sys.path.
+const HOST_START =
+  "import sys; sys.path[:1] = [p for p in sys.path[:1] if p]; import runpy; " +
+  "runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)";
+const SERVER_ARGS = ["-c", HOST_START, "puppetmaster.mcp_server"];
+
 function loadMcpEntry(): { command: string; args: string[]; env?: Record<string, string> } {
   const mcpPath = join(agentDir(), "mcp.json");
   if (existsSync(mcpPath)) {
@@ -32,13 +38,13 @@ function loadMcpEntry(): { command: string; args: string[]; env?: Record<string,
     if (entry?.command) {
       return {
         command: String(entry.command),
-        args: Array.isArray(entry.args) ? entry.args.map(String) : ["-m", "puppetmaster.mcp_server"],
+        args: Array.isArray(entry.args) ? entry.args.map(String) : SERVER_ARGS,
         env: entry.env && typeof entry.env === "object" ? entry.env : undefined,
       };
     }
   }
   const python = process.env.PUPPETMASTER_PI_PYTHON || process.env.PYTHON || "python3";
-  return { command: python, args: ["-m", "puppetmaster.mcp_server"] };
+  return { command: python, args: SERVER_ARGS };
 }
 
 function schemaToTypebox(schema: unknown): TSchema {

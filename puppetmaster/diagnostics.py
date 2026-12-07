@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -75,6 +77,7 @@ def run_doctor(root: Path, state_dir: Optional[Path] = None) -> list[Check]:
         _guard("git-status", lambda: _git_clean_check(root)),
         _guard("agent-rules", lambda: _agent_rules_check(root)),
         _guard("hooks", lambda: _hooks_check(root)),
+        _guard("host-command-cwd", lambda: _host_command_cwd_check(root)),
     ]
     checks.extend(_guard_many(_credential_env_checks))
     checks.extend(_guard_many(_billing_checks))
@@ -555,6 +558,101 @@ def _hooks_check(root: Path, home: Optional[Path] = None) -> Check:
         "so hooks use a python that can import puppetmaster"
     )
     return Check("hooks", "warn", detail, evidence=evidence)
+
+
+def _legacy_mcp_entries(
+    root: Path,
+    home: Path,
+    env: Mapping[str, str],
+) -> list[tuple[str, str]]:
+    """``(file, fix command)`` for each Puppetmaster MCP entry in the old ``-m`` form."""
+    from puppetmaster.child_python import is_legacy_host_args
+    from puppetmaster.installers import (
+        _codex_config_path,
+        hermes_config_path,
+        omp_agent_dir,
+        pi_agent_dir,
+    )
+
+    json_files = (
+        (root / ".cursor" / "mcp.json", "puppetmaster install-cursor-mcp --workspace"),
+        (home / ".cursor" / "mcp.json", "puppetmaster install-cursor-mcp --global"),
+        (home / ".claude.json", "puppetmaster install-claude-mcp"),
+        (pi_agent_dir(env) / "mcp.json", "puppetmaster install-pi-mcp"),
+        (omp_agent_dir(env) / "mcp.json", "puppetmaster install-omp-mcp"),
+    )
+    found: list[tuple[str, str]] = []
+    for path, fix in json_files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        except (OSError, ValueError):
+            continue
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        entry = servers.get("puppetmaster") if isinstance(servers, dict) else None
+        if isinstance(entry, dict) and is_legacy_host_args(entry.get("args") or []):
+            found.append((str(path), fix))
+    hermes = hermes_config_path(env)
+    if hermes.is_file():
+        try:
+            import yaml  # type: ignore
+
+            config = yaml.safe_load(hermes.read_text(encoding="utf-8"))
+        except Exception:
+            config = None
+        servers = config.get("mcp_servers") if isinstance(config, dict) else None
+        entry = servers.get("puppetmaster") if isinstance(servers, dict) else None
+        if isinstance(entry, dict) and is_legacy_host_args(entry.get("args") or []):
+            found.append((str(hermes), "puppetmaster install-hermes-mcp"))
+    codex = _codex_config_path(env)
+    if codex.is_file():
+        try:
+            text = codex.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        table = re.search(r"^\s*\[mcp_servers\.puppetmaster\]\s*$(.*?)(?=^\s*\[|\Z)", text, re.M | re.S)
+        args = re.search(r'^\s*args\s*=\s*\[\s*"-m"', table.group(1), re.M) if table else None
+        if args:
+            found.append((str(codex), "puppetmaster install-codex-mcp"))
+    return found
+
+
+def _host_command_cwd_check(
+    root: Path,
+    home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Check:
+    """Warn when an installed MCP entry or hook command starts with ``python -m``.
+
+    Releases up to 1.53.1 wrote that form. The host starts it in the user
+    repository, so a repository ``json.py`` or ``puppetmaster/`` loads first."""
+    from puppetmaster.hook_installers import owned_legacy_hook_files
+
+    name = "host-command-cwd"
+    home_dir = home if home is not None else Path.home()
+    probe_env = env if env is not None else os.environ
+    fixes: list[str] = []
+    evidence: list[str] = []
+    for path, fix in _legacy_mcp_entries(root, home_dir, probe_env):
+        fixes.append(f"{path} (run `{fix}`)")
+        evidence.append(f"file:{path}")
+    for label in owned_legacy_hook_files(root, home=home):
+        if label.startswith("~/"):
+            fix = "puppetmaster install-hooks --global"
+        elif label.startswith("."):
+            fix = "puppetmaster install-hooks"
+        else:
+            fix = "puppetmaster install-hooks --global --target codex"
+        fixes.append(f"{label} (run `{fix}`)")
+        evidence.append(f"file:{label}")
+    if not fixes:
+        return Check(name, "ok", "no installed MCP entry or hook command starts with `python -m`")
+    return Check(
+        name,
+        "warn",
+        "these host commands start with `python -m`, so a file in the user repository "
+        "can replace a Puppetmaster module: " + "; ".join(fixes),
+        evidence=evidence,
+    )
 
 
 def _codex_check() -> Check:
