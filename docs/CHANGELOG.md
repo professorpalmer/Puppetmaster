@@ -1,3 +1,15 @@
+## v1.53.4 — 2026-12-10
+
+**A Claude worker that the plan limit refused moves to another adapter, and the alert gives the reset time.**
+
+- On a plan sign-in, Claude Code sends a `rate_limit_event` in `stream-json` output on each turn: the window type (`five_hour`, `seven_day`), its status (`allowed`, `allowed_warning`, `rejected`), its reset time and the used share. Puppetmaster read none of it. A run that the weekly window refused was `rate_limit` from its text, so the router moved the task to another Claude model on the same spent sign-in, and the provider circuit waited 30 s. On 2026-12-08, 38 workers failed in 76 s that way.
+- Each Claude worker run now uses `stream-json`. Before, read-only runs used `json`, which has no `rate_limit_event`. An explicit `output_format` in the payload still wins.
+- The worker receipt records the last event as `rate_limit` (`status`, `window`, `resets_at`, `utilization`). A field of the wrong type, a value that is not finite, an integer too long for a float, and a reset time after the year 9999 are dropped.
+- A failed run with status `rejected` is `billing_or_quota`, so the task moves to another adapter. The alert (`provider_body`) names the window, the reset time in UTC, and the `claude auth login` hint for a CLI that kept the old sign-in after an account switch.
+- Probed live with Claude Code 2.1.337: a read-only worker recorded `{status: allowed, window: seven_day, utilization: 0.43}`.
+- Audit gate (`hpf`): two audits (5 functions, then 1). The first confirmed 1 bug in the new code (`OverflowError` for an integer like `10**400`), closed in `55a35f9c` with a test that fails on the old code. 1 confirmed, 1 closed, 0 waived, about $0.43 API-equivalent on the plan.
+- Idea source: the Claude driver of GoyalIshaan/one_piece (MIT), which reads the same event. Code is ours.
+
 ## v1.53.3 — 2026-12-07
 
 **The `puppetmaster-learn` Hermes plugin is version 0.2.2.**
