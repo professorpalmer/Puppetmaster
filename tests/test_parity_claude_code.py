@@ -195,10 +195,11 @@ class StreamAttributionTests(unittest.TestCase):
         reports = [a for a in artifacts if a.type == ArtifactType.FINDING]
         self.assertTrue(any("Built a.py." in (a.payload.get("report") or "") for a in reports))
 
-    def test_read_only_and_explicit_formats_are_unchanged(self) -> None:
+    def test_read_only_streams_and_an_explicit_format_is_kept(self) -> None:
+        # Only the stream carries the plan account state (rate_limit_event).
         _, read_only = _run(_task(permission_mode="plan"), CLAUDE_RESULT)
-        self.assertEqual(_flag(read_only["command"], "--output-format"), "json")
-        self.assertNotIn("--verbose", read_only["command"])
+        self.assertEqual(_flag(read_only["command"], "--output-format"), "stream-json")
+        self.assertIn("--verbose", read_only["command"])
         _, explicit = _run(_task(permission_mode="acceptEdits", output_format="json"), CLAUDE_RESULT)
         self.assertEqual(_flag(explicit["command"], "--output-format"), "json")
 
@@ -240,3 +241,68 @@ class ErrorResultTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _limit_event(status: str, window: str = "seven_day", **extra) -> dict:
+    """A ``rate_limit_event`` in the shape Claude Code 2.1.337 sends (probed 2026-12-09)."""
+    info = {"status": status, "resetsAt": 1796958000, "rateLimitType": window,
+            "overageStatus": "rejected", "isUsingOverage": False,
+            "unifiedWindows": {window: {"utilization": 0.42, "resetsAt": 1796958000, "status": status}}}
+    info.update(extra)
+    return {"type": "rate_limit_event", "rate_limit_info": info, "session_id": NEW_SESSION}
+
+
+class PlanLimitTests(unittest.TestCase):
+    """A run refused by the plan account window is an account failure, with its reset time."""
+
+    LIMITED = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+               "session_id": NEW_SESSION, "result": "API Error: 429 usage_limit_reached",
+               "usage": {"input_tokens": 1, "output_tokens": 0}}
+
+    def test_rejected_window_is_an_account_failure_with_its_reset_time(self) -> None:
+        artifacts, _ = _run(_task(permission_mode="plan"),
+                            _stream(_limit_event("rejected"), self.LIMITED), returncode=1)
+        payload = artifacts[0].payload
+        self.assertEqual(payload["result"], "failed")
+        # rate_limit would re-route to another Claude model on the same spent sign-in.
+        self.assertEqual(payload["failure"], "billing_or_quota")
+        self.assertEqual(payload["rate_limit"], {"status": "rejected", "window": "seven_day",
+                                                 "resets_at": 1796958000, "utilization": 0.42})
+        self.assertIn("seven_day window", payload["provider_body"])
+        self.assertIn("It resets at 2026-12-11 03:00 UTC.", payload["provider_body"])
+        self.assertIn("claude auth login", payload["provider_body"])
+
+    def test_a_finished_run_keeps_its_work_and_records_the_state(self) -> None:
+        artifacts, _ = _run(_task(permission_mode="plan"),
+                            _stream(_limit_event("rejected"), RESULT), returncode=0)
+        payload = artifacts[0].payload
+        self.assertEqual((payload["result"], payload["failure"]), ("passed", None))
+        self.assertNotIn("provider_body", payload)
+        self.assertEqual(payload["rate_limit"]["status"], "rejected")
+
+    def test_an_allowed_window_keeps_the_old_failure_class(self) -> None:
+        artifacts, _ = _run(_task(permission_mode="plan"),
+                            _stream(_limit_event("allowed"), self.LIMITED), returncode=1)
+        payload = artifacts[0].payload
+        self.assertEqual(payload["failure"], "rate_limit")
+        self.assertNotIn("provider_body", payload)
+        self.assertEqual(payload["rate_limit"]["utilization"], 0.42)
+
+    def test_fields_of_the_wrong_type_are_dropped(self) -> None:
+        from puppetmaster.adapters.claude_code import claude_rate_limit_info, plan_limit_message
+        event = _limit_event("rejected", resetsAt=True, rateLimitType=5)
+        self.assertEqual(claude_rate_limit_info(_stream(event)), {"status": "rejected"})
+        self.assertIsNone(claude_rate_limit_info('{"type": "rate_limit_event", "rate_limit_info": "x"}'))
+        self.assertIsNone(claude_rate_limit_info(None))
+        # The CLI text is outside input: a value that no date can hold is dropped, not raised.
+        for bad in (float("inf"), float("nan"), 10 ** 20, 10 ** 400):
+            raw = json.dumps(_limit_event("rejected", resetsAt=bad))
+            self.assertNotIn("resets_at", claude_rate_limit_info(raw))
+        long_share = json.dumps(_limit_event("rejected", unifiedWindows={"seven_day": {"utilization": 10 ** 400}}))
+        self.assertNotIn("utilization", claude_rate_limit_info(long_share))
+        huge = json.dumps(_limit_event("rejected", unifiedWindows={"seven_day": {"utilization": float("inf")}}))
+        self.assertNotIn("utilization", claude_rate_limit_info(huge))
+        self.assertEqual(plan_limit_message({"status": "rejected"}),
+                         "Claude plan limit reached (usage window). Each Claude model on this sign-in "
+                         "shares the limit. After an account switch, run `claude auth login`.")
+        self.assertEqual(plan_limit_message({"status": "allowed_warning"}), "")

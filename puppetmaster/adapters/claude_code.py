@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional, Union
 
 from puppetmaster.codegraph import enrich_prompt_with_codegraph
-from puppetmaster.failure import claude_code_diagnosis, classify_claude_code_failure, json_output_diagnostic
+from puppetmaster.failure import (
+    BILLING_OR_QUOTA,
+    claude_code_diagnosis,
+    classify_claude_code_failure,
+    json_output_diagnostic,
+)
 from puppetmaster.models import Artifact, ArtifactType, Task
 from puppetmaster.usage import token_usage
 from puppetmaster.worker_attribution import (
@@ -241,11 +248,10 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
         lean_args = claude_lean_args(task.payload)
         if resume is not None:
             command_kwargs["resume_session_id"] = str(resume["session_id"])
-        # A write-capable run streams its tool use, which the write_scope gate
-        # reads to tell its writes from a concurrent writer's.
-        output_format = task.payload.get("output_format") or (
-            "stream-json" if write_capable else "json"
-        )
+        # Each run streams: a write-capable run's tool use lets the write_scope
+        # gate tell its writes from a concurrent writer's, and only the stream
+        # carries the plan account state (``rate_limit_event``).
+        output_format = task.payload.get("output_format") or "stream-json"
         command = facade("build_claude_code_command")(
             prompt=prompt,
             executable=[resolved, *command_base[1:]],
@@ -433,6 +439,17 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
             usage["real_cost_usd"] = float(provider_cost)
         # The CLI can end on an error result; the exit code alone does not say so.
         succeeded = completed.returncode == 0 and not (result_event or {}).get("is_error")
+        rate_limit = claude_rate_limit_info(completed.stdout)
+        failure = None
+        plan_limit = ""
+        if not succeeded:
+            failure = classify_claude_code_failure(
+                completed.stderr + "\n" + json_output_diagnostic(completed.stdout, claude_code_diagnosis))
+            plan_limit = plan_limit_message(rate_limit)
+            if plan_limit:
+                # The window belongs to the sign-in, so each Claude model shares
+                # it: the task must move to another adapter, not another model.
+                failure = BILLING_OR_QUOTA
         verification = verification_artifact(
             task=task,
             worker_id=worker_id,
@@ -451,7 +468,9 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
                 + (["bedrock:model-omitted"] if model_note else [])
             ),
             payload={
-                "failure": None if succeeded else classify_claude_code_failure(completed.stderr + "\n" + json_output_diagnostic(completed.stdout, claude_code_diagnosis)),
+                "failure": failure,
+                **({"provider_body": plan_limit} if plan_limit else {}),
+                **({"rate_limit": rate_limit} if rate_limit else {}),
                 "returncode": completed.returncode,
                 "session_id": claude_session_id_from_stdout(completed.stdout) or launched_session,
                 **resume_fields,
@@ -610,6 +629,72 @@ def claude_result_event(stdout: Optional[str]) -> Optional[dict]:
         if isinstance(event, dict) and event.get("type") == "result":
             found = event
     return found
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_LAST_EPOCH_SECOND = 253402300799  # 9999-12-31 23:59:59 UTC, the last time datetime can hold
+
+
+def _number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # json.loads gives an int of any length
+        return None
+    return number if math.isfinite(number) else None
+
+
+def claude_rate_limit_info(stdout: Optional[str]) -> Optional[dict]:
+    """The plan account state from the last ``rate_limit_event`` of ``stream-json`` stdout, or None.
+
+    On a plan sign-in Claude Code sends one each turn: the status of the
+    account window (``allowed``, ``allowed_warning``, ``rejected``), its type
+    (``five_hour``, ``seven_day``), its reset time and the used share. The
+    record keeps only fields of the right type.
+    """
+    found: Optional[dict] = None
+    for raw in ("" if stdout is None else str(stdout)).splitlines():
+        line = raw.strip()
+        if not line.startswith("{") or "rate_limit_event" not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "rate_limit_event" \
+                and isinstance(event.get("rate_limit_info"), dict):
+            found = event["rate_limit_info"]
+    if found is None:
+        return None
+    record: dict[str, Any] = {}
+    if isinstance(found.get("status"), str):
+        record["status"] = found["status"]
+    window = found.get("rateLimitType")
+    if isinstance(window, str):
+        record["window"] = window
+    resets_at = _number(found.get("resetsAt"))
+    if resets_at is not None and 0 < resets_at <= _LAST_EPOCH_SECOND:
+        record["resets_at"] = int(resets_at)
+    windows = found.get("unifiedWindows")
+    detail = windows.get(window) if isinstance(windows, dict) and isinstance(window, str) else None
+    utilization = _number(detail.get("utilization")) if isinstance(detail, dict) else None
+    if utilization is not None:
+        record["utilization"] = utilization
+    return record or None
+
+
+def plan_limit_message(rate_limit: Optional[dict]) -> str:
+    """The alert text for a run that the plan account window refused, or "" when it did not."""
+    if not rate_limit or rate_limit.get("status") != "rejected":
+        return ""
+    window = rate_limit.get("window") or "usage"
+    text = f"Claude plan limit reached ({window} window)."
+    if rate_limit.get("resets_at"):
+        when = _EPOCH + timedelta(seconds=rate_limit["resets_at"])
+        text += f" It resets at {when.strftime('%Y-%m-%d %H:%M UTC')}."
+    return text + (" Each Claude model on this sign-in shares the limit."
+                   " After an account switch, run `claude auth login`.")
 
 
 def build_claude_code_command(
