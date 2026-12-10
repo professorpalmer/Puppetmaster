@@ -295,9 +295,11 @@ class PlanLimitTests(unittest.TestCase):
         self.assertIsNone(claude_rate_limit_info('{"type": "rate_limit_event", "rate_limit_info": "x"}'))
         self.assertIsNone(claude_rate_limit_info(None))
         # The CLI text is outside input: a value that no date can hold is dropped, not raised.
-        for bad in (float("inf"), float("nan"), 10 ** 20):
+        for bad in (float("inf"), float("nan"), 10 ** 20, 10 ** 400):
             raw = json.dumps(_limit_event("rejected", resetsAt=bad))
             self.assertNotIn("resets_at", claude_rate_limit_info(raw))
+        long_share = json.dumps(_limit_event("rejected", unifiedWindows={"seven_day": {"utilization": 10 ** 400}}))
+        self.assertNotIn("utilization", claude_rate_limit_info(long_share))
         huge = json.dumps(_limit_event("rejected", unifiedWindows={"seven_day": {"utilization": float("inf")}}))
         self.assertNotIn("utilization", claude_rate_limit_info(huge))
         self.assertEqual(plan_limit_message({"status": "rejected"}),

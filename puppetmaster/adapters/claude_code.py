@@ -638,7 +638,11 @@ _LAST_EPOCH_SECOND = 253402300799  # 9999-12-31 23:59:59 UTC, the last time date
 def _number(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if math.isfinite(value) else None
+    try:
+        number = float(value)
+    except OverflowError:  # json.loads gives an int of any length
+        return None
+    return number if math.isfinite(number) else None
 
 
 def claude_rate_limit_info(stdout: Optional[str]) -> Optional[dict]:
