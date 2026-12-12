@@ -1,3 +1,15 @@
+## Unreleased
+
+**`puppetmaster bakeoff`: a blind A/B bake-off of two arms with a fixed rule.**
+
+- Our A/B studies had no fixed rule for when a result is "ahead". `bakeoff pairs <dir>` writes blind judge folders with neutral names from `<dir>/arms/<arm>/<brief>/`. Each pair is written two times, with A and B swapped. It adds an identical control pair (the judge must say tie) and two planted-bad control pairs (the judge must pick the good side).
+- A leak scan refuses a judge folder whose file names or text hold an arm name, and names the file and the line.
+- The folder-to-arm map goes to `key.json`. The command prints its SHA-256 before any judge starts and writes it to `seal.txt`.
+- `bakeoff score <dir>` refuses a key whose hash changed. A pair is decisive only when both orders pick the same arm. A verdict whose `why` names an arm or whose `sealed` value does not match is void. A failed control or a missing verdict withholds the result.
+- Exact two-sided sign test (stdlib). The word is "ahead" or "behind" only with at least 6 decisive pairs and p < 0.05. Else it is "not shown", with each reason. Failed runs, ties and flips stay in the count. Output: `report.json`, `report.md`. Exit code 2 when the word is not shown.
+- The module starts no judge. `docs/BAKEOFF.md` tells how to run one fresh worker or flow agent node for each folder, with no path to `key.json`.
+- Idea from DeadInternetStudios/100x-engineer-skill, MIT; code ours. It is not `flow compare`, which compares flow paths and cost.
+
 ## v1.53.4 — 2026-12-10
 
 **A Claude worker that the plan limit refused moves to another adapter, and the alert gives the reset time.**

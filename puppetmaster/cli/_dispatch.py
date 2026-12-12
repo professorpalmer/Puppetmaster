@@ -616,6 +616,10 @@ def _main(argv: Optional[list[str]] = None) -> int:
         os.environ["PUPPETMASTER_MAX_OUTPUT_BYTES"] = str(args.max_output_bytes)
     if args.command == "setup" and getattr(args, "verify_first_run", None) is not None:
         return _run_setup(args)
+    if args.command == "bakeoff":
+        from puppetmaster import bakeoff
+
+        return bakeoff.run_command(args)
     state_dir = _resolve_command_state_dir(args)
     reference = None
     if args.command in ('job-summaries', 'job-summary-changes', 'selected-economics'):
