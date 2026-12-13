@@ -24,6 +24,7 @@ This module never starts a judge. It does not compare flow shapes: that is
 from __future__ import annotations
 
 import hashlib
+import codecs
 import json
 import math
 import random
@@ -74,6 +75,18 @@ def names_arm(text: str, arms: list[str]) -> bool:
     return bool(_name_pattern(arms).search(text or ""))
 
 
+def _file_text(data: bytes) -> str:
+    """Text of a file as a judge can read it: UTF-32 and UTF-16 by byte order mark, else UTF-8.
+
+    NUL bytes are dropped, so UTF-16 text with no byte order mark also shows its letters.
+    """
+    for bom, codec in ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+                       (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")):
+        if data.startswith(bom):
+            return data.decode(codec, errors="replace").replace("\x00", "")
+    return data.decode("utf-8-sig", errors="replace").replace("\x00", "")
+
+
 def scan(folder: Path, arms: list[str]) -> list[dict]:
     """Find each arm name in the file names and text of one judge folder.
 
@@ -91,7 +104,7 @@ def scan(folder: Path, arms: list[str]) -> list[dict]:
         # A verdict.json inside A/ or B/ is arm output and gets the scan.
         if not path.is_file() or path == folder / "verdict.json":
             continue
-        text = path.read_bytes().decode("utf-8", errors="replace")
+        text = _file_text(path.read_bytes())
         # Lines end at "\n" only: splitlines() also breaks at form feed,
         # U+2028 and others, so its line numbers do not match an editor.
         for number, line in enumerate(text.split("\n"), start=1):

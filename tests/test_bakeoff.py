@@ -118,6 +118,14 @@ class BakeoffTests(unittest.TestCase):
         self.assertFalse(bakeoff.names_arm("", []))
         self.assertFalse(bakeoff.names_arm("a b.", ["", ""]))
 
+    def test_scan_reads_utf16_text(self):
+        folder = Path(self._tmp.name) / "g"
+        (folder / "A").mkdir(parents=True)
+        (folder / "A" / "bom.txt").write_bytes("by the solo run\n".encode("utf-16"))
+        (folder / "A" / "plain.txt").write_bytes("by the swarm run\n".encode("utf-16-be"))
+        leaks = bakeoff.scan(folder, list(ARMS))
+        self.assertEqual(sorted(Path(leak["file"]).name for leak in leaks), ["bom.txt", "plain.txt"])
+
     def test_scan_counts_lines_at_newlines_only(self):
         folder = Path(self._tmp.name) / "g"
         (folder / "A").mkdir(parents=True)
