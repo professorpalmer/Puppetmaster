@@ -105,6 +105,19 @@ class BakeoffTests(unittest.TestCase):
                 bad_text = (self.root / "judge" / folder_id / bad / "answer.txt").read_text()
                 self.assertLess(len(bad_text), len(good_text))
 
+    def test_scan_reads_a_verdict_file_below_the_folder_root(self):
+        folder = Path(self._tmp.name) / "g"
+        (folder / "A" / "sub").mkdir(parents=True)
+        (folder / "A" / "sub" / "verdict.json").write_text('{"by": "solo"}\n', encoding="utf-8")
+        (folder / "verdict.json").write_text('{"why": "solo"}\n', encoding="utf-8")
+        leaks = bakeoff.scan(folder, list(ARMS))
+        files = [Path(leak["file"]).relative_to(folder).as_posix() for leak in leaks]
+        self.assertEqual(files, ["A/sub/verdict.json"])
+
+    def test_no_arm_names_match_nothing(self):
+        self.assertFalse(bakeoff.names_arm("", []))
+        self.assertFalse(bakeoff.names_arm("a b.", ["", ""]))
+
     def test_leak_scan_names_file_and_line(self):
         build(self.root)
         leaky = self.root / "arms" / "swarm" / "brief3" / "answer.txt"

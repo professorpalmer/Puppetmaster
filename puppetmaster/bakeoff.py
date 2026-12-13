@@ -64,6 +64,8 @@ def sign_test(wins: int, decisive: int) -> float:
 
 def _name_pattern(names: list[str]) -> "re.Pattern[str]":
     parts = sorted({re.escape(n) for n in names if n}, key=len, reverse=True)
+    if not parts:
+        return re.compile(r"(?!)")  # no arm name: nothing can leak
     return re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(parts) + r")(?![A-Za-z0-9])", re.IGNORECASE)
 
 
@@ -85,7 +87,9 @@ def scan(folder: Path, arms: list[str]) -> list[dict]:
         rel = path.relative_to(folder).as_posix()
         if pattern.search(rel):
             leaks.append({"file": str(path), "line": 0, "text": rel})
-        if not path.is_file() or path.name == "verdict.json":
+        # Only the judge's own verdict in the folder root is skipped.
+        # A verdict.json inside A/ or B/ is arm output and gets the scan.
+        if not path.is_file() or path == folder / "verdict.json":
             continue
         text = path.read_bytes().decode("utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), start=1):
