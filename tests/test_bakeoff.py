@@ -118,6 +118,24 @@ class BakeoffTests(unittest.TestCase):
         self.assertFalse(bakeoff.names_arm("", []))
         self.assertFalse(bakeoff.names_arm("a b.", ["", ""]))
 
+    def test_scan_counts_lines_at_newlines_only(self):
+        folder = Path(self._tmp.name) / "g"
+        (folder / "A").mkdir(parents=True)
+        (folder / "A" / "answer.txt").write_text("one\fpage\u2028two\nthe solo run\n", encoding="utf-8")
+        leaks = bakeoff.scan(folder, list(ARMS))
+        self.assertEqual([leak["line"] for leak in leaks], [2])
+
+    def test_report_table_keeps_a_pipe_in_a_brief_name_in_one_cell(self):
+        report = {
+            "subject": "s", "baseline": "b", "word": "not shown", "statement": "x", "briefs": 1,
+            "decisive": 0, "wins": 0, "losses": 0, "ties": 1, "flips": 0, "splits": 0, "void": 0,
+            "missing": 0, "failed_runs": [], "p_two_sided": 1.0, "controls": [], "seal": "h",
+            "rule": {"min_decisive": 6, "alpha": 0.05}, "reasons": [],
+            "pairs": [{"brief": "x|y\\", "outcome": "tie", "failed_runs": ["a|b"]}],
+        }
+        row = [line for line in bakeoff.report_markdown(report).splitlines() if line.startswith("| x")][0]
+        self.assertEqual(row, "| x\\|y\\\\ | tie | a\\|b |")
+
     def test_leak_scan_names_file_and_line(self):
         build(self.root)
         leaky = self.root / "arms" / "swarm" / "brief3" / "answer.txt"

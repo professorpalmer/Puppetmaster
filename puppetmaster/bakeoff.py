@@ -92,7 +92,9 @@ def scan(folder: Path, arms: list[str]) -> list[dict]:
         if not path.is_file() or path == folder / "verdict.json":
             continue
         text = path.read_bytes().decode("utf-8", errors="replace")
-        for number, line in enumerate(text.splitlines(), start=1):
+        # Lines end at "\n" only: splitlines() also breaks at form feed,
+        # U+2028 and others, so its line numbers do not match an editor.
+        for number, line in enumerate(text.split("\n"), start=1):
             if pattern.search(line):
                 leaks.append({"file": str(path), "line": number, "text": line.strip()[:200]})
     return leaks
@@ -421,6 +423,12 @@ def score(root: Path, *, seal: Optional[str] = None, subject: Optional[str] = No
     }
 
 
+def _cell(text: str) -> str:
+    """*text* as one Markdown table cell: a pipe or a line break in a folder name does not add a cell."""
+    text = str(text).replace("\\", "\\\\").replace("|", "\\|")
+    return " ".join(text.splitlines())
+
+
 def report_markdown(report: dict) -> str:
     lines = [
         f"# Bake-off: {report['subject']} against {report['baseline']}",
@@ -445,7 +453,8 @@ def report_markdown(report: dict) -> str:
         lines += ["## Why not shown", ""] + [f"- {r}" for r in report["reasons"]] + [""]
     lines += ["## Pairs", "", "| Brief | Outcome | Failed runs |", "| --- | --- | --- |"]
     for pair in report["pairs"]:
-        lines.append(f"| {pair['brief']} | {pair['outcome']} | {', '.join(pair['failed_runs']) or '-'} |")
+        failed = ", ".join(pair["failed_runs"]) or "-"
+        lines.append(f"| {_cell(pair['brief'])} | {_cell(pair['outcome'])} | {_cell(failed)} |")
     return "\n".join(lines) + "\n"
 
 
