@@ -1,4 +1,4 @@
-## Unreleased
+## v1.54.0 — 2026-12-12
 
 **`puppetmaster bakeoff`: a blind A/B bake-off of two arms with a fixed rule.**
 
@@ -9,6 +9,8 @@
 - Exact two-sided sign test (stdlib). The word is "ahead" or "behind" only with at least 6 decisive pairs and p < 0.05. Else it is "not shown", with each reason. Failed runs, ties and flips stay in the count. Output: `report.json`, `report.md`. Exit code 2 when the word is not shown.
 - The module starts no judge. `docs/BAKEOFF.md` tells how to run one fresh worker or flow agent node for each folder, with no path to `key.json`.
 - Idea from DeadInternetStudios/100x-engineer-skill, MIT; code ours. It is not `flow compare`, which compares flow paths and cost.
+- The leak scan reads a `verdict.json` in an arm folder (only the judge's own verdict in the folder root is skipped), reads UTF-16 and UTF-32 text by byte order mark, and counts lines at newlines only. A pipe in a brief name stays in one cell of the `report.md` table.
+- Audit gate (`hpf`, every function reviewed, `_main` and `build_parser` with `--max-lines 3200`): three audits (20, 3, 2 functions), 4 confirmed, 4 closed, 0 waived, about $6 API-equivalent on the plan. Each fix has a test that fails on the old code.
 
 ## v1.53.4 — 2026-12-10
 
