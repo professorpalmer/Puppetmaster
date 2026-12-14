@@ -438,10 +438,15 @@ def add_leftovers(report: Dict[str, object], cwd: str, *, limit: int = 50) -> Di
         # Each record ends at a newline. splitlines() also cuts at a form feed inside a line.
         # `git grep -w` reads only ASCII letters as word characters: `café` matches in `caféé`.
         whole = re.compile(r"(?<!\w)" + re.escape(old_name) + r"(?!\w)")
-        for line in found.split("\n"):
-            parts = line.split("\0", 2)
-            if len(parts) == 3 and parts[1].isdigit() and whole.search(parts[2]):
-                places.append({"path": parts[0], "line": int(parts[1]), "text": _cut(parts[2].strip())})
+        # Each record is `path NUL line NUL text NEWLINE`. A path can hold a
+        # newline, so the records are read by their NUL fields.
+        fields = found.split("\0")
+        path = fields[0]
+        for index in range(1, len(fields) - 1, 2):
+            text, _, following = fields[index + 1].partition("\n")
+            if fields[index].isdigit() and whole.search(text):
+                places.append({"path": path, "line": int(fields[index]), "text": _cut(text.strip())})
+            path = following
         places.sort(key=lambda place: (place["path"], place["line"]))
         pattern["leftovers"] = places[:limit]
         pattern["leftovers_omitted"] = max(0, len(places) - limit)

@@ -24,8 +24,9 @@ _TEXT_CHARS = 300
 _LIST_ITEMS = 8
 _PATH_CHARS = 1024
 _SUMMARY_ITEMS = 8
-_MARKER = "DECISIONS:"
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
+_MARKER_LINE = re.compile(r"[`*]*DECISIONS[`*]*:(.*)\Z", re.DOTALL)
+_FENCE_CLOSE = re.compile(r"\s*`{3,}\Z")
 _FENCE_OPEN = re.compile(r"^(?:`{3,}[\w+-]*|`+)\s*")
 
 INSTRUCTION = (
@@ -76,18 +77,19 @@ def parse(text: object) -> Optional[Report]:
     # Only a newline or a carriage return ends a line. splitlines() also cuts at
     # U+2028 and other separators that a JSON string can hold.
     lines = _LINE_BREAK.split(text)
-    start = next((index for index in range(len(lines) - 1, -1, -1)
-                  if lines[index].strip().strip("`*").startswith(_MARKER)), None)
-    if start is None:
+    found = next(((index, match) for index in range(len(lines) - 1, -1, -1)
+                  for match in [_MARKER_LINE.match(lines[index].strip())] if match), None)
+    if found is None:
         return None
-    # The marker can be bold, and the list can be inline code or a fence that
-    # opens on the marker line: `**DECISIONS:** `[...]``, `DECISIONS: ```json`.
-    body = [_FENCE_OPEN.sub("", lines[start].strip().strip("`*")[len(_MARKER):].lstrip(" \t*"), count=1)]
+    start, marker = found
+    # The marker can be bold or code (`**DECISIONS:**`, `**DECISIONS**:`), and
+    # the list can be inline code or a fence that opens on the marker line.
+    body = [_unfence(marker.group(1).strip(" \t*")).strip(" \t`")]
     for line in lines[start + 1:]:
         if line.strip().startswith("VERDICT:"):
             break
-        body.append(line)
-    payload = "\n".join(line for line in body if not line.strip().startswith("```")).strip()
+        body.append(_unfence(line.strip()) if line.strip().startswith("```") else line)
+    payload = "\n".join(body).strip()
     try:
         entries = json.JSONDecoder().raw_decode(payload)[0] if payload else None
     except ValueError:
@@ -115,6 +117,11 @@ def _decision(entry: Any) -> Optional[Decision]:
         revert=_line(entry.get("revert")),
         files=_paths(entry.get("files")),
     )
+
+
+def _unfence(text: str) -> str:
+    """The text of a line without a fence that opens or closes on it: ```json [...]``` gives [...]."""
+    return _FENCE_CLOSE.sub("", _FENCE_OPEN.sub("", text, count=1))
 
 
 def _line(value: Any) -> str:

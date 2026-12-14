@@ -183,6 +183,25 @@ class CollapseTests(unittest.TestCase):
             self.assertEqual([(place["path"], place["line"]) for place in report["patterns"][0]["leftovers"]],
                              [("other.py", 2)])
 
+    @unittest.skipUnless(HAS_GIT and sys.platform != "win32", "needs git and a newline in a file name")
+    def test_a_file_name_with_a_newline_is_the_path_of_its_place(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            for name in ("a", "b", "c"):
+                (work / f"m{name}.py").write_text("v = old_name(1)\n", encoding="utf-8")
+            (work / "a\nb.py").write_text("y = old_name(2)\nz = 3\nw = old_name(4)\n", encoding="utf-8")
+            (work / "z.py").write_text("q = old_name(5)\n", encoding="utf-8")
+            git(work, "init", "-q", ".")
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "base")
+            for name in ("a", "b", "c"):
+                (work / f"m{name}.py").write_text("v = new_name(1)\n", encoding="utf-8")
+            report = collapse.add_leftovers(collapse.collapse(collapse.parse_diff(collapse.git_diff(str(work)))),
+                                            str(work))
+            self.assertEqual([(place["path"], place["line"], place["text"]) for place in report["patterns"][0]["leftovers"]],
+                             [("a\nb.py", 1, "y = old_name(2)"), ("a\nb.py", 3, "w = old_name(4)"),
+                              ("z.py", 1, "q = old_name(5)")])
+
     @unittest.skipUnless(HAS_GIT, "git is not installed")
     def test_a_changed_file_with_no_hunk_is_a_changed_path(self):
         with TemporaryDirectory() as tmp:
@@ -243,6 +262,15 @@ class DecisionRecordTests(unittest.TestCase):
     def test_a_line_separator_inside_a_json_string_is_kept(self):
         report = decision_record.parse('DECISIONS: [{"choice": "a\u2028b"}]\nVERDICT: PASS - ok')
         self.assertEqual((report.decisions[0].choice, report.dropped), ("a b", 0))
+
+
+    def test_each_marker_form_and_a_one_line_fence_are_read(self):
+        for text in ('**DECISIONS**: [{"choice": "a"}]', '`DECISIONS`: [{"choice": "a"}]',
+                     'DECISIONS:\n```json [{"choice": "a"}]```', 'DECISIONS:\n```json\n[{"choice": "a"}]\n```',
+                     '**DECISIONS:**\n[{"choice": "a"}]\nVERDICT: PASS - ok'):
+            report = decision_record.parse(text)
+            self.assertEqual((len(report.decisions), report.dropped), (1, 0), text)
+        self.assertIsNone(decision_record.parse("NO DECISIONS: [1]"))
 
 
 class FlowTests(unittest.TestCase):
