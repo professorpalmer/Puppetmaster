@@ -92,7 +92,7 @@ def parse(text: object) -> Optional[Report]:
     payload = "\n".join(body).strip()
     try:
         entries = json.JSONDecoder().raw_decode(payload)[0] if payload else None
-    except ValueError:
+    except (ValueError, RecursionError):  # a very deep list is an unreadable block
         return Report((), dropped=1)
     if not isinstance(entries, list):
         return Report((), dropped=1)

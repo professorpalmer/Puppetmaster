@@ -273,6 +273,11 @@ class DecisionRecordTests(unittest.TestCase):
         self.assertIsNone(decision_record.parse("NO DECISIONS: [1]"))
 
 
+    def test_a_very_deep_list_is_an_unreadable_block(self):
+        report = decision_record.parse("DECISIONS: " + "[" * 200000 + "]" * 200000)
+        self.assertEqual((report.decisions, report.dropped), ((), 1))
+
+
 class FlowTests(unittest.TestCase):
     @unittest.skipUnless(HAS_GIT, "git is not installed")
     def test_the_old_path_of_a_work_tree_rename_is_not_a_changed_file(self):
