@@ -41,7 +41,7 @@ No agent CLI? The built-in `agentic` adapter needs only a provider API key. For 
 
 | Doc | What it covers |
 |---|---|
-| [Flows](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/FLOWS.md) | Write one graph. Puppetmaster walks it and wakes you when it is done |
+| [Flows](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/FLOWS.md) | Write one graph. Puppetmaster walks it, wakes you when it is done, and writes one page to review and sign |
 | [Adapters](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/ADAPTERS.md) | Worker adapters and how to add one |
 | [Model routing](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/MODEL_ROUTING.md) | Router policies and the model registry |
 | [Concurrent sessions](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/CONCURRENT_SESSIONS.md) | State scope, worktrees, and many sessions at once |

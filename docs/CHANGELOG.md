@@ -1,3 +1,18 @@
+## v1.55.0 — 2026-12-14
+
+**A flow run gives one page to review and sign: decisions, patterns, gaps, and a sign-off bound to the diff.**
+
+- A swarm can write code faster than a person can review it. This release makes the result of a flow run quicker to read. The tools do not replace the checks. `docs/FLOWS.md` ("Make the result quick to review") has the details.
+- Decision record. With `decisions: true` in `defaults` or on one agent node, each build agent reports the choices that its task did not specify, in a `DECISIONS:` JSON block before its verdict: choice, alternatives, reason, revert, scope (`local`, `interface`, `external`), files. The runtime records a missing block and each file that a decision names but the worker did not change. `puppetmaster flow decisions <run_id>` and MCP `puppetmaster_flow` `action: "decisions"` list them, widest scope first. Off by default. A graph without it sends the same task text as before.
+- Pattern collapse. `puppetmaster collapse` groups the hunks of a diff that apply one exact substitution. You read the substitution once, three samples, and each deviation. For a pattern that replaces one name, a whole-word search of the repository lists each place that still has the old name. New files that git does not ignore are in the diff.
+- Review page. `puppetmaster flow review <run_id>` writes `review.md` and `review.json` beside the run record, from the run record, the checkout and git. No model writes it. Sections: not verified (each gap that the runtime can see), read first (the changed files in the order to read them, with the reason for each), decisions, deviations, patterns, evidence (each node, and the command to run a check again). MCP: `action: "review"`.
+- Run base. A top run records its base commit and the files that had changes before it started. A follow-up run keeps the base of the first run when there was no commit between them, so its page shows the full change.
+- Sign-off. `puppetmaster flow signoff <run_id> approve|reject [--note]` writes `signoff.json` with the login, the time and the digest of the diff. It is refused when the checkout does not have the content of the page. A later change shows the sign-off as not current. The MCP tool has no sign-off action, and a worker process is refused.
+- A long worker reply: the decision block is read from the capture of the full reply when the receipt keeps only its end.
+- Installed rules: a new line "Make it quick to review" tells the pilot to set `decisions: true` and to give the review page to the person.
+- Older faults that the audit found and this release corrects: `puppetmaster watch` stops at each terminal status (it ran to the last tick on a cancelled or stalled job). `puppetmaster finalize` does not complete a cancelled job. A `finish` value that is not text is a validation problem (it raised `TypeError`). When two receipts of one task have the same time and rank, the receipt stored last counts. On a retry of a parallel node, a branch that an earlier attempt settled adds no usage again. Feedback that names `data.py` does not select the map item or branch that owns `a.py`.
+- Audit gate (`hpf` 0.10.0, every function reviewed, `--max-lines 3200`): seven audits (76, 24, 15, 7, 4, 3, 1 functions), 50 confirmed (24, 12, 5, 6, 2, 1, 0; 6 of them in older code), 50 closed, 0 waived, about $38 API-equivalent on the plan. Most faults were edge cases of text parsing: diff headers, line breaks, Markdown and git output. Each fix has a test in `tests/test_hpfix_review_1_55.py` that fails on the old code.
+
 ## v1.54.0 — 2026-12-12
 
 **`puppetmaster bakeoff`: a blind A/B bake-off of two arms with a fixed rule.**

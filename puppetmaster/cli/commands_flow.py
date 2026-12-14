@@ -70,6 +70,24 @@ def add_flow_parser(subcommands: Any) -> None:
     claim.add_argument("run_id")
     claim.add_argument("paths", nargs="+", help="Paths or globs relative to the checkout.")
 
+    decisions = with_cwd(actions.add_parser(
+        "decisions", help="The decisions the build workers of a run reported, widest scope first."))
+    decisions.add_argument("run_id")
+    decisions.add_argument("--markdown", action="store_true", help="Print a page to read, not JSON.")
+
+    review = with_cwd(actions.add_parser(
+        "review", help="Write the page for the person who signs a run: what is not verified, "
+                       "the files to read first, the decisions, each hunk outside a pattern."))
+    review.add_argument("run_id")
+    review.add_argument("--markdown", action="store_true", help="Print the page, not the compact JSON.")
+
+    signoff = with_cwd(actions.add_parser(
+        "signoff", help="Record your verdict on the review page of a run. Refused when the "
+                        "checkout changed after the page was written."))
+    signoff.add_argument("run_id")
+    signoff.add_argument("verdict", choices=["approve", "reject"])
+    signoff.add_argument("--note", default="")
+
     listing = with_cwd(actions.add_parser("list", help="Recent runs."))
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--all", action="store_true", help="Include map item runs.")
@@ -108,6 +126,14 @@ def run_flow_command(args: argparse.Namespace, state_dir: Path) -> int:
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    if args.flow_action == "decisions" and params.get("markdown"):
+        from puppetmaster import decision_record
+
+        sys.stdout.write(decision_record.render_markdown(body))
+        return code
+    if args.flow_action == "review" and params.get("markdown"):
+        sys.stdout.write(Path(body["page"]).read_text(encoding="utf-8"))
+        return code
     print(json.dumps(body, indent=2, default=str))
     return code
 
@@ -172,6 +198,27 @@ def flow_action(state_dir: Path, action: str, params: dict, *, backend: str = "s
         return _summary(state_dir, run, since=int(params.get("since") or 0)), _exit(run.status)
     if action == "show":
         return flow.load_run(state_dir, run_id).to_dict(), EXIT_DONE
+    if action == "decisions":
+        from puppetmaster import decision_record
+
+        return decision_record.report(flow.load_run(state_dir, run_id).results), EXIT_DONE
+    if action == "review":
+        from puppetmaster import flow_review
+
+        run = flow.load_run(state_dir, run_id)
+        if run.parent:
+            raise ValueError(f"{run_id} is a map item run; review its top run {run.parent.get('run_id')}")
+        return flow_review.write(state_dir, run), EXIT_DONE
+    if action == "signoff":
+        from puppetmaster import flow_review
+
+        if params.get("answered_via") == "mcp":
+            # The verdict is the person's. An agent that signs its own work is no review.
+            raise ValueError(f"a sign-off is the person's own: they run "
+                             f"`puppetmaster flow signoff {run_id} approve|reject` in a terminal")
+        return flow_review.sign(state_dir, flow.load_run(state_dir, run_id), str(params.get("verdict") or ""),
+                                by=f"cli:{flow._whoami() or 'unknown'}",
+                                note=str(params.get("note") or "")), EXIT_DONE
     if action == "wait":
         run = flow.wait_for_event(state_dir, run_id, _block(params.get("timeout"), max_block_seconds))
         return _summary(state_dir, run, since=int(params.get("since") or 0)), _exit(run.status)

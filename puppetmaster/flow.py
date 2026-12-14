@@ -69,6 +69,7 @@ from puppetmaster.models import ArtifactType, JobStatus, TaskStatus, now_iso
 from puppetmaster.proc_identity import pid_reused, process_identity
 from puppetmaster.swarm_reasoning import EFFORTS, WorkerEffortError, operator_effort_profile
 from puppetmaster.worker_verdict import parse_terminal_verdict
+from puppetmaster import decision_record
 
 NODE_KINDS = ("agent", "judge", "parallel", "map", "shell", "gate", "set", "end")
 # Reasoning effort, cheapest first; escalation walks up this ladder.
@@ -203,12 +204,14 @@ def validate_graph(graph: Any, *, child: bool = False, depth: int = 0,
 
 def _effort_problems(obj: dict, where: str) -> list[str]:
     problems = []
-    if "finish" in obj and obj["finish"] not in FINISH_INSTRUCTIONS:
+    if "finish" in obj and not (isinstance(obj["finish"], str) and obj["finish"] in FINISH_INSTRUCTIONS):
         problems.append(f"{where} finish must be one of {', '.join(FINISH_INSTRUCTIONS)}")
     if "effort" in obj and obj["effort"] not in EFFORTS:
         problems.append(f"{where} effort must be one of {', '.join(EFFORTS)}")
     if "escalate" in obj and not isinstance(obj["escalate"], bool):
         problems.append(f"{where} escalate must be true or false")
+    if "decisions" in obj and not isinstance(obj["decisions"], bool):
+        problems.append(f"{where} decisions must be true or false")
     if "escalate_model" in obj and not (isinstance(obj["escalate_model"], str) and obj["escalate_model"]):
         problems.append(f"{where} escalate_model must be a model name")
     try:
@@ -489,6 +492,10 @@ class NodeOutcome:
     logs: list[str] = field(default_factory=list)
     # A judge's view of the files it reviewed: digest, count and per-file hashes.
     reviewed: Optional[dict] = None
+    # A build worker's decision record (``decisions: true``); None when not asked.
+    decisions: Optional[dict] = None
+    # The ``DECISIONS:`` block as the worker wrote it, before the check against its files.
+    decision_report: Optional[decision_record.Report] = None
 
     def brief(self) -> dict:
         brief = {"ok": self.ok, "verdict": self.verdict, "reason": self.reason,
@@ -497,6 +504,8 @@ class NodeOutcome:
             brief["logs"] = self.logs
         if self.reviewed:
             brief["reviewed"] = self.reviewed
+        if self.decisions is not None:
+            brief["decisions"] = self.decisions
         return brief
 
 
@@ -729,6 +738,9 @@ class FlowRun:
     worker_mode: str = "inline"
     parent: Optional[dict] = None
     continued_from: Optional[str] = None
+    # Where the checkout stood when a top run started: the commit, and the
+    # files that already had changes. A review reads the run's diff from it.
+    base: Optional[dict] = None
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
 
@@ -886,13 +898,49 @@ def new_run(state_dir: Path, graph: dict, input_text: str = "", *,
         seeded.update(prior.state)
         backend, worker_mode = prior.backend, worker_mode or prior.worker_mode
     seeded.update(state or {})
+    checkout = None if child else _checkout_base(graph["cwd"])
+    if continue_from and checkout and (prior.base or {}).get("commit") == checkout["commit"]:
+        # No commit since the first run: the follow-up is part of the same
+        # change, so its review reads the diff from where that run started.
+        checkout = prior.base
     run = FlowRun(run_id="flow_" + uuid.uuid4().hex[:12], graph=graph, input=input_text,
                   current=graph["entry"], state=seeded, sessions=sessions, results=results,
                   parent=parent, continued_from=continue_from, backend=backend,
-                  worker_mode=worker_mode or "inline")
+                  worker_mode=worker_mode or "inline",
+                  base=checkout)
     save_run(state_dir, run)
     flow_events.sync(state_dir, run)
     return run
+
+
+_BASE_DIRTY_FILES = 500
+
+
+def _checkout_base(cwd: str) -> Optional[dict]:
+    """The commit and the changed files of a checkout; None outside git or with no commit."""
+    def git(*args: str) -> Optional[str]:
+        try:
+            done = subprocess.run(["git", "-C", cwd, "-c", "core.fsmonitor=false", *args],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=30, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return done.stdout if done.returncode == 0 else None
+
+    commit = git("rev-parse", "--verify", "HEAD")
+    status = git("status", "--porcelain", "-z", "--untracked-files=all")
+    if not commit or status is None:
+        return None
+    dirty, fields = [], iter(status.split("\0"))
+    for entry in fields:
+        if len(entry) < 4:
+            continue
+        dirty.append(entry[3:])
+        if set(entry[:2]) & {"R", "C"}:
+            next(fields, None)  # the old path of a rename or copy
+    dirty.sort()
+    return {"commit": commit.strip(), "dirty": dirty[:_BASE_DIRTY_FILES],
+            "dirty_omitted": max(0, len(dirty) - _BASE_DIRTY_FILES)}
 
 
 # --------------------------------------------------------------------------
@@ -1567,6 +1615,8 @@ def run_summary(run: FlowRun, *, since: int = 0) -> dict:
     inherited = _inherited_results(run)
     if inherited:
         summary["inherited"] = inherited
+    if decision_record.requested(run.results):
+        summary["decisions"] = decision_record.summary(run.results)
 
     def problem(step: dict) -> bool:
         return not step.get("ok") or step.get("verdict") in ("FAIL", "PARTIAL")
@@ -1796,6 +1846,9 @@ class JobNodeExecutor:
                     if scope:
                         # A shared workspace's snapshot also holds siblings' edits.
                         outcome.files = [path for path in outcome.files if path_in_scope(path, scope)]
+                    if _wants_decisions(node, run):
+                        outcome.decisions = decision_record.record(
+                            outcome.decision_report, outcome.files, run.results.get(node["id"]))
                 if combine and node["kind"] == "judge" and outcome.ok and outcome.verdict is None:
                     outcome.verdict = "PARTIAL"  # a judge branch without a verdict never counts as a pass
                     outcome.reason = outcome.reason or "judge gave no verdict"
@@ -1814,13 +1867,15 @@ class JobNodeExecutor:
                                verdict=branch.get("verdict"), reason=branch.get("reason") or "",
                                error=branch.get("error"), files=branch.get("files") or [],
                                job_ids=jobs, usage=branch.get("usage") or {}, task_id=branch.get("task_id"),
-                               logs=branch.get("logs") or [], reviewed=branch.get("reviewed"))
+                               logs=branch.get("logs") or [], reviewed=branch.get("reviewed"),
+                               decisions=branch.get("decisions"))
         branches = [done[key] for key, _ in members]
         oks = [bool(branch.get("ok")) for branch in branches]
         transport = any(not branch.get("ok") and branch.get("verdict") is None for branch in branches)
         usage: dict[str, Any] = {}
         for branch in branches:
-            if not branch.get("kept"):
+            # A branch that an earlier attempt settled is in the usage of that attempt.
+            if not branch.get("kept") and branch.get("attempt") == attempt:
                 _add_usage(usage, branch.get("usage") or {})
         failing = [f"{key}: {done[key].get('reason') or done[key].get('error') or done[key].get('verdict')}"
                    for key, _ in members
@@ -1878,7 +1933,7 @@ class JobNodeExecutor:
             frame = _item_frame(run)
             if frame:
                 task = f"{task}\n\n{frame}"
-            task = f"{task}\n\n{_BUILD_VERDICT}"
+            task = f"{task}\n\n{_build_closing(node, run)}"
             if (node.get("finish") or defaults.get("finish")) == "criteria":
                 payload["finish"] = "criteria"
         payload["cwd"] = run.graph["cwd"]
@@ -1927,7 +1982,7 @@ class JobNodeExecutor:
     def _delta(node: dict, run: FlowRun, prev: str, visit: int, task: str, *,
                session: Optional[dict] = None) -> str:
         """What a resumed session needs: the change, not the whole task again."""
-        closing = _JUDGE_VERDICT if node["kind"] == "judge" else _BUILD_VERDICT
+        closing = _JUDGE_VERDICT if node["kind"] == "judge" else _build_closing(node, run)
         if node.get("revise"):
             return f"{render(node['revise'], run, prev)}\n\n{closing}"
         if session and session.get("run_id") == run.run_id and session.get("visit") == visit:
@@ -1945,7 +2000,7 @@ class JobNodeExecutor:
             feedback = prev.strip() or "(the previous step gave no details)"
             return (f"Revision {visit} of your task. Your earlier work in this session is already on "
                     f"disk.\n\nFeedback to act on:\n{feedback}\n\nFix what the feedback asks, rerun "
-                    f"the checks, and finish.\n\n{_BUILD_VERDICT}")
+                    f"the checks, and finish.\n\n{closing}")
         # A continued run can change the node task, give no input, or both. The
         # resumed session saw only its old task, so send the current one when
         # it changed (or is unknown), or when there is no request to act on.
@@ -1963,7 +2018,7 @@ class JobNodeExecutor:
             parts.append(f"{label}\n{base}")
         context = f"\n\nContext from the previous step:\n{prev}" if prev and prev != run.input else ""
         return ("\n\n".join(parts) + f"{context}\n\nYour earlier work in this session is on "
-                f"disk. Do the work above, rerun the checks, and finish.\n\n{_BUILD_VERDICT}")
+                f"disk. Do the work above, rerun the checks, and finish.\n\n{closing}")
 
     def _prepare_review(self, run: FlowRun, prev: str, judges: list) -> Optional[dict]:
         """Wait until no live writer overlaps the reviewed files, then snapshot them.
@@ -2429,6 +2484,11 @@ def _feedback(run: FlowRun, prev: str) -> str:
     return "" if run.steps and run.steps[-1]["node"] == run.current else prev
 
 
+def _mentions_path(text: str, path: str) -> bool:
+    """True when ``text`` names ``path``, also as the end of a longer path. `data.py` does not name `a.py`."""
+    return re.search(rf"(?<![\w.-]){re.escape(path)}(?![\w-])(?!\.\w)", text) is not None
+
+
 def select_targets(keys: list[str], prior: dict[str, dict], feedback: str, *,
                    repair: bool = True) -> set[str]:
     """Which items or branches run again.
@@ -2446,7 +2506,7 @@ def select_targets(keys: list[str], prior: dict[str, dict], feedback: str, *,
         nameable = len(key) >= 2 and not key.isdigit()
         mentioned = nameable and re.search(
             rf"(?<![A-Za-z0-9_-]){re.escape(key)}(?![A-Za-z0-9_-])", text) is not None
-        if mentioned or any(path in text for path in files):
+        if mentioned or any(_mentions_path(text, path) for path in files):
             named.add(key)
     if not repair:
         return named or set(keys)
@@ -2586,6 +2646,19 @@ def _fork_source(node: dict, run: FlowRun) -> Optional[dict]:
 
 
 _PEER_LIMIT = 20
+
+
+def _wants_decisions(node: dict, run: FlowRun) -> bool:
+    """A build agent reports its decisions when the node or the graph defaults ask for it."""
+    if node.get("kind") != "agent" or node.get("role", "code") != "code":
+        return False
+    return bool(node.get("decisions", (run.graph.get("defaults") or {}).get("decisions", False)))
+
+
+def _build_closing(node: dict, run: FlowRun) -> str:
+    if _wants_decisions(node, run):
+        return f"{decision_record.INSTRUCTION}\n\n{_BUILD_VERDICT}"
+    return _BUILD_VERDICT
 
 
 def _item_frame(run: FlowRun) -> str:
@@ -3043,8 +3116,11 @@ def _item_result(child: FlowRun) -> dict:
                 "reviewed": {key: result["reviewed"][key] for key in ("digest", "count", "scope")
                              if key in result["reviewed"]}}
                for node_id, result in child.results.items() if result.get("reviewed")]
-    return {"run_id": child.run_id, "status": child.status, "ok": ok, "verdict": verdict,
-            "reason": reason[:300], "files": files, "output": last[-400:], "reviews": reviews}
+    result = {"run_id": child.run_id, "status": child.status, "ok": ok, "verdict": verdict,
+              "reason": reason[:300], "files": files, "output": last[-400:], "reviews": reviews}
+    if decision_record.requested(child.results):
+        result["decisions"] = decision_record.collect(child.results)
+    return result
 
 
 def _map_outcome(node: dict, items: dict[str, dict], usage: dict) -> NodeOutcome:
@@ -3082,6 +3158,33 @@ def _map_outcome(node: dict, items: dict[str, dict], usage: dict) -> NodeOutcome
     )
 
 
+_CAPTURE_BYTES = 2_000_000
+
+
+def _captured_reply(payload: dict) -> str:
+    """The final message of a worker whose receipt keeps only its tail.
+
+    A long reply starts its decision block before the tail that the receipt
+    keeps. The capture beside the receipt has the full text. Only its last
+    ``_CAPTURE_BYTES`` are read.
+    """
+    capture = payload.get("last_message_capture")
+    if not isinstance(capture, dict):
+        return ""
+    if not capture.get("stdout_truncated"):
+        return str(capture.get("stdout_head_excerpt") or "")
+    path = capture.get("stdout_sidecar_path")
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as source:
+            source.seek(0, os.SEEK_END)
+            source.seek(max(0, source.tell() - _CAPTURE_BYTES))
+            return source.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def task_outcome(store: Any, job_id: str, role: str) -> NodeOutcome:
     """One task's latest attempt: ok from its status, verdict and report from its receipts."""
     from puppetmaster.usage import select_usage_records
@@ -3099,7 +3202,8 @@ def task_outcome(store: Any, job_id: str, role: str) -> NodeOutcome:
 
     # Timestamps have one-second resolution: a fallback that succeeded in the
     # same second as a failed first attempt must still be the one that counts.
-    latest = max(receipts, key=rank) if receipts else None
+    # In a full tie the receipt that was stored last is the latest attempt.
+    latest = max(enumerate(receipts), key=lambda pair: (*rank(pair[1]), pair[0]))[1] if receipts else None
     # Only the latest attempt speaks for the task; an earlier fallback attempt's
     # report or verdict would otherwise leak into the outcome.
     cutoff = str(latest.created_at or "") if latest is not None else ""
@@ -3135,5 +3239,10 @@ def task_outcome(store: Any, job_id: str, role: str) -> NodeOutcome:
         detail = (latest.payload or {}).get("failure") if latest is not None else None
         error = "cut off by the user" if cut else f"task {task.status}" + (f": {detail}" if detail else "")
     output = "\n".join(text for text in reports if text) or last_message
+    # Read the block from the whole text: the stored output keeps only its tail.
+    block = next((found for found in map(decision_record.parse, [*reversed(reports), last_message])
+                  if found is not None), None)
+    if block is None and latest is not None:
+        block = decision_record.parse(_captured_reply(latest.payload or {}))
     return NodeOutcome(ok=ok, output=output[-_OUTPUT_CHARS:], verdict=verdict, reason=reason[:1000],
-                       error=error, files=files, usage=usage, task_id=task.id)
+                       error=error, files=files, usage=usage, task_id=task.id, decision_report=block)

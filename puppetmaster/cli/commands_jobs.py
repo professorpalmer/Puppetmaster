@@ -223,7 +223,7 @@ def _run_finalize_command(args, store) -> int:
     summary_path = store.job_dir(args.job_id) / "summaries" / "stitched.md"
     # Only advance a non-terminal job to complete; never override an explicit
     # FAILED verdict.
-    if job.status not in {JobStatus.COMPLETE, JobStatus.FAILED}:
+    if job.status not in {JobStatus.COMPLETE, JobStatus.FAILED, JobStatus.CANCELLED}:
         store.update_job_status(args.job_id, JobStatus.COMPLETE)
     print(f"finalized: {args.job_id}")
     print(f"summary: {summary_path}")
