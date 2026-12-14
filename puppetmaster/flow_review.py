@@ -380,6 +380,10 @@ def _result(step: dict) -> str:
     return step.get("verdict") or "ok"
 
 
+# Markdown ends a line only at a newline or a carriage return.
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+
 def _one_line(value: Any) -> str:
     """Text from a worker or a graph, as one line: a line break in it must not start a new page line."""
     return " ".join(str(value).split())
@@ -390,7 +394,8 @@ def _code(text: str) -> str:
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     if "\n" in text or "\r" in text:
         fence = "`" * max(3, longest + 1)
-        return "\n\n" + "\n".join("  " + line for line in [fence, *text.splitlines(), fence])
+        lines = _LINE_BREAK.split(re.sub(r"(?:\r\n|\r|\n)\Z", "", text))
+        return "\n\n" + "\n".join("  " + line for line in [fence, *lines, fence])
     mark = "`" * (longest + 1)
     # Markdown removes one space from each end of a span that has a space at both ends.
     spaced = text.startswith(" ") and text.endswith(" ") and bool(text.strip())

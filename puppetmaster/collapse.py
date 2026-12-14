@@ -363,8 +363,12 @@ class GitError(RuntimeError):
 _GIT_SECONDS = 60
 
 
-def _git(cwd: str, args: List[str], *, ok: Tuple[int, ...] = (0,), raw: bool = False) -> str:
-    """The output of a git command. ``raw`` keeps a carriage return inside a line as it is."""
+def _git(cwd: str, args: List[str], *, ok: Tuple[int, ...] = (0,)) -> str:
+    """The output of a git command, with each carriage return as git wrote it.
+
+    A carriage return can be in a file name, in a line, or be a change of
+    line ending. The callers split at newlines or at NUL characters.
+    """
     # A diff or grep must not start a program that the repository names.
     cmd = ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.quotepath=true"] + args
     try:
@@ -375,7 +379,7 @@ def _git(cwd: str, args: List[str], *, ok: Tuple[int, ...] = (0,), raw: bool = F
     if proc.returncode not in ok:
         error = proc.stderr.decode("utf-8", errors="replace").strip()
         raise GitError(error or "git exit %d" % proc.returncode)
-    return out if raw else out.replace("\r\n", "\n").replace("\r", "\n")
+    return out
 
 
 def git_diff(cwd: str, base: str = "HEAD", paths: Optional[List[str]] = None) -> str:
@@ -427,14 +431,16 @@ def add_leftovers(report: Dict[str, object], cwd: str, *, limit: int = 50) -> Di
             continue
         try:
             found = _git(top, ["grep", "-n", "-w", "-F", "-I", "--untracked", "--no-color", "--full-name", "-z",
-                               "-e", old_name], ok=(0, 1), raw=True)
+                               "-e", old_name], ok=(0, 1))
         except GitError:
             continue
         places = []
         # Each record ends at a newline. splitlines() also cuts at a form feed inside a line.
+        # `git grep -w` reads only ASCII letters as word characters: `café` matches in `caféé`.
+        whole = re.compile(r"(?<!\w)" + re.escape(old_name) + r"(?!\w)")
         for line in found.split("\n"):
             parts = line.split("\0", 2)
-            if len(parts) == 3 and parts[1].isdigit():
+            if len(parts) == 3 and parts[1].isdigit() and whole.search(parts[2]):
                 places.append({"path": parts[0], "line": int(parts[1]), "text": _cut(parts[2].strip())})
         places.sort(key=lambda place: (place["path"], place["line"]))
         pattern["leftovers"] = places[:limit]

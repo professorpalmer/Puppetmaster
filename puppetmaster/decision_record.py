@@ -25,6 +25,7 @@ _LIST_ITEMS = 8
 _PATH_CHARS = 1024
 _SUMMARY_ITEMS = 8
 _MARKER = "DECISIONS:"
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _FENCE_OPEN = re.compile(r"^(?:`{3,}[\w+-]*|`+)\s*")
 
 INSTRUCTION = (
@@ -72,7 +73,9 @@ def parse(text: object) -> Optional[Report]:
     """
     if not isinstance(text, str):
         return None
-    lines = text.splitlines()
+    # Only a newline or a carriage return ends a line. splitlines() also cuts at
+    # U+2028 and other separators that a JSON string can hold.
+    lines = _LINE_BREAK.split(text)
     start = next((index for index in range(len(lines) - 1, -1, -1)
                   if lines[index].strip().strip("`*").startswith(_MARKER)), None)
     if start is None:

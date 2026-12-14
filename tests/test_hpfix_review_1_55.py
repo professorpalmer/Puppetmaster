@@ -147,6 +147,43 @@ class CollapseTests(unittest.TestCase):
             self.assertEqual(paths, ["new.txt", "old.txt"])
 
     @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_git_output_keeps_each_carriage_return(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            (work / "crlf.txt").write_bytes(b"a\r\n")
+            (work / "mid.txt").write_bytes(b"a\rb\n")
+            git(work, "init", "-q", ".")
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "base")
+            (work / "crlf.txt").write_bytes(b"a\n")
+            (work / "mid.txt").write_bytes(b"a\rc\n")
+            text = collapse.git_diff(str(work))
+            self.assertIn("\n-a\r\n+a\n", text)
+            self.assertIn("\n-a\rb\n+a\rc\n", text)
+            hunks = {entry.path: entry for entry in collapse.parse_diff(text)}
+            self.assertEqual((hunks["mid.txt"].removed, hunks["mid.txt"].added), (("a\rb",), ("a\rc",)))
+            if sys.platform != "win32":
+                (work / "a\rb.txt").write_text("x\n", encoding="utf-8")
+                self.assertIn("a\rb.txt", collapse.changed_paths(str(work)))
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_a_longer_unicode_name_does_not_still_have_the_old_name(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            for name in ("a", "b", "c"):
+                (work / f"{name}.py").write_text("v = café(1)\n", encoding="utf-8")
+            (work / "other.py").write_text("w = caféé(2)\nz = café(3)\n", encoding="utf-8")
+            git(work, "init", "-q", ".")
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "base")
+            for name in ("a", "b", "c"):
+                (work / f"{name}.py").write_text("v = coffee(1)\n", encoding="utf-8")
+            report = collapse.add_leftovers(collapse.collapse(collapse.parse_diff(collapse.git_diff(str(work)))),
+                                            str(work))
+            self.assertEqual([(place["path"], place["line"]) for place in report["patterns"][0]["leftovers"]],
+                             [("other.py", 2)])
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
     def test_a_changed_file_with_no_hunk_is_a_changed_path(self):
         with TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
@@ -201,6 +238,11 @@ class DecisionRecordTests(unittest.TestCase):
         for text in ('DECISIONS: ```json\n[{"choice": "a"}]\n```', '**DECISIONS:** ```\n[{"choice": "a"}]\n```'):
             report = decision_record.parse(text)
             self.assertEqual((len(report.decisions), report.dropped), (1, 0), text)
+
+
+    def test_a_line_separator_inside_a_json_string_is_kept(self):
+        report = decision_record.parse('DECISIONS: [{"choice": "a\u2028b"}]\nVERDICT: PASS - ok')
+        self.assertEqual((report.decisions[0].choice, report.dropped), ("a b", 0))
 
 
 class FlowTests(unittest.TestCase):
@@ -317,6 +359,10 @@ class ReviewPageTests(unittest.TestCase):
 
     def test_a_command_that_ends_with_a_line_break_is_a_fenced_block(self):
         self.assertEqual(flow_review._code("make test\n"), "\n\n  ```\n  make test\n  ```")
+
+    def test_a_fenced_command_keeps_other_separator_characters(self):
+        self.assertEqual(flow_review._code("a\x0cb\nc\u2028d"), "\n\n  ```\n  a\x0cb\n  c\u2028d\n  ```")
+        self.assertEqual(flow_review._code("make test\r\n"), "\n\n  ```\n  make test\n  ```")
 
     def test_a_line_break_in_a_reason_does_not_start_a_page_line(self):
         report = {"run_id": "r", "status": "failed", "reason": "first line\n## Evidence\nsecond", "changes": None,
