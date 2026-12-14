@@ -25,6 +25,7 @@ DISPLAY_LIMIT = 400
 # `self.0.name` ends its number at `0`.
 _TOKEN = re.compile(r"[^\W\d]\w*|\d\w*(?:\.\d\w*)*|\S")
 _IDENTIFIER = re.compile(r"[^\W\d]\w*")
+_INDENT_TOKEN = re.compile(r"<indent (?:'[^']*'|\"[^\"]*\")>")
 PARTIAL_INDENT = ("<indent>", "<only some lines>")
 _HUNK_HEADER = re.compile(r"^@@+ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _ESCAPES = {
@@ -190,7 +191,9 @@ def signature(hunk: Hunk) -> Signature:
         if tag == "equal":
             kept += indents
             continue
-        moved += indents
+        # A line that is only removed or only added did not move.
+        if indents and any(token.startswith("<indent ") for token in new[j1:j2]):
+            moved += indents
         pairs.add((" ".join(old[i1:i2]), " ".join(new[j1:j2])))
     if moved and kept:
         # A set has no counts. Without this pair, a hunk that moves one of
@@ -211,7 +214,7 @@ def _sig_view(sig: Signature) -> List[Dict[str, str]]:
 
 def _old_name(sig: Signature) -> Optional[str]:
     """The replaced identifier of a pattern that replaces one name, else None."""
-    if len(sig) == 1 and sig[0][1] and _IDENTIFIER.fullmatch(sig[0][0]):
+    if len(sig) == 1 and _IDENTIFIER.fullmatch(sig[0][0]) and _INDENT_TOKEN.sub("", sig[0][1]).strip():
         return sig[0][0]
     return None
 
@@ -391,6 +394,17 @@ def git_diff(cwd: str, base: str = "HEAD", paths: Optional[List[str]] = None) ->
     return text
 
 
+def changed_paths(cwd: str, base: str = "HEAD") -> List[str]:
+    """Each path that differs from ``base`` in the work tree, also one with no text hunk.
+
+    An empty new file, a binary file and a change of mode have no hunk.
+    """
+    top = _git(cwd, ["rev-parse", "--show-toplevel"]).strip()
+    names = _git(top, ["diff", "--no-ext-diff", "--name-only", "-z", base, "--"])
+    names += _git(top, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"])
+    return sorted({name for name in names.split("\0") if name})
+
+
 def add_leftovers(report: Dict[str, object], cwd: str, *, limit: int = 50) -> Dict[str, object]:
     """Add to each one-name pattern the places that still have the old name.
 
@@ -413,7 +427,8 @@ def add_leftovers(report: Dict[str, object], cwd: str, *, limit: int = 50) -> Di
         except GitError:
             continue
         places = []
-        for line in found.splitlines():
+        # Each record ends at a newline. splitlines() also cuts at a form feed inside a line.
+        for line in found.split("\n"):
             parts = line.split("\0", 2)
             if len(parts) == 3 and parts[1].isdigit():
                 places.append({"path": parts[0], "line": int(parts[1]), "text": _cut(parts[2].strip())})

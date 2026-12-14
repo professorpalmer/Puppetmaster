@@ -2484,6 +2484,11 @@ def _feedback(run: FlowRun, prev: str) -> str:
     return "" if run.steps and run.steps[-1]["node"] == run.current else prev
 
 
+def _mentions_path(text: str, path: str) -> bool:
+    """True when ``text`` names ``path``, also as the end of a longer path. `data.py` does not name `a.py`."""
+    return re.search(rf"(?<![\w.-]){re.escape(path)}(?![\w-])(?!\.\w)", text) is not None
+
+
 def select_targets(keys: list[str], prior: dict[str, dict], feedback: str, *,
                    repair: bool = True) -> set[str]:
     """Which items or branches run again.
@@ -2501,7 +2506,7 @@ def select_targets(keys: list[str], prior: dict[str, dict], feedback: str, *,
         nameable = len(key) >= 2 and not key.isdigit()
         mentioned = nameable and re.search(
             rf"(?<![A-Za-z0-9_-]){re.escape(key)}(?![A-Za-z0-9_-])", text) is not None
-        if mentioned or any(path in text for path in files):
+        if mentioned or any(_mentions_path(text, path) for path in files):
             named.add(key)
     if not repair:
         return named or set(keys)

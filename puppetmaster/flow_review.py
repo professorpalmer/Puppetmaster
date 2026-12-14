@@ -126,8 +126,8 @@ def _load(state_dir: Path, run_id: Any) -> Optional[Any]:
 def _has_check_after(graph: dict, node_id: str) -> bool:
     """True when the path after the node's success reaches a shell or judge node.
 
-    The edges of a parallel branch leave its parallel node. A ``fail`` edge
-    of the node is not its success path.
+    The edges of a parallel branch leave its parallel node. A ``fail``,
+    ``FAIL`` or ``PARTIAL`` edge of the node is not its success path.
     """
     nodes = graph.get("nodes") or []
     kinds = {node["id"]: node.get("kind") for node in nodes}
@@ -140,7 +140,7 @@ def _has_check_after(graph: dict, node_id: str) -> bool:
             target = edge.get("to")
             if edge.get("from") != current or target in seen:
                 continue
-            if current in starts and edge.get("when") == "fail":
+            if current in starts and edge.get("when") in ("fail", "FAIL", "PARTIAL"):
                 continue
             if kinds.get(target) in _CHECK_KINDS:
                 return True
@@ -170,7 +170,13 @@ def _changes(cwd: str, base: Optional[dict]) -> tuple[Optional[dict], Optional[s
     hunks = collapse.parse_diff(text)
     report = collapse.add_leftovers(collapse.collapse(hunks), top)
     # A pattern lists a limited number of its locations. The file rows need each hunk.
-    report["hunks_by_file"] = dict(sorted(Counter(hunk.path for hunk in hunks).items()))
+    counts = Counter(hunk.path for hunk in hunks)
+    try:
+        # A changed file with no text hunk (empty, binary, mode only) is a changed file.
+        paths = set(collapse.changed_paths(top, base["commit"])) | set(counts)
+    except collapse.GitError:
+        paths = set(counts)
+    report["hunks_by_file"] = {path: counts.get(path, 0) for path in sorted(paths)}
     return report, _digest(text), None
 
 
@@ -331,7 +337,7 @@ def _listed(paths: list[str]) -> str:
 def render_markdown(report: dict) -> str:
     counts = report["counts"]
     lines = [f"# Flow review: {report.get('graph') or 'flow'} ({report['run_id']})", "",
-             f"Run status: **{report['status']}**" + (f" ({report['reason']})" if report.get("reason") else ""),
+             f"Run status: **{report['status']}**" + (f" ({_one_line(report['reason'])})" if report.get("reason") else ""),
              "", _signoff_line(report.get("signoff") or {"state": "none"}), ""]
     if report["changes"] is None:
         lines += [f"No diff is available. To read: {_count(counts['decisions'], 'decision')}.", ""]
@@ -344,14 +350,14 @@ def render_markdown(report: dict) -> str:
         lines += ["Request:", "", *("> " + text for text in report["request"].splitlines()), ""]
     lines += ["## Not verified", ""]
     if report["not_verified"]:
-        lines += [f"- {gap['detail']}" for gap in report["not_verified"]]
+        lines += [f"- {_one_line(gap['detail'])}" for gap in report["not_verified"]]
     else:
         lines.append("The runtime found no gap. That is not a proof that the change is correct.")
     lines += ["", "## Read first", ""]
     if report["read_first"]:
         for index, entry in enumerate(report["read_first"], 1):
             lines.append(f"{index}. `{entry['path']}`")
-            lines += [f"   - {reason}" for reason in entry["reasons"]]
+            lines += [f"   - {_one_line(reason)}" for reason in entry["reasons"]]
     elif report["changes"] is None:
         lines.append("No diff is available, so there is no file order.")
     else:
@@ -374,14 +380,21 @@ def _result(step: dict) -> str:
     return step.get("verdict") or "ok"
 
 
+def _one_line(value: Any) -> str:
+    """Text from a worker or a graph, as one line: a line break in it must not start a new page line."""
+    return " ".join(str(value).split())
+
+
 def _code(text: str) -> str:
     """Inline code that keeps each character of ``text``; a fenced block for more than one line."""
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
-    if "\n" in text:
+    if len(text.splitlines()) > 1:
         fence = "`" * max(3, longest + 1)
         return "\n\n" + "\n".join("  " + line for line in [fence, *text.splitlines(), fence])
     mark = "`" * (longest + 1)
-    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    # Markdown removes one space from each end of a span that has a space at both ends.
+    spaced = text.startswith(" ") and text.endswith(" ") and bool(text.strip())
+    pad = " " if text.startswith("`") or text.endswith("`") or spaced else ""
     return f" {mark}{pad}{text}{pad}{mark}"
 
 
@@ -399,7 +412,7 @@ def _evidence_line(step: dict) -> str:
     if kind in ("agent", "item") and step.get("files"):
         line += f", {_count(len(step['files']), 'file')}"
     if step.get("error") or (step.get("reason") and result != "PASS"):
-        line += f" ({' '.join(str(step.get('error') or step.get('reason')).split())})"
+        line += f" ({_one_line(step.get('error') or step.get('reason'))})"
     if kind == "shell" and step.get("command"):
         line += f". Run again:{_code(str(step['command']))}"
     return line

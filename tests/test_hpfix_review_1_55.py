@@ -88,6 +88,49 @@ class CollapseTests(unittest.TestCase):
                              [("top.py", 1)])
 
 
+    def test_a_pattern_that_only_removes_a_name_has_no_old_name(self):
+        removed = [hunk(["x = 1", "foo"], ["x = 1"], line=n) for n in (1, 2, 3)]
+        self.assertIsNone(collapse.collapse(removed)["patterns"][0]["old_name"])
+
+    def test_a_line_that_is_only_removed_or_only_added_did_not_move(self):
+        removed = collapse.signature(hunk(["x = 1", "y = 2"], ["x = 1"]))
+        added = collapse.signature(hunk(["x = 1"], ["x = 1", "y = 2"]))
+        self.assertNotIn(collapse.PARTIAL_INDENT, removed)
+        self.assertNotIn(collapse.PARTIAL_INDENT, added)
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_a_form_feed_in_a_line_does_not_cut_the_text_of_a_place(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            for name in ("a", "b", "c"):
+                (work / f"{name}.py").write_text("v = old_name(1)\n", encoding="utf-8")
+            (work / "left.py").write_text("x = 1\x0c old_name(2)\n", encoding="utf-8")
+            git(work, "init", "-q", ".")
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "base")
+            for name in ("a", "b", "c"):
+                (work / f"{name}.py").write_text("v = new_name(1)\n", encoding="utf-8")
+            report = collapse.add_leftovers(collapse.collapse(collapse.parse_diff(collapse.git_diff(str(work)))),
+                                            str(work))
+            self.assertEqual(report["patterns"][0]["leftovers"],
+                             [{"path": "left.py", "line": 1, "text": "x = 1\x0c old_name(2)"}])
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_a_changed_file_with_no_hunk_is_a_changed_path(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            (work / "kept.py").write_text("a = 1\n", encoding="utf-8")
+            (work / "gone.txt").write_text("", encoding="utf-8")
+            git(work, "init", "-q", ".")
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "base")
+            (work / "sub").mkdir()
+            (work / "sub" / "empty.txt").write_text("", encoding="utf-8")
+            (work / "kept.py").write_text("a = 2\n", encoding="utf-8")
+            (work / "gone.txt").unlink()
+            self.assertEqual(collapse.changed_paths(str(work / "sub")), ["gone.txt", "kept.py", "sub/empty.txt"])
+
+
 class DecisionRecordTests(unittest.TestCase):
     def block(self, **fields):
         import json
@@ -111,6 +154,16 @@ class DecisionRecordTests(unittest.TestCase):
     def test_the_item_limit_counts_the_items_that_are_kept(self):
         report = self.block(alternatives=["", "  ", 3, "a", "b", "c", "d", "e", "f", "g", "h", "i"])
         self.assertEqual(report.decisions[0].alternatives, tuple("abcdefgh"))
+
+
+    def test_two_forms_of_one_file_name_are_one_file(self):
+        report = self.block(files=["./a.py", "a.py", "a//b.py", "a/b.py"])
+        self.assertEqual(report.decisions[0].files, ("a.py", "a/b.py"))
+
+    def test_a_list_in_inline_code_on_the_marker_line_is_read(self):
+        for text in ('DECISIONS: `[{"choice": "a"}]`', '**DECISIONS:** `[{"choice": "a"}]`'):
+            report = decision_record.parse(text)
+            self.assertEqual((len(report.decisions), report.dropped), (1, 0), text)
 
 
 class FlowTests(unittest.TestCase):
@@ -166,6 +219,28 @@ class FlowTests(unittest.TestCase):
                 second = executor._run_members(run, members, "", combine=True)
             self.assertEqual((first.usage, second.usage, calls), ({"tokens_in": 100}, {"tokens_in": 100}, ["a", "b", "b"]))
 
+    def test_feedback_that_names_a_longer_file_name_does_not_select_a_branch(self):
+        prior = {"left": {"ok": True, "verdict": "PASS", "files": ["a.py"]},
+                 "right": {"ok": True, "verdict": "PASS", "files": ["data.py"]}}
+        self.assertEqual(flow.select_targets(["left", "right"], prior, "data.py has the bug"), {"right"})
+        self.assertEqual(flow.select_targets(["left", "right"], prior, "a.pyc is stale, and a.py.bak"), {"left", "right"})
+        for text in ("fix a.py.", "see `a.py`", "pkg/a.py:12 is wrong", "(a.py)"):
+            self.assertEqual(flow.select_targets(["left", "right"], prior, text), {"left"}, text)
+
+    def test_finalize_does_not_complete_a_cancelled_job(self):
+        from puppetmaster.cli._dispatch import _main
+        from puppetmaster.store_factory import create_store
+
+        for status, after in ((JobStatus.CANCELLED, JobStatus.CANCELLED), (JobStatus.RUNNING, JobStatus.COMPLETE)):
+            with TemporaryDirectory() as tmp:
+                store = create_store("file", Path(tmp))
+                store.init()
+                job = store.create_job("g")
+                store.update_job_status(job.id, status)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    _main(["--state-dir", tmp, "--backend", "file", "finalize", job.id])
+                self.assertEqual(store.get_job(job.id).status, after)
+
     def test_watch_stops_at_each_terminal_status(self):
         from puppetmaster.cli._dispatch import _main
         from puppetmaster.store_factory import create_store
@@ -197,6 +272,48 @@ class ReviewPageTests(unittest.TestCase):
                          "- shell `s`: ok. Run again: `` echo `date` ``")
         self.assertEqual(flow_review._evidence_line({**shell, "command": "echo a\nls"}),
                          "- shell `s`: ok. Run again:\n\n  ```\n  echo a\n  ls\n  ```")
+
+    def test_a_command_keeps_the_space_at_each_end_and_a_carriage_return_is_a_line_break(self):
+        self.assertEqual(flow_review._code(" make test "), " `  make test  `")
+        self.assertEqual(flow_review._code("   "), " `   `")
+        self.assertEqual(flow_review._code("echo a\rls"), "\n\n  ```\n  echo a\n  ls\n  ```")
+
+    def test_a_line_break_in_a_reason_does_not_start_a_page_line(self):
+        report = {"run_id": "r", "status": "failed", "reason": "first line\n## Evidence\nsecond", "changes": None,
+                  "not_verified": [{"kind": "run_failed", "detail": "the run is failed: first line\n## Evidence\nsecond"}],
+                  "read_first": [{"path": "a.py", "reasons": ["one\n## Evidence"]}], "evidence": [],
+                  "signoff": {"state": "none"}, "counts": {"decisions": 0},
+                  "decisions": {"total": 0, "items": [], "missing": [], "dropped": 0, "by_scope": {}}}
+        page = flow_review.render_markdown(report)
+        self.assertEqual(page.count("\n## Evidence\n"), 1)
+        self.assertIn("Run status: **failed** (first line ## Evidence second)", page)
+
+    def test_a_check_on_a_verdict_fail_edge_is_not_a_check_of_the_success_path(self):
+        nodes = [{"id": "build", "kind": "agent"}, {"id": "triage", "kind": "judge"}, {"id": "done", "kind": "end"}]
+        for when in ("FAIL", "PARTIAL"):
+            graph = {"nodes": nodes, "edges": [{"from": "build", "to": "triage", "when": when},
+                                               {"from": "build", "to": "done", "when": "PASS"}]}
+            self.assertFalse(flow_review._has_check_after(graph, "build"), when)
+        graph = {"nodes": nodes, "edges": [{"from": "build", "to": "triage", "when": "PASS"}]}
+        self.assertTrue(flow_review._has_check_after(graph, "build"))
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_a_new_empty_file_has_a_row(self):
+        with TemporaryDirectory() as tmp:
+            work, state = Path(tmp).resolve() / "work", Path(tmp).resolve() / "state"
+            work.mkdir()
+            state.mkdir()
+            (work / "a.py").write_text("a = 1\n", encoding="utf-8")
+            git(work, "init", "-q", ".")
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "base")
+            graph = {"id": "g", "entry": "done", "nodes": [{"id": "done", "kind": "end", "status": "pass"}], "edges": []}
+            run = flow.new_run(state, graph, "", cwd=str(work))
+            (work / "new_empty.py").write_text("", encoding="utf-8")
+            report = flow_review.build(state, run)
+            self.assertEqual([(row["path"], row["hunks"]) for row in report["files"]], [("new_empty.py", 0)])
+            self.assertEqual(report["counts"]["files"], 1)
+            self.assertTrue(any(gap["kind"] == "change_without_worker" for gap in report["not_verified"]))
 
     def test_one_decision_with_no_diff_is_one_decision(self):
         report = {"run_id": "r", "status": "done", "reason": "", "changes": None, "not_verified": [],

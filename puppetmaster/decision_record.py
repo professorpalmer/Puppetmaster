@@ -75,7 +75,8 @@ def parse(text: object) -> Optional[Report]:
                   if lines[index].strip().strip("`*").startswith(_MARKER)), None)
     if start is None:
         return None
-    body = [lines[start].strip().strip("`*")[len(_MARKER):].lstrip("`*")]
+    # The marker can be bold and the list can be inline code: `**DECISIONS:** `[...]``.
+    body = [lines[start].strip().strip("`*")[len(_MARKER):].lstrip(" \t`*")]
     for line in lines[start + 1:]:
         if line.strip().startswith("VERDICT:"):
             break
@@ -129,7 +130,8 @@ def _paths(value: Any) -> tuple[str, ...]:
     if not isinstance(value, list):
         return ()
     names = [name.strip("\r\n") for name in value if isinstance(name, str)]
-    return tuple([_path(name) for name in names if name.strip() and len(name) <= _PATH_CHARS][:_LIST_ITEMS])
+    kept = [_path(name) for name in names if name.strip() and len(name) <= _PATH_CHARS]
+    return tuple(list(dict.fromkeys(kept))[:_LIST_ITEMS])
 
 
 def _path(path: str) -> str:
