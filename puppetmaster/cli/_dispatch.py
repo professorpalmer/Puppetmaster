@@ -620,6 +620,10 @@ def _main(argv: Optional[list[str]] = None) -> int:
         from puppetmaster import bakeoff
 
         return bakeoff.run_command(args)
+    if args.command == "collapse":
+        from puppetmaster import collapse
+
+        return collapse.run_command(args)
     state_dir = _resolve_command_state_dir(args)
     reference = None
     if args.command in ('job-summaries', 'job-summary-changes', 'selected-economics'):

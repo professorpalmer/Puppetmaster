@@ -124,6 +124,11 @@ RULE_BODY = textwrap.dedent(
       screenshot) and a `judge` whose task is a numbered rubric from the
       user's request, with its FAIL edge back to the build (`max` 2).
       Passing tests is not the bar a user grades.
+    - **Make it quick to review.** For build work, set `decisions: true` in
+      the graph `defaults`: each builder then reports the choices that its
+      task did not specify. When the run ends, call flow action `review` and
+      give the user that page (what is not verified, the files to read
+      first, the decisions, each hunk outside a pattern), not the raw diff.
     - Leave the model unpinned unless the user named one: workers then run
       the model you are configured with.
 

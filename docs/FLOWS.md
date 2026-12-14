@@ -333,6 +333,169 @@ code node in its own graph, so give it `files` for the assembled source. A
 judge with no `files` in a run whose code nodes declare no `files` has no
 binding.
 
+## Make the result quick to review
+
+A run that passes its checks can still give you a large diff with choices
+that you did not make. Four tools make that result quicker to read and to
+sign: the decision record, pattern collapse, the review page, and the
+sign-off record. They do not replace the checks.
+
+### Decision record
+
+Set `decisions: true` in `defaults`, or on one agent node. Each build agent
+then reports the decisions that its task did not specify: an interface, a
+data shape, a dependency, a default, a trade-off. The report is a
+`DECISIONS:` block before the `VERDICT` line. Explore agents and judges are
+not asked. The option is off by default, and a graph without it sends the
+same task text as before.
+
+Each entry has these fields:
+
+| Field | Content |
+| --- | --- |
+| `choice` | What the worker chose |
+| `alternatives` | What it did not choose |
+| `reason` | Why |
+| `revert` | How to undo the choice |
+| `scope` | `local`, `interface` or `external` |
+| `files` | The files that the worker changed for the choice |
+
+`local` stays inside the files of the worker. `interface` changes something
+that other code or a user reads or calls. `external` adds a dependency,
+changes stored data, or is not undone by a revert of the files. An entry with
+no valid scope is `unclassified`.
+
+The worker gives the scope. The runtime does not measure it. The runtime
+does two checks:
+
+- It compares the `files` of each entry with the files that the worker
+  changed. A file that the worker did not change goes into
+  `unchanged_files`.
+- It records a build agent that was asked and gave no block. The agent is
+  in `missing`. Its verdict does not change.
+
+Read the list of a run, map items included:
+
+```bash
+puppetmaster flow decisions <run_id> --markdown
+```
+
+The list has the widest scope first: `external`, `unclassified`,
+`interface`, `local`. The wake summary has the count for each scope and the
+first eight entries under `decisions`. MCP: `puppetmaster_flow` with
+`action: "decisions"`.
+
+One block has a maximum of 12 entries. A longer block is cut, and `dropped`
+gives the count of the entries that were not kept. A node that runs again
+reports each decision that still stands, and its newest report is the one
+that counts. The block is read from the full reply of the worker, also when
+the receipt keeps only the end of a long reply.
+
+### Pattern collapse for a refactor
+
+A large refactor is one substitution in many places. `puppetmaster collapse`
+reads a diff and puts the hunks with the same substitution into one pattern.
+You read the substitution one time, three samples, and each deviation.
+
+```bash
+puppetmaster collapse                      # working tree against HEAD
+puppetmaster collapse --base main src/     # against a ref, some paths
+git diff main | puppetmaster collapse --diff -
+puppetmaster collapse --json
+```
+
+The report shows the deviations first. A deviation is a hunk whose
+substitution occurs in fewer than `--min-instances` hunks (default 3).
+
+Two hunks are in one pattern only when their changed tokens are exactly
+equal. The tool does not make a general rule from names: `get_user` to
+`fetch_user` and `get_order` to `fetch_order` are two substitutions. A change
+of indentation is part of the substitution, so a hunk that also moves a line
+into or out of a block is a deviation.
+
+A pattern tells you that each of its hunks applies the substitution and
+changes no other token. It does not tell you that the substitution was
+applied in each place that needs it. For a pattern that replaces one name,
+the tool does a whole-word search of the work tree for the old name and
+lists each place under "Still has the old name". The search is of the files
+that git tracks and the new files that git does not ignore.
+
+New files are in the report: each is a diff against the empty file.
+
+Limits:
+
+- The search for the old name is for a pattern that replaces one identifier.
+  A pattern that changes more than one token has no search.
+- A change of the spaces inside a line is not part of the substitution, also
+  inside a string literal.
+
+### The review page of a run
+
+`puppetmaster flow review <run_id>` writes one page for the person who signs
+the run: `review.md` and `review.json` beside the run record. The command
+prints the paths and a compact view. `--markdown` prints the page. MCP:
+`puppetmaster_flow` with `action: "review"`.
+
+The page is built from the run record, the checkout and git. No model writes
+it. Its sections are in the order that a person needs them:
+
+| Section | Contents |
+| --- | --- |
+| Not verified | Each gap that the runtime can see. See the list below. |
+| Read first | The changed files in the order to read them, each with the facts that put it there. |
+| Decisions to review | The decision record, widest scope first. |
+| Deviations | Each hunk that is not in a pattern. |
+| Patterns | Each substitution, three samples, its locations, and the places that still have the old name. |
+| Evidence | Each node and its result. A shell check shows the command to run it again. |
+
+The diff is from the base of the run to the work tree. A top run records its
+base when it starts: the commit, and the files that already had changes. A
+follow-up run (`--continue`) keeps the base of the first run when there was
+no commit between them, so its page shows the full change.
+
+"Not verified" lists these gaps:
+
+- The run did not end as done, a node failed, or a check did not run.
+- A result is from an earlier run and the node did not run again.
+- A review passed and its files changed after that.
+- A build agent has no shell or judge node after it.
+- A builder was asked for its decisions and gave no block, or entries were
+  not kept, or a decision names a file that its worker did not change.
+- A changed file that no worker reported, that the pilot did not claim, and
+  that had no change before the run.
+- A file that had changes before the run started. The diff includes them.
+- A pattern replaces a name and the old name remains in some places.
+- The run has no base commit, so there is no diff.
+
+An empty list means that the runtime found no gap. It is not a proof that
+the change is correct.
+
+"Read first" has this order: a file that a decision of scope `external`,
+`unclassified` or `interface` names, then a file that no worker reported,
+then a file with no current review, then the most lines outside a pattern.
+A file whose hunks are all in patterns is not in the list.
+
+### Sign-off
+
+```bash
+puppetmaster flow signoff <run_id> approve --note "read the page"
+puppetmaster flow signoff <run_id> reject
+```
+
+The record goes into `signoff.json` beside the run record: the verdict, the
+login, the time, the note and the digest of the diff. The command is refused
+when no page exists, and when the checkout does not have the content that
+the page shows. Write the page again and read it. A page that is written
+after a later change shows the sign-off as not current.
+
+The verdict is the person's. The MCP tool has no sign-off action, and a
+worker process is refused.
+
+The record also holds `seconds_since_page` (the time from the write of the
+page to the verdict), `review_units` and the count of gaps. These numbers are
+your own data on the cost of a review. `seconds_since_page` is the most time
+that the person had for the page, not a measurement of how long they read.
+
 ## Follow-ups
 
 ```bash

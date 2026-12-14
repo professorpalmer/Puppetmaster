@@ -4926,8 +4926,13 @@ def flow_schema() -> JsonObject:
             "action": {
                 "type": "string",
                 "enum": ["validate", "save", "run", "status", "wait", "resume", "stop", "cut", "list",
-                         "claim"],
+                         "claim", "decisions", "review"],
                 "description": (
+                    "review (with run_id): write the page for the person who signs the run and "
+                    "return its path: what is not verified, the files to read first, the decisions, "
+                    "each hunk outside a pattern. Give the user that page, not the raw diff. "
+                    "decisions (with run_id): the decisions that the build workers reported "
+                    "(graph defaults or agent node `decisions: true`), widest scope first. "
                     "claim (with run_id and paths): claim a shared file that you write in the checkout "
                     "of a running flow (a preview, a combined scene). With the Puppetmaster hooks "
                     "installed, your file edits are claimed for you; claim what your own commands "
@@ -4943,7 +4948,7 @@ def flow_schema() -> JsonObject:
                     "{id, entry, defaults: {adapter (required: codex|claude-code|cursor|agentic), model?, "
                     "effort?, lanes?, timeout_seconds?}, "
                     "nodes: [...], edges: [{from, to, when?, max?}]}. Node fields by kind: "
-                    "agent {id, role: code|explore, task, files?}; judge {id, task} (ends in "
+                    "agent {id, role: code|explore, task, files?, decisions?}; judge {id, task} (ends in "
                     "VERDICT: PASS|FAIL|PARTIAL); shell {id, command} (a list or prose value is refused; "
                     "read it from $PM_FLOW_CONTEXT JSON, item fields at [\"state\"][\"item\"]); map {id, items, "
                     "concurrency?, reuse?: {inputs, names?} (a follow-up keeps unchanged items), "

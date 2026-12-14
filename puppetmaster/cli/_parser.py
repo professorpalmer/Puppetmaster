@@ -1205,6 +1205,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     bakeoff.add_parser(subcommands)
 
+    from puppetmaster import collapse
+
+    collapse.add_parser(subcommands)
+
     await_cmd = subcommands.add_parser(
         "await",
         help=(
