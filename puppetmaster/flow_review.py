@@ -388,7 +388,7 @@ def _one_line(value: Any) -> str:
 def _code(text: str) -> str:
     """Inline code that keeps each character of ``text``; a fenced block for more than one line."""
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
-    if len(text.splitlines()) > 1:
+    if "\n" in text or "\r" in text:
         fence = "`" * max(3, longest + 1)
         return "\n\n" + "\n".join("  " + line for line in [fence, *text.splitlines(), fence])
     mark = "`" * (longest + 1)

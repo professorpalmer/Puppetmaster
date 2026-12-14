@@ -418,8 +418,11 @@ A pattern tells you that each of its hunks applies the substitution and
 changes no other token. It does not tell you that the substitution was
 applied in each place that needs it. For a pattern that replaces one name,
 the tool does a whole-word search of the work tree for the old name and
-lists each place under "Still has the old name". The search is of the files
-that git tracks and the new files that git does not ignore.
+lists each place under "Still has the old name". The search is of the whole
+repository, also when `--cwd` is a subfolder: the files that git tracks and
+the new files that git does not ignore.
+
+A rename is a removed file and a new file, so the diff has both paths.
 
 New files are in the report: each is a diff against the empty file.
 
@@ -474,7 +477,9 @@ the change is correct.
 "Read first" has this order: a file that a decision of scope `external`,
 `unclassified` or `interface` names, then a file that no worker reported,
 then a file with no current review, then the most lines outside a pattern.
-A file whose hunks are all in patterns is not in the list.
+A file whose hunks are all in patterns is not in the list. A changed file
+with no text hunk (an empty new file, a binary file, a change of mode) has a
+row with 0 hunks.
 
 ### Sign-off
 

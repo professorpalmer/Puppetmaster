@@ -12,6 +12,7 @@ The worker gives the scope. The runtime does not measure it.
 from __future__ import annotations
 
 import json
+import re
 import posixpath
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
@@ -24,6 +25,7 @@ _LIST_ITEMS = 8
 _PATH_CHARS = 1024
 _SUMMARY_ITEMS = 8
 _MARKER = "DECISIONS:"
+_FENCE_OPEN = re.compile(r"^(?:`{3,}[\w+-]*|`+)\s*")
 
 INSTRUCTION = (
     "Before the VERDICT line, report the decisions you made that the task did not specify: "
@@ -75,8 +77,9 @@ def parse(text: object) -> Optional[Report]:
                   if lines[index].strip().strip("`*").startswith(_MARKER)), None)
     if start is None:
         return None
-    # The marker can be bold and the list can be inline code: `**DECISIONS:** `[...]``.
-    body = [lines[start].strip().strip("`*")[len(_MARKER):].lstrip(" \t`*")]
+    # The marker can be bold, and the list can be inline code or a fence that
+    # opens on the marker line: `**DECISIONS:** `[...]``, `DECISIONS: ```json`.
+    body = [_FENCE_OPEN.sub("", lines[start].strip().strip("`*")[len(_MARKER):].lstrip(" \t*"), count=1)]
     for line in lines[start + 1:]:
         if line.strip().startswith("VERDICT:"):
             break

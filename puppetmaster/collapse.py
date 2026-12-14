@@ -347,8 +347,9 @@ def render_markdown(report: Dict[str, object]) -> str:
             out += ["Still has the old name (%d places):" % (
                 len(pat["leftovers"]) + pat.get("leftovers_omitted", 0)), ""]
             for place in pat["leftovers"]:
-                out.append("- %s:%d: `%s`" % (place["path"], place["line"],
-                                              str(place["text"]).replace("`", "'")))
+                # The data keeps a carriage return in the line. The page shows it as \r.
+                text = str(place["text"]).replace("`", "'").replace("\r", "\\r")
+                out.append("- %s:%d: `%s`" % (place["path"], place["line"], text))
             if pat.get("leftovers_omitted"):
                 out.append("- and %d more" % pat["leftovers_omitted"])
             out.append("")
@@ -362,17 +363,19 @@ class GitError(RuntimeError):
 _GIT_SECONDS = 60
 
 
-def _git(cwd: str, args: List[str], *, ok: Tuple[int, ...] = (0,)) -> str:
+def _git(cwd: str, args: List[str], *, ok: Tuple[int, ...] = (0,), raw: bool = False) -> str:
+    """The output of a git command. ``raw`` keeps a carriage return inside a line as it is."""
     # A diff or grep must not start a program that the repository names.
     cmd = ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.quotepath=true"] + args
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=_GIT_SECONDS, stdin=subprocess.DEVNULL)
+        proc = subprocess.run(cmd, capture_output=True, timeout=_GIT_SECONDS, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GitError(str(exc))
+    out = proc.stdout.decode("utf-8", errors="replace")
     if proc.returncode not in ok:
-        raise GitError(proc.stderr.strip() or "git exit %d" % proc.returncode)
-    return proc.stdout
+        error = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise GitError(error or "git exit %d" % proc.returncode)
+    return out if raw else out.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def git_diff(cwd: str, base: str = "HEAD", paths: Optional[List[str]] = None) -> str:
@@ -383,7 +386,8 @@ def git_diff(cwd: str, base: str = "HEAD", paths: Optional[List[str]] = None) ->
     """
     scope = ["--"] + list(paths or [])
     top = _git(cwd, ["rev-parse", "--show-toplevel"]).strip()
-    text = _git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "-U0", base] + scope)
+    # A rename is a removed file and a new file, so both paths are in the diff.
+    text = _git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0", base] + scope)
     # With no path the diff is of the whole repository, so list its new files from the top.
     new_files = _git(cwd if paths else top,
                      ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"] + scope)
@@ -400,7 +404,7 @@ def changed_paths(cwd: str, base: str = "HEAD") -> List[str]:
     An empty new file, a binary file and a change of mode have no hunk.
     """
     top = _git(cwd, ["rev-parse", "--show-toplevel"]).strip()
-    names = _git(top, ["diff", "--no-ext-diff", "--name-only", "-z", base, "--"])
+    names = _git(top, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, "--"])
     names += _git(top, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"])
     return sorted({name for name in names.split("\0") if name})
 
@@ -423,7 +427,7 @@ def add_leftovers(report: Dict[str, object], cwd: str, *, limit: int = 50) -> Di
             continue
         try:
             found = _git(top, ["grep", "-n", "-w", "-F", "-I", "--untracked", "--no-color", "--full-name", "-z",
-                               "-e", old_name], ok=(0, 1))
+                               "-e", old_name], ok=(0, 1), raw=True)
         except GitError:
             continue
         places = []
