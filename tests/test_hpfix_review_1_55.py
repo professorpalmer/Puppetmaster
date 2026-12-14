@@ -1,0 +1,256 @@
+"""Fixes from the audit of the 1.55.0 changes. Each test fails on the code before its fix."""
+from __future__ import annotations
+
+import os
+import sys
+
+_HERMETIC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _HERMETIC_DIR not in sys.path:
+    sys.path.insert(0, _HERMETIC_DIR)
+import hermetic_env  # noqa: F401  # process-wide host-env isolation
+
+import contextlib
+import io
+import shutil
+import subprocess
+import types
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from puppetmaster import collapse, decision_record, flow, flow_review
+from puppetmaster.models import ArtifactType, JobStatus, TaskStatus
+
+HAS_GIT = shutil.which("git") is not None
+
+
+def git(cwd, *args):
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    done = subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                           "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args],
+                          capture_output=True, text=True, encoding="utf-8", env=env)
+    if done.returncode != 0:
+        raise AssertionError(done.stderr)
+    return done.stdout
+
+
+def hunk(removed, added, path="a.py", line=1):
+    return collapse.Hunk(path, line, tuple(removed), tuple(added))
+
+
+class CollapseTests(unittest.TestCase):
+    def test_a_number_does_not_take_the_name_after_its_dot(self):
+        first = collapse.signature(hunk(["x = self.0.name"], ["x = self.0.label"]))
+        second = collapse.signature(hunk(["y = self.1.name"], ["y = self.1.label"]))
+        self.assertEqual(first, (("name", "label"),))
+        self.assertEqual(first, second)
+        self.assertEqual(collapse._tokens(("v = 1.5e3 + 0x1F",))[1:], ["v", "=", "1.5e3", "+", "0x1F"])
+
+    def test_a_space_at_the_end_of_a_file_name_stays(self):
+        self.assertEqual(collapse._header_path("a/name \t"), "name ")
+        self.assertEqual(collapse._header_path("b/plain.py"), "plain.py")
+
+    def test_a_hunk_that_moves_only_some_of_its_lines_is_not_in_the_pattern_of_a_full_move(self):
+        full = [hunk(["    a = old(1)", "    b = old(2)"], ["a = new(1)", "b = new(2)"], line=n) for n in (1, 9, 17)]
+        partial = hunk(["    a = old(1)", "    b = old(2)"], ["a = new(1)", "    b = new(2)"], "moved.py")
+        self.assertIn(collapse.PARTIAL_INDENT, collapse.signature(partial))
+        self.assertNotIn(collapse.PARTIAL_INDENT, collapse.signature(full[0]))
+        report = collapse.collapse([*full, partial])
+        self.assertEqual([entry["path"] for entry in report["deviations"]], ["moved.py"])
+        self.assertEqual(report["patterns"][0]["instances"], 3)
+
+    def test_the_old_name_of_a_pattern_is_not_the_cut_display_text(self):
+        long_name = "n" * (collapse.DISPLAY_LIMIT + 50)
+        hunks = [hunk([f"x = {long_name}"], ["x = short"], line=n) for n in (1, 2, 3)]
+        pattern = collapse.collapse(hunks)["patterns"][0]
+        self.assertEqual(pattern["old_name"], long_name)
+        self.assertTrue(pattern["signature"][0]["old"].endswith(" ..."))
+        two = collapse.collapse([hunk(["a . b"], ["c"], line=n) for n in (1, 2, 3)])["patterns"][0]
+        self.assertIsNone(two["old_name"])
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_the_search_for_the_old_name_is_of_the_whole_repository(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            (work / "sub").mkdir()
+            for name in ("a", "b", "c"):
+                (work / "sub" / f"{name}.py").write_text("v = old_name(1)\n", encoding="utf-8")
+            (work / "top.py").write_text("w = old_name(2)\n", encoding="utf-8")
+            git(work, "init", "-q", ".")
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "base")
+            for name in ("a", "b", "c"):
+                (work / "sub" / f"{name}.py").write_text("v = new_name(1)\n", encoding="utf-8")
+            sub = str(work / "sub")
+            report = collapse.add_leftovers(collapse.collapse(collapse.parse_diff(collapse.git_diff(sub))), sub)
+            self.assertEqual([(place["path"], place["line"]) for place in report["patterns"][0]["leftovers"]],
+                             [("top.py", 1)])
+
+
+class DecisionRecordTests(unittest.TestCase):
+    def block(self, **fields):
+        import json
+
+        return decision_record.parse("DECISIONS:\n" + json.dumps([{"choice": "c", **fields}]))
+
+    def test_a_file_name_keeps_its_spaces_and_its_length(self):
+        names = ["my  file.py", "tab\tname.py", "d/" + "n" * 400 + ".py"]
+        report = self.block(files=names)
+        self.assertEqual(list(report.decisions[0].files), names)
+        self.assertNotIn("unchanged_files", decision_record.record(report, names)["items"][0])
+
+    def test_a_cut_text_has_no_space_at_its_end(self):
+        text = "a" * 299 + " " + "b" * 50
+        self.assertEqual(self.block(reason=text).decisions[0].reason, "a" * 299)
+
+    def test_a_bold_marker_with_the_list_on_its_line_is_read(self):
+        report = decision_record.parse('**DECISIONS:** [{"choice": "a", "scope": "local"}]\nVERDICT: PASS - ok')
+        self.assertEqual((len(report.decisions), report.dropped), (1, 0))
+
+    def test_the_item_limit_counts_the_items_that_are_kept(self):
+        report = self.block(alternatives=["", "  ", 3, "a", "b", "c", "d", "e", "f", "g", "h", "i"])
+        self.assertEqual(report.decisions[0].alternatives, tuple("abcdefgh"))
+
+
+class FlowTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_the_old_path_of_a_work_tree_rename_is_not_a_changed_file(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            (work / "oldname.txt").write_text("text\n" * 20, encoding="utf-8")
+            git(work, "init", "-q", ".")
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "base")
+            (work / "oldname.txt").rename(work / "newname.txt")
+            git(work, "add", "-N", "newname.txt")
+            self.assertEqual(flow._checkout_base(str(work))["dirty"], ["newname.txt"])
+
+    def test_a_finish_value_that_is_a_list_is_a_validation_problem(self):
+        for value in (["improve"], {"a": 1}, 3):
+            self.assertEqual(flow._effort_problems({"finish": value}, "defaults"),
+                             ["defaults finish must be one of improve, criteria"])
+        self.assertEqual(flow._effort_problems({"finish": "criteria"}, "defaults"), [])
+
+    def test_the_receipt_that_was_stored_last_wins_a_full_tie(self):
+        stamp = "2026-01-01T00:00:00+00:00"
+        artifacts = [types.SimpleNamespace(id=name, task_id="t1", type=ArtifactType.VERIFICATION, created_at=stamp,
+                                           payload={"adapter": "x", "result": result, "last_message": name})
+                     for name, result in (("first", "failed"), ("second", "degraded"))]
+        task = types.SimpleNamespace(id="t1", role="build", status=TaskStatus.COMPLETE, payload={})
+        store = types.SimpleNamespace(list_tasks=lambda job: [task], list_artifacts=lambda job: artifacts)
+        self.assertEqual(flow.task_outcome(store, "j", "build").output, "second")
+        artifacts[0].payload["result"], artifacts[1].payload["result"] = "passed", "failed"
+        self.assertEqual(flow.task_outcome(store, "j", "build").output, "first")
+
+    def test_a_branch_that_an_earlier_attempt_settled_adds_no_usage_to_the_retry(self):
+        with TemporaryDirectory() as tmp:
+            executor = flow.JobNodeExecutor(Path(tmp))
+            executor._spec = lambda key, node, run, prev, visit: types.SimpleNamespace(
+                instruction="x", role=key, adapter="a", payload={})
+            executor._launch = lambda run, specs, key, goal: ("job1", None, None)
+            calls = []
+
+            def outcome(store, job_id, role):
+                calls.append(role)
+                if role == "b" and calls.count("b") == 1:
+                    return flow.NodeOutcome(ok=False, error="transport")
+                return flow.NodeOutcome(ok=True, verdict="PASS", usage={"tokens_in": 100})
+
+            members = [(key, {"id": key, "kind": "agent", "task": "t"}) for key in ("a", "b")]
+            run = flow.FlowRun(run_id="flow_000000000000", graph={"cwd": tmp, "nodes": []}, current="p")
+            run.inflight = {"visit": 1, "attempt": 0, "job_ids": []}
+            with mock.patch.object(flow, "task_outcome", outcome), mock.patch.object(flow, "save_run"):
+                first = executor._run_members(run, members, "", combine=True)
+                run.inflight["attempt"] = 1
+                second = executor._run_members(run, members, "", combine=True)
+            self.assertEqual((first.usage, second.usage, calls), ({"tokens_in": 100}, {"tokens_in": 100}, ["a", "b", "b"]))
+
+    def test_watch_stops_at_each_terminal_status(self):
+        from puppetmaster.cli._dispatch import _main
+        from puppetmaster.store_factory import create_store
+
+        for status in (JobStatus.CANCELLED, JobStatus.STALLED):
+            with TemporaryDirectory() as tmp:
+                store = create_store("file", Path(tmp))
+                store.init()
+                job = store.create_job("g")
+                store.update_job_status(job.id, status)
+                sleeps = []
+                with mock.patch("time.sleep", sleeps.append), contextlib.redirect_stdout(io.StringIO()):
+                    _main(["--state-dir", tmp, "--backend", "file", "watch", job.id, "--ticks", "5", "--interval", "1"])
+                self.assertEqual(sleeps, [], status)
+
+
+class ReviewPageTests(unittest.TestCase):
+    def test_a_step_that_did_not_complete_is_not_shown_as_pass(self):
+        self.assertEqual(flow_review._result({"ok": False, "verdict": "PASS"}), "failed")
+        self.assertEqual(flow_review._result({"ok": True, "verdict": "FAIL"}), "FAIL")
+        self.assertEqual(flow_review._result({"ok": True}), "ok")
+
+    def test_the_evidence_line_counts_one_file_and_keeps_a_command_as_it_is(self):
+        judge = {"where": "j", "kind": "judge", "ran": True, "ok": True, "verdict": "PASS", "scope": ["a"],
+                 "files": 1, "current": True}
+        self.assertEqual(flow_review._evidence_line(judge), "- judge `j`: PASS on 1 file (no file changed since)")
+        shell = {"where": "s", "kind": "shell", "ran": True, "ok": True}
+        self.assertEqual(flow_review._evidence_line({**shell, "command": "echo `date`"}),
+                         "- shell `s`: ok. Run again: `` echo `date` ``")
+        self.assertEqual(flow_review._evidence_line({**shell, "command": "echo a\nls"}),
+                         "- shell `s`: ok. Run again:\n\n  ```\n  echo a\n  ls\n  ```")
+
+    def test_one_decision_with_no_diff_is_one_decision(self):
+        report = {"run_id": "r", "status": "done", "reason": "", "changes": None, "not_verified": [],
+                  "read_first": [], "evidence": [], "signoff": {"state": "none"},
+                  "decisions": {"total": 1, "items": [], "missing": [], "dropped": 0, "by_scope": {}},
+                  "counts": {"decisions": 1}}
+        self.assertIn("No diff is available. To read: 1 decision.", flow_review.render_markdown(report))
+
+    def test_a_parallel_branch_has_the_check_that_follows_its_parallel_node(self):
+        graph = {"nodes": [{"id": "both", "kind": "parallel", "branches": ["left", "right"]},
+                           {"id": "left", "kind": "agent"}, {"id": "right", "kind": "agent"},
+                           {"id": "check", "kind": "shell"}],
+                 "edges": [{"from": "both", "to": "check", "when": "ok"}]}
+        self.assertTrue(flow_review._has_check_after(graph, "left"))
+
+    def test_a_check_on_the_fail_edge_of_a_builder_is_not_a_check_of_its_success(self):
+        nodes = [{"id": "build", "kind": "agent"}, {"id": "triage", "kind": "judge"}, {"id": "done", "kind": "end"},
+                 {"id": "check", "kind": "shell"}]
+        only_fail = {"nodes": nodes, "edges": [{"from": "build", "to": "triage", "when": "fail"},
+                                               {"from": "build", "to": "done", "when": "ok"}]}
+        self.assertFalse(flow_review._has_check_after(only_fail, "build"))
+        repair = {"nodes": nodes, "edges": [{"from": "build", "to": "check", "when": "ok"},
+                                            {"from": "check", "to": "build", "when": "fail"}]}
+        self.assertTrue(flow_review._has_check_after(repair, "build"))
+
+    def test_a_record_that_is_not_a_run_is_a_missing_record(self):
+        with TemporaryDirectory() as tmp:
+            path = flow.run_path(Path(tmp), "flow_000000000000")
+            path.parent.mkdir(parents=True)
+            path.write_text("[1, 2]", encoding="utf-8")
+            self.assertIsNone(flow_review._load(Path(tmp), "flow_000000000000"))
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_each_changed_file_has_a_row_when_one_pattern_has_more_places_than_it_lists(self):
+        with TemporaryDirectory() as tmp:
+            work, state = Path(tmp).resolve() / "work", Path(tmp).resolve() / "state"
+            work.mkdir()
+            state.mkdir()
+            count = 205
+            for index in range(count):
+                (work / f"m{index:03}.py").write_text("v = old_name(1)\n", encoding="utf-8")
+            git(work, "init", "-q", ".")
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "base")
+            graph = {"id": "g", "entry": "done", "nodes": [{"id": "done", "kind": "end", "status": "pass"}], "edges": []}
+            run = flow.new_run(state, graph, "", cwd=str(work))
+            for index in range(count):
+                (work / f"m{index:03}.py").write_text("v = new_name(1)\n", encoding="utf-8")
+            report = flow_review.build(state, run)
+            self.assertEqual(report["changes"]["patterns"][0]["locations_omitted"], 5)
+            self.assertEqual((report["counts"]["files"], len(report["files"])), (count, count))
+            stray = next(gap["detail"] for gap in report["not_verified"] if gap["kind"] == "change_without_worker")
+            self.assertIn("(+185 more)", stray)
+
+
+if __name__ == "__main__":
+    unittest.main()

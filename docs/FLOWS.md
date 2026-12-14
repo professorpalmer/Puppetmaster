@@ -411,7 +411,8 @@ Two hunks are in one pattern only when their changed tokens are exactly
 equal. The tool does not make a general rule from names: `get_user` to
 `fetch_user` and `get_order` to `fetch_order` are two substitutions. A change
 of indentation is part of the substitution, so a hunk that also moves a line
-into or out of a block is a deviation.
+into or out of a block is a deviation. A hunk that changes the indentation of
+only some of its lines is not in the pattern of a hunk that changes each line.
 
 A pattern tells you that each of its hunks applies the substitution and
 changes no other token. It does not tell you that the substitution was

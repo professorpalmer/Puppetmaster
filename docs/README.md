@@ -18,7 +18,7 @@ the [project README](../README.md). For the changes in each release, see
 
 | Doc | What it covers |
 |---|---|
-| [FLOWS.md](FLOWS.md) | Flow graphs: one graph, one wake, resumable nodes, and `map` fan-out |
+| [FLOWS.md](FLOWS.md) | Flow graphs: one graph, one wake, resumable nodes, `map` fan-out, and the review page with sign-off |
 | [ADAPTERS.md](ADAPTERS.md) | Worker adapters (cursor, claude-code, openai, codex, hermes, antigravity, fx, agentic, shell) and how to add one |
 | [MODEL_ROUTING.md](MODEL_ROUTING.md) | Router policies, classifier, registry schema, and starter tiers |
 | [CONCURRENT_SESSIONS.md](CONCURRENT_SESSIONS.md) | Many sessions at once: project state, dashboard URLs, overrides, and isolated worktrees |

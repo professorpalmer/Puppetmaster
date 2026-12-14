@@ -21,7 +21,11 @@ Signature = Tuple[Tuple[str, str], ...]
 WHITESPACE_SIGNATURE: Signature = (("", ""),)
 DISPLAY_LIMIT = 400
 
-_TOKEN = re.compile(r"[^\W\d]\w*|\d[\w.]*|\S")
+# A number keeps a dot only when a digit follows it: `1.5` is one token, and
+# `self.0.name` ends its number at `0`.
+_TOKEN = re.compile(r"[^\W\d]\w*|\d\w*(?:\.\d\w*)*|\S")
+_IDENTIFIER = re.compile(r"[^\W\d]\w*")
+PARTIAL_INDENT = ("<indent>", "<only some lines>")
 _HUNK_HEADER = re.compile(r"^@@+ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _ESCAPES = {
     "a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13,
@@ -79,7 +83,7 @@ def _header_path(rest: str) -> Optional[str]:
         path = _unquote(rest[:end + 1])
     else:
         # A plain diff can put a timestamp after a tab.
-        path = rest.split("\t", 1)[0].rstrip()
+        path = rest.split("\t", 1)[0]
     if path == "/dev/null":
         return None
     if path.startswith("a/") or path.startswith("b/"):
@@ -179,10 +183,19 @@ def signature(hunk: Hunk) -> Signature:
     old = _tokens(hunk.removed)
     new = _tokens(hunk.added)
     pairs = set()
+    moved = kept = 0
     matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag != "equal":
-            pairs.add((" ".join(old[i1:i2]), " ".join(new[j1:j2])))
+        indents = sum(1 for token in old[i1:i2] if token.startswith("<indent "))
+        if tag == "equal":
+            kept += indents
+            continue
+        moved += indents
+        pairs.add((" ".join(old[i1:i2]), " ".join(new[j1:j2])))
+    if moved and kept:
+        # A set has no counts. Without this pair, a hunk that moves one of
+        # its lines has the signature of a hunk that moves each line.
+        pairs.add(PARTIAL_INDENT)
     return tuple(sorted(pairs))
 
 
@@ -194,6 +207,13 @@ def _cut(text: str) -> str:
 
 def _sig_view(sig: Signature) -> List[Dict[str, str]]:
     return [{"old": _cut(old), "new": _cut(new)} for old, new in sig]
+
+
+def _old_name(sig: Signature) -> Optional[str]:
+    """The replaced identifier of a pattern that replaces one name, else None."""
+    if len(sig) == 1 and sig[0][1] and _IDENTIFIER.fullmatch(sig[0][0]):
+        return sig[0][0]
+    return None
 
 
 def _hunk_key(hunk: Hunk) -> Tuple[str, int, Tuple[str, ...], Tuple[str, ...]]:
@@ -236,6 +256,7 @@ def collapse(
             "instances": len(members),
             "files": len({hunk.path for hunk in members}),
             "signature": _sig_view(sig),
+            "old_name": _old_name(sig),
             "samples": [_hunk_view(hunk) for hunk in members[:samples]],
             "locations": [{"path": h.path, "line": h.line} for h in shown],
             "locations_omitted": len(members) - len(shown),
@@ -335,7 +356,6 @@ class GitError(RuntimeError):
     """Git could not give the diff."""
 
 
-_IDENTIFIER = re.compile(r"[^\W\d]\w*")
 _GIT_SECONDS = 60
 
 
@@ -378,13 +398,18 @@ def add_leftovers(report: Dict[str, object], cwd: str, *, limit: int = 50) -> Di
     not show a place that was missed. For a pattern that replaces one
     identifier, a whole-word search of the work tree finds those places.
     """
+    try:
+        # The diff is of the whole repository, so the search is too.
+        top = _git(cwd, ["rev-parse", "--show-toplevel"]).strip()
+    except GitError:
+        return report
     for pattern in report["patterns"]:
-        pairs = pattern["signature"]
-        if len(pairs) != 1 or not pairs[0]["new"] or not _IDENTIFIER.fullmatch(pairs[0]["old"]):
+        old_name = pattern.get("old_name")
+        if not old_name:
             continue
         try:
-            found = _git(cwd, ["grep", "-n", "-w", "-F", "-I", "--untracked", "--no-color", "--full-name", "-z",
-                               "-e", pairs[0]["old"]], ok=(0, 1))
+            found = _git(top, ["grep", "-n", "-w", "-F", "-I", "--untracked", "--no-color", "--full-name", "-z",
+                               "-e", old_name], ok=(0, 1))
         except GitError:
             continue
         places = []

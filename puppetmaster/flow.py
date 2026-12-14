@@ -204,7 +204,7 @@ def validate_graph(graph: Any, *, child: bool = False, depth: int = 0,
 
 def _effort_problems(obj: dict, where: str) -> list[str]:
     problems = []
-    if "finish" in obj and obj["finish"] not in FINISH_INSTRUCTIONS:
+    if "finish" in obj and not (isinstance(obj["finish"], str) and obj["finish"] in FINISH_INSTRUCTIONS):
         problems.append(f"{where} finish must be one of {', '.join(FINISH_INSTRUCTIONS)}")
     if "effort" in obj and obj["effort"] not in EFFORTS:
         problems.append(f"{where} effort must be one of {', '.join(EFFORTS)}")
@@ -936,7 +936,7 @@ def _checkout_base(cwd: str) -> Optional[dict]:
         if len(entry) < 4:
             continue
         dirty.append(entry[3:])
-        if entry[0] in "RC":
+        if set(entry[:2]) & {"R", "C"}:
             next(fields, None)  # the old path of a rename or copy
     dirty.sort()
     return {"commit": commit.strip(), "dirty": dirty[:_BASE_DIRTY_FILES],
@@ -1874,7 +1874,8 @@ class JobNodeExecutor:
         transport = any(not branch.get("ok") and branch.get("verdict") is None for branch in branches)
         usage: dict[str, Any] = {}
         for branch in branches:
-            if not branch.get("kept"):
+            # A branch that an earlier attempt settled is in the usage of that attempt.
+            if not branch.get("kept") and branch.get("attempt") == attempt:
                 _add_usage(usage, branch.get("usage") or {})
         failing = [f"{key}: {done[key].get('reason') or done[key].get('error') or done[key].get('verdict')}"
                    for key, _ in members
@@ -3156,10 +3157,11 @@ _CAPTURE_BYTES = 2_000_000
 
 
 def _captured_reply(payload: dict) -> str:
-    """The whole final message of a worker whose receipt keeps only its tail.
+    """The final message of a worker whose receipt keeps only its tail.
 
     A long reply starts its decision block before the tail that the receipt
-    keeps. The capture beside the receipt has the full text.
+    keeps. The capture beside the receipt has the full text. Only its last
+    ``_CAPTURE_BYTES`` are read.
     """
     capture = payload.get("last_message_capture")
     if not isinstance(capture, dict):
@@ -3195,7 +3197,8 @@ def task_outcome(store: Any, job_id: str, role: str) -> NodeOutcome:
 
     # Timestamps have one-second resolution: a fallback that succeeded in the
     # same second as a failed first attempt must still be the one that counts.
-    latest = max(receipts, key=rank) if receipts else None
+    # In a full tie the receipt that was stored last is the latest attempt.
+    latest = max(enumerate(receipts), key=lambda pair: (*rank(pair[1]), pair[0]))[1] if receipts else None
     # Only the latest attempt speaks for the task; an earlier fallback attempt's
     # report or verdict would otherwise leak into the outcome.
     cutoff = str(latest.created_at or "") if latest is not None else ""

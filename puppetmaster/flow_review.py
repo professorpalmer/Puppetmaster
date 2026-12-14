@@ -14,6 +14,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -117,19 +119,28 @@ def _steps(state_dir: Path, run: Any, prefix: str, checked_outside: bool) -> Ite
 def _load(state_dir: Path, run_id: Any) -> Optional[Any]:
     try:
         return flow.load_run(state_dir, str(run_id))
-    except (flow.FlowError, OSError, ValueError):
+    except (flow.FlowError, OSError, ValueError, TypeError):
         return None
 
 
 def _has_check_after(graph: dict, node_id: str) -> bool:
-    """True when an edge path from the node reaches a shell or judge node."""
-    kinds = {node["id"]: node.get("kind") for node in graph.get("nodes") or []}
-    seen, todo = {node_id}, [node_id]
+    """True when the path after the node's success reaches a shell or judge node.
+
+    The edges of a parallel branch leave its parallel node. A ``fail`` edge
+    of the node is not its success path.
+    """
+    nodes = graph.get("nodes") or []
+    kinds = {node["id"]: node.get("kind") for node in nodes}
+    starts = [node_id] + [node["id"] for node in nodes
+                          if node.get("kind") == "parallel" and node_id in (node.get("branches") or [])]
+    seen, todo = set(starts), list(starts)
     while todo:
         current = todo.pop()
         for edge in graph.get("edges") or []:
             target = edge.get("to")
             if edge.get("from") != current or target in seen:
+                continue
+            if current in starts and edge.get("when") == "fail":
                 continue
             if kinds.get(target) in _CHECK_KINDS:
                 return True
@@ -156,7 +167,11 @@ def _changes(cwd: str, base: Optional[dict]) -> tuple[Optional[dict], Optional[s
         top, text = _diff(cwd, base)
     except collapse.GitError as exc:
         return None, None, f"no diff: {exc}"
-    return collapse.add_leftovers(collapse.collapse(collapse.parse_diff(text)), top), _digest(text), None
+    hunks = collapse.parse_diff(text)
+    report = collapse.add_leftovers(collapse.collapse(hunks), top)
+    # A pattern lists a limited number of its locations. The file rows need each hunk.
+    report["hunks_by_file"] = dict(sorted(Counter(hunk.path for hunk in hunks).items()))
+    return report, _digest(text), None
 
 
 def _files(state_dir: Path, run: Any, steps: list[dict], changes: Optional[dict], decisions: dict) -> list[dict]:
@@ -177,12 +192,10 @@ def _files(state_dir: Path, run: Any, steps: list[dict], changes: Optional[dict]
     def row(path: str) -> dict:
         return rows.setdefault(path, {"path": path, "hunks": 0, "deviations": 0, "deviation_lines": 0})
 
-    for pattern in changes["patterns"]:
-        for place in pattern["locations"]:
-            row(place["path"])["hunks"] += 1
+    for path, count in changes["hunks_by_file"].items():
+        row(path)["hunks"] = count
     for hunk in changes["deviations"]:
         entry = row(hunk["path"])
-        entry["hunks"] += 1
         entry["deviations"] += 1
         entry["deviation_lines"] += len(hunk["removed"]) + len(hunk["added"])
     for entry in rows.values():
@@ -321,7 +334,7 @@ def render_markdown(report: dict) -> str:
              f"Run status: **{report['status']}**" + (f" ({report['reason']})" if report.get("reason") else ""),
              "", _signoff_line(report.get("signoff") or {"state": "none"}), ""]
     if report["changes"] is None:
-        lines += [f"No diff is available. To read: {counts['decisions']} decisions.", ""]
+        lines += [f"No diff is available. To read: {_count(counts['decisions'], 'decision')}.", ""]
     else:
         lines += [f"{_count(counts['files'], 'file')} changed in {_count(counts['hunks'], 'hunk')}. To read: "
                   f"{_count(counts['decisions'], 'decision')}, {_count(counts['deviations'], 'hunk')} "
@@ -356,7 +369,20 @@ def render_markdown(report: dict) -> str:
 
 
 def _result(step: dict) -> str:
-    return step.get("verdict") or ("ok" if step.get("ok") else "failed")
+    if not step.get("ok"):
+        return "failed"
+    return step.get("verdict") or "ok"
+
+
+def _code(text: str) -> str:
+    """Inline code that keeps each character of ``text``; a fenced block for more than one line."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    if "\n" in text:
+        fence = "`" * max(3, longest + 1)
+        return "\n\n" + "\n".join("  " + line for line in [fence, *text.splitlines(), fence])
+    mark = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f" {mark}{pad}{text}{pad}{mark}"
 
 
 def _evidence_line(step: dict) -> str:
@@ -367,15 +393,15 @@ def _evidence_line(step: dict) -> str:
     line = f"- {kind} `{where}`: {result}"
     if step.get("inherited_from"):
         line += f" in {step['inherited_from']}, did not run in this run"
-    if kind == "shell" and step.get("command"):
-        line += f". Run again: `{str(step['command']).replace('`', chr(39))}`"
     if kind == "judge" and step.get("scope"):
         state = "no file changed since" if step.get("current") else "files changed since"
-        line += f" on {step.get('files')} files ({state})"
+        line += f" on {_count(int(step.get('files') or 0), 'file')} ({state})"
     if kind in ("agent", "item") and step.get("files"):
         line += f", {_count(len(step['files']), 'file')}"
     if step.get("error") or (step.get("reason") and result != "PASS"):
-        line += f" ({step.get('error') or step.get('reason')})"
+        line += f" ({' '.join(str(step.get('error') or step.get('reason')).split())})"
+    if kind == "shell" and step.get("command"):
+        line += f". Run again:{_code(str(step['command']))}"
     return line
 
 

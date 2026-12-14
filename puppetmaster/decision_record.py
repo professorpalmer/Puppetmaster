@@ -21,6 +21,7 @@ SCOPES = ("external", "unclassified", "interface", "local")
 MAX_DECISIONS = 12
 _TEXT_CHARS = 300
 _LIST_ITEMS = 8
+_PATH_CHARS = 1024
 _SUMMARY_ITEMS = 8
 _MARKER = "DECISIONS:"
 
@@ -74,7 +75,7 @@ def parse(text: object) -> Optional[Report]:
                   if lines[index].strip().strip("`*").startswith(_MARKER)), None)
     if start is None:
         return None
-    body = [lines[start].strip().strip("`*")[len(_MARKER):]]
+    body = [lines[start].strip().strip("`*")[len(_MARKER):].lstrip("`*")]
     for line in lines[start + 1:]:
         if line.strip().startswith("VERDICT:"):
             break
@@ -105,12 +106,12 @@ def _decision(entry: Any) -> Optional[Decision]:
         scope=scope if scope in ("external", "interface", "local") else "unclassified",
         alternatives=_lines(entry.get("alternatives")),
         revert=_line(entry.get("revert")),
-        files=tuple(_path(path) for path in _lines(entry.get("files"))),
+        files=_paths(entry.get("files")),
     )
 
 
 def _line(value: Any) -> str:
-    return " ".join(value.split())[:_TEXT_CHARS] if isinstance(value, str) else ""
+    return " ".join(value.split())[:_TEXT_CHARS].rstrip() if isinstance(value, str) else ""
 
 
 def _lines(value: Any) -> tuple[str, ...]:
@@ -118,7 +119,17 @@ def _lines(value: Any) -> tuple[str, ...]:
         value = [value]
     if not isinstance(value, list):
         return ()
-    return tuple(text for text in map(_line, value[:_LIST_ITEMS]) if text)
+    return tuple([text for text in map(_line, value) if text][:_LIST_ITEMS])
+
+
+def _paths(value: Any) -> tuple[str, ...]:
+    """File names as the worker gave them. A run of spaces in a name is part of the name."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return ()
+    names = [name.strip("\r\n") for name in value if isinstance(name, str)]
+    return tuple([_path(name) for name in names if name.strip() and len(name) <= _PATH_CHARS][:_LIST_ITEMS])
 
 
 def _path(path: str) -> str:

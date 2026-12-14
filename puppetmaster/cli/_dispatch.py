@@ -59,6 +59,7 @@ from puppetmaster.mcp_registry import (
     prune_dead as registry_prune_dead,
     summarize as registry_summarize,
 )
+from puppetmaster.models import TERMINAL_JOB_STATUSES
 from puppetmaster.redaction import redact_secrets
 from puppetmaster.workspace_scope import (
     bind_workspace_scope,
@@ -1670,7 +1671,7 @@ def _main(argv: Optional[list[str]] = None) -> int:
         for _ in range(args.ticks):
             snapshot = store.status_snapshot(args.job_id)
             print_watch_snapshot(snapshot)
-            if snapshot["job"]["status"] in {"complete", "failed"}:
+            if snapshot["job"]["status"] in {str(status.value) for status in TERMINAL_JOB_STATUSES}:
                 break
             time.sleep(args.interval)
         return 0
