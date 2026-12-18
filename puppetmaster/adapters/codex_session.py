@@ -204,7 +204,7 @@ def run_codex_session(
                     continue
                 if obj.get("id") == init:
                     emit({"jsonrpc":"2.0", "method":"initialized", "params":{}})
-                    thread = request("thread/start", {"model":model,"cwd":str(Path(cwd).resolve()),"sandbox":sandbox,"approvalPolicy":"never","ephemeral":bool(ephemeral),"config":config or {}})
+                    thread = request("thread/start", {"model":model,"cwd":str(Path(cwd).resolve()),"sandbox":sandbox,"approvalPolicy":approval_policy,"ephemeral":bool(ephemeral),"config":config or {}})
                     waiting[thread] = ("thread", None)
                 elif tag == "thread":
                     payload = obj.get("result", {}); result.thread_id = payload.get("thread", {}).get("id") if isinstance(payload, dict) else None
@@ -225,8 +225,16 @@ def run_codex_session(
             if method == "turn/started" and isinstance(params, dict): active_turn = str(params.get("turnId") or active_turn or "") or None; result.turn_id = active_turn or result.turn_id
             if method == "thread/tokenUsage/updated": result.input_tokens, result.output_tokens, result.cached_input_tokens = _usage(params)
             result.messages.extend(_text_from(params))
-            if method == "turn/completed": result.status = "completed"; break
-            if method in ("turn/failed", "error"): result.error = str(params); result.status = "failed"; break
+            if method == "turn/completed":
+                turn = params.get("turn") if isinstance(params, dict) and isinstance(params.get("turn"), dict) else {}
+                state = str(turn.get("status") or "completed")
+                if state in ("failed", "interrupted"):
+                    result.status, result.error = "failed", str(turn.get("error") or state)
+                else:
+                    result.status = "completed"
+                break
+            if method in ("turn/failed", "error") and not (isinstance(params, dict) and params.get("willRetry")):
+                result.error = str(params); result.status = "failed"; break
         else: result.status = "timeout"; result.error = "app-server timeout"
     except (OSError, ValueError) as exc:
         result.status = "failed"; result.error = str(exc)

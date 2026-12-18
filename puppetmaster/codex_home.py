@@ -172,10 +172,41 @@ def _toml_string(text: str) -> str:
                 extra = 0
                 while extra < 2 and body.startswith(delimiter[0], i + 3):
                     i, extra = i + 1, extra + 1
-            return _TOML_ESCAPE.sub(_toml_unescape, body[:i]) if basic else body[:i]
+            content = body[:i]
+            if len(delimiter) == 3:
+                # A newline right after the opening delimiter is trimmed.
+                if content.startswith("\r\n"):
+                    content = content[2:]
+                elif content.startswith("\n"):
+                    content = content[1:]
+                if basic:
+                    content = _join_line_ending_backslashes(content)
+            return _TOML_ESCAPE.sub(_toml_unescape, content) if basic else content
         else:
             i += 1
     return ""
+
+
+_LINE_ENDING_BACKSLASH = re.compile(r"\\[ \t]*\r?\n[ \t\r\n]*")
+
+
+def _join_line_ending_backslashes(content: str) -> str:
+    """A basic multi-line string without each line-ending backslash and the whitespace
+    after it, up to the next text. A backslash that another backslash escapes stays."""
+    out = []
+    i = 0
+    while i < len(content):
+        if content[i] == "\\":
+            match = _LINE_ENDING_BACKSLASH.match(content, i)
+            if match:
+                i = match.end()
+                continue
+            out.append(content[i:i + 2])
+            i += 2
+            continue
+        out.append(content[i])
+        i += 1
+    return "".join(out)
 
 
 def _key_path(text: str) -> Tuple[list, str]:

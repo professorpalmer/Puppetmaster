@@ -165,36 +165,49 @@ def _write_dispatch_receipt(directory: Optional[Path], *, task: Task, sidecar_na
 
     receipt = directory / f"{sidecar_name}.dispatch.json"
     try:
+        # Everything that can fail on the input is built before the claim, so a
+        # failure leaves no empty receipt that blocks the attempt's next one.
+        stdin_meta = None
+        stdin_copy = None
+        if stdin_data is not None:
+            # surrogatepass: a lone surrogate (JSON-escaped task text) still hashes.
+            stdin_meta = {"sha256": hashlib.sha256(stdin_data.encode("utf-8", "surrogatepass")).hexdigest(),
+                          "chars": len(stdin_data), "redacted_copy": None}
+            stdin_copy = redact_secrets(stdin_data) or ""
+        body = {
+            "attempt_id": current_attempt(task), "job_id": task.job_id, "task_id": task.id,
+            "launched_at": now_iso(), "argv": [redact_secrets(str(arg)) or "" for arg in command],
+            "cwd": str(cwd) if cwd is not None else None, "stdin": stdin_meta,
+            "env": {key: env[key] for key in _RECEIPT_ENV_KEYS if env.get(key)},
+            "env_withheld": list(env_withheld or []),
+            "pid": pid, "process": process_identity(pid),
+            "parent_pid": os.getpid(), "parent_process": process_identity(os.getpid()),
+        }
+    except Exception:
+        return None
+    try:
         fd = open_private(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     except OSError:
         return None
     try:
-        with open(fd, "w", encoding="utf-8") as handle:
-            stdin_meta = None
-            if stdin_data is not None:
-                stdin_meta = {"sha256": hashlib.sha256(stdin_data.encode("utf-8")).hexdigest(),
-                              "chars": len(stdin_data), "redacted_copy": None}
+        with open(fd, "w", encoding="utf-8", errors="backslashreplace") as handle:
+            if stdin_copy is not None:
                 stdin_path = directory / f"{sidecar_name}.stdin.txt"
                 try:
                     copy_fd = open_private(stdin_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
                 except OSError:
                     pass  # A leftover copy is not this launch's; never overwrite it.
                 else:
-                    with open(copy_fd, "w", encoding="utf-8") as copy:
-                        copy.write(redact_secrets(stdin_data) or "")
+                    with open(copy_fd, "w", encoding="utf-8", errors="backslashreplace") as copy:
+                        copy.write(stdin_copy)
                     stdin_meta["redacted_copy"] = str(stdin_path)
-            body = {
-                "attempt_id": current_attempt(task), "job_id": task.job_id, "task_id": task.id,
-                "launched_at": now_iso(), "argv": [redact_secrets(str(arg)) or "" for arg in command],
-                "cwd": str(cwd) if cwd is not None else None, "stdin": stdin_meta,
-                "env": {key: env[key] for key in _RECEIPT_ENV_KEYS if env.get(key)},
-                "env_withheld": list(env_withheld or []),
-                "pid": pid, "process": process_identity(pid),
-                "parent_pid": os.getpid(), "parent_process": process_identity(os.getpid()),
-            }
-            json.dump(body, handle, indent=2)
+            handle.write(json.dumps(body, indent=2))
         return str(receipt)
     except Exception:
+        try:
+            receipt.unlink()
+        except OSError:
+            pass
         return None
 
 

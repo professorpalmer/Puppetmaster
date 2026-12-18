@@ -159,113 +159,119 @@ class CodexAdapter(CliWorkerAdapter):
             # A fork leaves its source thread as it was; only an in-place resume holds it.
             resume_record, lease = _lease_codex_thread(resume_record)
             resume = resolved_resume(resume_record, "codex")
-        # A flow revisit: the thread already holds the original task, its contract,
-        # write scope and criteria. Send only what changed.
-        delta = str(task.payload["resume_prompt"]) if resume is not None and task.payload.get("resume_prompt") else ""
-        sandbox = str(task.payload.get("sandbox") or "workspace-write")
-        bypass = bool(task.payload.get("dangerously_bypass_approvals_and_sandbox", False))
-        write_capable = sandbox != "read-only" or bypass
-        review_mode = not write_capable and wants_review_contract(task.payload)
-        disable_codegraph = bool(task.payload.get("disable_codegraph", False))
-        if delta:
-            task_prompt = delta
-        elif write_capable:
-            # A builder gets task-scoped CodeGraph context; the job-wide census
-            # and goal brief only dilute it.
-            task_prompt = with_job_brief(
-                build_cli_implement_prompt(task, prompt=base_prompt),
-                task,
-                shared_brief=disable_codegraph,
-            )
-        elif review_mode:
-            task_prompt = with_job_brief(build_cli_review_prompt(task, prompt=base_prompt), task)
-        else:
-            task_prompt = with_job_brief(
-                structured_prompt_for_task(
+        try:
+            # A flow revisit: the thread already holds the original task, its contract,
+            # write scope and criteria. Send only what changed.
+            delta = str(task.payload["resume_prompt"]) if resume is not None and task.payload.get("resume_prompt") else ""
+            sandbox = str(task.payload.get("sandbox") or "workspace-write")
+            bypass = bool(task.payload.get("dangerously_bypass_approvals_and_sandbox", False))
+            write_capable = sandbox != "read-only" or bypass
+            review_mode = not write_capable and wants_review_contract(task.payload)
+            disable_codegraph = bool(task.payload.get("disable_codegraph", False))
+            if delta:
+                task_prompt = delta
+            elif write_capable:
+                # A builder gets task-scoped CodeGraph context; the job-wide census
+                # and goal brief only dilute it.
+                task_prompt = with_job_brief(
+                    build_cli_implement_prompt(task, prompt=base_prompt),
                     task,
-                    prompt=base_prompt,
-                    final_message_note=True,
-                ),
-                task,
+                    shared_brief=disable_codegraph,
+                )
+            elif review_mode:
+                task_prompt = with_job_brief(build_cli_review_prompt(task, prompt=base_prompt), task)
+            else:
+                task_prompt = with_job_brief(
+                    structured_prompt_for_task(
+                        task,
+                        prompt=base_prompt,
+                        final_message_note=True,
+                    ),
+                    task,
+                )
+            if resume is not None:
+                # The resumed thread already holds memory, census and CodeGraph context.
+                prompt, codegraph_used = task_prompt, False
+            else:
+                if not write_capable:
+                    task_prompt = facade("with_repo_census")(task_prompt, cwd)
+                prompt, codegraph_used = facade("enrich_prompt_with_codegraph")(
+                    prompt_with_memory(task_prompt, task),
+                    task_description=task.payload.get("codegraph_task") or task.instruction or goal,
+                    cwd=cwd,
+                    disabled=disable_codegraph,
+                )
+            executable = _configured_codex_executable(task)
+            command_base = _codex_command_base(task, resolved)
+            if command_base is None:
+                if lease is not None:
+                    lease.release()
+                return self._missing_cli(task, worker_id, str(executable))
+            # The command builders append to the list that command_parts returns.
+            app_server_base = list(command_base)
+            # Unpinned: the user's configured Codex model, else Codex's own default.
+            model = str(task.payload.get("model") or _codex_home().configured_model())
+            approval_policy = str(task.payload.get("approval_policy") or "never")
+            ephemeral, ephemeral_source = worker_ephemeral(task.payload or {}, resumed=resume is not None)
+            skip_git_repo_check = bool(task.payload.get("skip_git_repo_check", True))
+            if resume is not None:
+                command = build_codex_resume_command(
+                    executable=command_base,
+                    session_id=str(resume["session_id"]),
+                    fork=fork,
+                    model=model,
+                    sandbox=sandbox,
+                    approval_policy=approval_policy,
+                    skip_git_repo_check=skip_git_repo_check,
+                    dangerously_bypass=bypass,
+                    extra_args=[*shell_exclude_args(), *command_parts(task.payload.get("extra_args") or [])],
+                )
+            else:
+                command = build_codex_exec_command(
+                    executable=command_base,
+                    model=model,
+                    cwd=cwd,
+                    sandbox=sandbox,
+                    approval_policy=approval_policy,
+                    ephemeral=ephemeral,
+                    skip_git_repo_check=skip_git_repo_check,
+                    dangerously_bypass=bypass,
+                    extra_args=[*shell_exclude_args(), *command_parts(task.payload.get("extra_args") or [])],
+                )
+            return CliInvocation(
+                command=command,
+                sidecar_name="codex_exec",
+                # The prompt travels on stdin, not argv — see build_codex_exec_command.
+                subprocess_kwargs={"stdin_data": prompt},
+                extras={
+                    "prompt": prompt,
+                    "command_base": app_server_base,
+                    "codegraph_used": codegraph_used,
+                    "model": model,
+                    "sandbox": sandbox,
+                    "approval_policy": approval_policy,
+                    "bypass": bypass,
+                    "ephemeral": ephemeral,
+                    "ephemeral_source": ephemeral_source,
+                    "resume": resume_record,
+                    "resumed": resume is not None,
+                    "fork": fork,
+                    "session_lease": lease,
+                    "write_capable": write_capable,
+                    # Builders and verdict reviewers answer in free text, not findings JSON.
+                    "report_mode": write_capable or review_mode,
+                    "extra_dirty_message": (
+                        " Or pass payload.sandbox='read-only' for review-only tasks. For focused edits "
+                        "on a dirty tree (docs, tests), use puppetmaster_edit — it edits in place and "
+                        "needs no clean tree."
+                    ),
+                },
             )
-        if resume is not None:
-            # The resumed thread already holds memory, census and CodeGraph context.
-            prompt, codegraph_used = task_prompt, False
-        else:
-            if not write_capable:
-                task_prompt = facade("with_repo_census")(task_prompt, cwd)
-            prompt, codegraph_used = facade("enrich_prompt_with_codegraph")(
-                prompt_with_memory(task_prompt, task),
-                task_description=task.payload.get("codegraph_task") or task.instruction or goal,
-                cwd=cwd,
-                disabled=disable_codegraph,
-            )
-        executable = _configured_codex_executable(task)
-        command_base = _codex_command_base(task, resolved)
-        if command_base is None:
+        except BaseException:
+            # A failure after the lease (a bad payload) must not keep the thread locked.
             if lease is not None:
                 lease.release()
-            return self._missing_cli(task, worker_id, str(executable))
-        # The command builders append to the list that command_parts returns.
-        app_server_base = list(command_base)
-        # Unpinned: the user's configured Codex model, else Codex's own default.
-        model = str(task.payload.get("model") or _codex_home().configured_model())
-        approval_policy = str(task.payload.get("approval_policy") or "never")
-        ephemeral, ephemeral_source = worker_ephemeral(task.payload or {}, resumed=resume is not None)
-        skip_git_repo_check = bool(task.payload.get("skip_git_repo_check", True))
-        if resume is not None:
-            command = build_codex_resume_command(
-                executable=command_base,
-                session_id=str(resume["session_id"]),
-                fork=fork,
-                model=model,
-                sandbox=sandbox,
-                approval_policy=approval_policy,
-                skip_git_repo_check=skip_git_repo_check,
-                dangerously_bypass=bypass,
-                extra_args=[*shell_exclude_args(), *command_parts(task.payload.get("extra_args") or [])],
-            )
-        else:
-            command = build_codex_exec_command(
-                executable=command_base,
-                model=model,
-                cwd=cwd,
-                sandbox=sandbox,
-                approval_policy=approval_policy,
-                ephemeral=ephemeral,
-                skip_git_repo_check=skip_git_repo_check,
-                dangerously_bypass=bypass,
-                extra_args=[*shell_exclude_args(), *command_parts(task.payload.get("extra_args") or [])],
-            )
-        return CliInvocation(
-            command=command,
-            sidecar_name="codex_exec",
-            # The prompt travels on stdin, not argv — see build_codex_exec_command.
-            subprocess_kwargs={"stdin_data": prompt},
-            extras={
-                "prompt": prompt,
-                "command_base": app_server_base,
-                "codegraph_used": codegraph_used,
-                "model": model,
-                "sandbox": sandbox,
-                "approval_policy": approval_policy,
-                "bypass": bypass,
-                "ephemeral": ephemeral,
-                "ephemeral_source": ephemeral_source,
-                "resume": resume_record,
-                "resumed": resume is not None,
-                "fork": fork,
-                "session_lease": lease,
-                "write_capable": write_capable,
-                # Builders and verdict reviewers answer in free text, not findings JSON.
-                "report_mode": write_capable or review_mode,
-                "extra_dirty_message": (
-                    " Or pass payload.sandbox='read-only' for review-only tasks. For focused edits "
-                    "on a dirty tree (docs, tests), use puppetmaster_edit — it edits in place and "
-                    "needs no clean tree."
-                ),
-            },
-        )
+            raise
 
     def _apply_pre_run_guards(
         self,
@@ -485,6 +491,7 @@ class CodexAdapter(CliWorkerAdapter):
             prompt=prompt,
             model=str(prepared.extras.get("model") or _codex_home().configured_model()) or None,
             sandbox=str(prepared.extras.get("sandbox") or "workspace-write"),
+            approval_policy=str(prepared.extras.get("approval_policy") or "never"),
             effort=caller_pinned_effort(task.payload),
             ephemeral=bool(prepared.extras.get("ephemeral", True)),
             timeout=float(timeout_seconds),
@@ -919,7 +926,8 @@ def shell_exclude(env: Optional[Mapping[str, str]] = None) -> list:
 def shell_exclude_args(env: Optional[Mapping[str, str]] = None) -> list:
     """``-c shell_environment_policy.exclude=[...]`` for ``codex exec``, or [] when there is none."""
     names = shell_exclude(env)
-    return ["-c", "shell_environment_policy.exclude=" + json.dumps(names)] if names else []
+    # ensure_ascii=False: a JSON surrogate pair escape is not valid TOML.
+    return ["-c", "shell_environment_policy.exclude=" + json.dumps(names, ensure_ascii=False)] if names else []
 
 
 def _app_server_attempt_usage(result: Any) -> Optional[dict]:

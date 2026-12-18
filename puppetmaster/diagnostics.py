@@ -563,7 +563,8 @@ def _agent_rules_check(root: Path) -> Check:
 
 def _probe_hook_interpreter(exe: str) -> tuple[bool, str]:
     """Return ``(ok, reason)`` for a hook interpreter's ``import puppetmaster``."""
-    path = Path(exe)
+    # The installer writes a leading ~ unquoted: the host shell expands it.
+    path = Path(exe).expanduser()
     try:
         exists = path.is_file()
     except OSError:
@@ -572,7 +573,7 @@ def _probe_hook_interpreter(exe: str) -> tuple[bool, str]:
         return False, "missing"
     try:
         proc = subprocess.run(
-            [exe, "-c", DROP_CWD + "; import puppetmaster"],
+            [str(path), "-c", DROP_CWD + "; import puppetmaster"],
             capture_output=True,
             text=True,
             timeout=8,

@@ -85,7 +85,7 @@ def start(run_dir: Path, command_base: list, env: Optional[Mapping[str, str]] = 
     from puppetmaster import codex_home
     from puppetmaster.codegraph import inject_worker_cli_env
 
-    run_dir = Path(run_dir)
+    run_dir = Path(run_dir).resolve()  # The host runs in run_dir: a relative socket path would resolve twice.
     reap(run_dir)
     from puppetmaster.worker_env import worker_env
 

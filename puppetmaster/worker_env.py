@@ -27,11 +27,15 @@ from typing import Iterable, Mapping, Optional
 PASS_ENV = "PUPPETMASTER_WORKER_ENV_PASS"
 
 # A secret word is the last word of the name (GH_TOKEN, NPM_CONFIG__AUTH,
-# SIGNING_KEY, OPENAI_API_KEY_2), or one of the words that only a secret has
-# appears anywhere (AWS_SECRET_ACCESS_KEY, DB_PASSWORD_FILE). A word that only
-# counts or sizes a secret stays: PUPPETMASTER_SKILL_TOKEN_BUDGET, MAX_TOKENS.
+# SIGNING_KEY, OPENAI_API_KEY_2), a TOKEN or BEARER word before a last qualifier
+# word (AWS_BEARER_TOKEN_BEDROCK, GH_TOKEN_PROD), or one of the words that only a
+# secret has appears anywhere (AWS_SECRET_ACCESS_KEY, DB_PASSWORD_FILE). A word
+# that only counts or sizes a secret stays: PUPPETMASTER_SKILL_TOKEN_BUDGET,
+# MAX_TOKENS, TOKEN_LIMIT.
+_SIZE_WORDS = "BUDGET|LIMIT|LIMITS|COUNT|COUNTS|MAX|MIN|SIZE|LEN|LENGTH|RATE|RATIO|USAGE|CAP|WINDOW"
 _SECRET_NAME = re.compile(
     r"(?:^|_)(?:TOKEN|AUTHTOKEN|AUTH|KEY)(?:_\d+)?$"
+    r"|(?:^|_)(?:TOKEN|BEARER)_(?!(?:" + _SIZE_WORDS + r")$)[A-Z0-9]+$"
     r"|API_?KEY|ACCESS_KEY|PRIVATE_KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL",
     re.IGNORECASE,
 )
@@ -46,8 +50,10 @@ _SIGN_IN = {
     ),
     "codex": ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"),
     "cursor": ("CURSOR_API_KEY",),
-    # Antigravity reads only GEMINI_API_KEY; AGY_ADC_AUTH uses the Google ADC file.
-    "antigravity": ("GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"),
+    # Antigravity reads only GEMINI_API_KEY; the ADC file only with AGY_ADC_AUTH (below).
+    # AGY_ADC_AUTH is the ADC switch; its name has the shape of a secret.
+    "antigravity": ("GEMINI_API_KEY", "AGY_ADC_AUTH"),
+    # fx calls models only through the Vercel AI Gateway (src/*.zig reads no provider key).
     "fx": ("AI_GATEWAY_API_KEY", "FX_AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"),
 }
 
@@ -86,8 +92,8 @@ def _model_provider_keys() -> set:
 def sign_in_names(adapter: Optional[str], env: Mapping[str, str]) -> frozenset:
     """The secret-named variables that the CLI of ``adapter`` can need to sign in.
 
-    An adapter that is not in the table (Hermes, fx, a registered one) can call
-    any model provider, so it keeps each model provider key, and no other secret.
+    An adapter that is not in the table (Hermes, a registered one) can call any
+    model provider, so it keeps each model provider key, and no other secret.
     None means no CLI: nothing is kept.
     """
     if adapter is None:
@@ -99,6 +105,9 @@ def sign_in_names(adapter: Optional[str], env: Mapping[str, str]) -> frozenset:
         for switch, cloud in _CLAUDE_CLOUD.items():
             if str(env.get(switch, "")).strip().lower() in _ON:
                 names.update(cloud)
+    elif adapter == "antigravity":
+        if str(env.get("AGY_ADC_AUTH", "")).strip().lower() in _ON:
+            names.add("GOOGLE_APPLICATION_CREDENTIALS")
     elif adapter == "codex":
         from puppetmaster import codex_home
 
@@ -166,7 +175,7 @@ def write_claude_shell_file(env: dict, names: Iterable[str], path: Path) -> None
 
     lines = ["# Puppetmaster: secret-named variables the worker's shell does not get (worker_env.py)."]
     previous = env.get("CLAUDE_ENV_FILE")
-    if previous:
+    if previous and Path(previous) != Path(path):
         lines.append(f"[ -f {shlex.quote(previous)} ] && . {shlex.quote(previous)}")
     lines.append("unset " + " ".join(sorted(names)))
     try:
@@ -182,7 +191,66 @@ EVERY_SHELL_FILES = (".zshenv",)
 # Read by login or interactive shells; the Codex snapshot and the Claude Code
 # env file drop their secret exports.
 STARTUP_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc", ".profile")
-_EXPORT = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=", re.MULTILINE)
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_EXPORT_WORDS = {"export", "typeset", "declare", "local", "readonly"}
+
+
+def _exported_names(text: str) -> set:
+    """The variable names that a shell file exports: ``export A=1 B``, ``typeset -x``,
+    ``declare -x``, an export after ``;``, ``&&`` or ``||``, and ``set -a`` / ``setopt
+    allexport`` (each later assignment). Names only: a value is never kept."""
+    names: set = set()
+    allexport = False
+    for line in text.splitlines():
+        try:
+            words = shlex.split(line, comments=True, posix=True)
+        except ValueError:
+            words = line.split("#", 1)[0].split()
+        command: list = []
+        for word in words + [";"]:
+            parts = re.split(r"(;|&&|\|\|)", word) if word not in (";", "&&", "||") else [word]
+            for part in parts:
+                if part in (";", "&&", "||", ""):
+                    if part == "":
+                        continue
+                    allexport = _apply(command, names, allexport)
+                    command = []
+                else:
+                    command.append(part)
+    return names
+
+
+def _apply(command: list, names: set, allexport: bool) -> bool:
+    """Add the names that one simple command exports; return the new allexport state."""
+    words = [w for w in command if w not in ("then", "do", "else", "{", "(", "!")]
+    if not words:
+        return allexport
+    head = words[0]
+    if head in ("set", "setopt", "unsetopt"):
+        flags = words[1:]
+        if head == "set" and any(f.startswith("-") and "a" in f[1:] for f in flags):
+            return True
+        if head == "set" and any(f.startswith("+") and "a" in f[1:] for f in flags):
+            return False
+        if any(f.lower().replace("_", "") == "allexport" for f in flags):
+            return head == "setopt"
+        return allexport
+    if head in _EXPORT_WORDS:
+        flags = [w for w in words[1:] if w.startswith(("-", "+"))]
+        exports = head == "export" or any(f.startswith("-") and "x" in f for f in flags)
+        if exports:
+            for word in words[1:]:
+                m = _NAME.match(word)
+                if m and not word.startswith(("-", "+")) and (len(m.group()) == len(word) or word[len(m.group())] == "="):
+                    names.add(m.group())
+        return allexport
+    if allexport:
+        for word in words:
+            m = _NAME.match(word)
+            if not m or len(m.group()) == len(word) or word[len(m.group())] != "=":
+                break
+            names.add(m.group())
+    return allexport
 
 
 def startup_file_secrets(home: Path) -> dict:
@@ -193,7 +261,7 @@ def startup_file_secrets(home: Path) -> dict:
             text = (home / name).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        names = sorted({n for n in _EXPORT.findall(text) if is_secret_name(n)})
+        names = sorted(n for n in _exported_names(text) if is_secret_name(n))
         if names:
             found[name] = names
     return found
