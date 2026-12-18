@@ -4,6 +4,7 @@
 
 - The doctor runs `$SHELL -c` and `$SHELL -l -i -c` in a clean env and reads the names that the shell exports (the child prints names only, so no value leaves it). Before, a text scan of the startup files also named a variable that a file only sets (`GH_TOKEN=x` with no export, or after `setopt no_allexport`), and named an export behind a test that is false. The scan is deleted. A shell that does not answer in 10 s gives a warning with the reason, not a hang. With no POSIX shell (Windows) the check is skipped.
 - This closes the set-only warning that v1.56.0 shipped as a waiver.
+- Release audit: two rounds with 3 and 0 confirmed bugs (a failed every-shell probe showed a secret as login-only, a non-zero exit read as no secrets, printed text read as a name). 3 closed, 0 waived, about $1.9 API-equivalent on the Claude plan.
 
 ## v1.56.0 — 2026-12-18
 
