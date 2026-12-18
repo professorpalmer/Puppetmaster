@@ -81,9 +81,16 @@ _FAKE = r'''
 import json, os, sys
 mode = os.environ["FAKE_MODE"]
 def send(x): print(json.dumps(x), flush=True)
-for raw in sys.stdin:
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
     x = json.loads(raw); m = x.get("method"); i = x.get("id")
     if m == "initialize": send({"jsonrpc": "2.0", "id": i, "result": {}})
+    elif m == "turn/start" and mode == "approval":
+        send({"jsonrpc": "2.0", "id": i, "result": {"turn": {"id": "one"}}})
+        send({"jsonrpc": "2.0", "id": 99, "method": "item/commandExecution/requestApproval", "params": {}})
+        sys.stdin.readline()
     elif m == "thread/start" and mode == "start_error":
         send({"jsonrpc": "2.0", "id": i, "error": {"code": -1, "message": "no such model"}})
     elif m == "thread/start":
@@ -119,6 +126,15 @@ class CodexSessionTests(unittest.TestCase):
 
     def test_an_error_the_server_retries_does_not_end_the_turn(self):
         self.assertEqual(self.run_mode("retry").status, "completed")
+
+    def test_the_decline_of_a_server_request_keeps_its_id(self):
+        proto = Path(self.tmp.name) / "proto.log"
+        result = self.run_mode("approval", protocol_log_path=proto)
+        self.assertEqual(result.status, "failed")
+        sent = [json.loads(line[2:]) for line in proto.read_text().splitlines() if line.startswith("> ")]
+        self.assertIn({"jsonrpc": "2.0", "id": 99, "result": {"decision": "decline"}}, sent)
+        initialized = [m for m in sent if m.get("method") == "initialized"]
+        self.assertEqual(initialized, [{"jsonrpc": "2.0", "method": "initialized", "params": {}}])
 
     def test_a_thread_start_error_is_the_run_error(self):
         result = self.run_mode("start_error")
@@ -186,6 +202,7 @@ class StartupFileTests(unittest.TestCase):
             "export A=1 \\\n  GH_TOKEN=x\n": ["GH_TOKEN"],
             "export A='x;y' B_TOKEN=z\n": ["B_TOKEN"],
             "export A=\"$GH_TOKEN\"\n# export NPM_TOKEN=1\n": [],
+            "# a note \\\nexport GH_TOKEN=x\n": ["GH_TOKEN"],
         }
         for text, names in cases.items():
             with self.subTest(text=text):
@@ -203,6 +220,7 @@ class SignInTests(unittest.TestCase):
     def test_a_bedrock_bearer_token_is_secret_and_a_token_budget_is_not(self):
         self.assertTrue(worker_env.is_secret_name("AWS_BEARER_TOKEN_BEDROCK"))
         self.assertTrue(worker_env.is_secret_name("GH_TOKEN_PROD"))
+        self.assertTrue(worker_env.is_secret_name("GH_TOKEN_PROD_2"))
         for name in ("PUPPETMASTER_SKILL_TOKEN_BUDGET", "MAX_TOKENS", "TOKEN_LIMIT", "TOKENIZERS_PARALLELISM",
                      "PM_BROWSER_ISOLATE_KEY"):
             self.assertFalse(worker_env.is_secret_name(name), name)
@@ -225,6 +243,14 @@ class SignInTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "s.sh"
             env = {"CLAUDE_ENV_FILE": str(target)}
+            worker_env.write_claude_shell_file(env, ["A_KEY"], target)
+            self.assertNotIn(". ", target.read_text().split("\n", 1)[1])
+
+    def test_the_same_file_spelled_another_way_is_not_sourced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "d").mkdir()
+            target = Path(tmp) / "s.sh"
+            env = {"CLAUDE_ENV_FILE": str(Path(tmp) / "d" / ".." / "s.sh")}
             worker_env.write_claude_shell_file(env, ["A_KEY"], target)
             self.assertNotIn(". ", target.read_text().split("\n", 1)[1])
 
@@ -254,6 +280,12 @@ class HookProbeTests(unittest.TestCase):
             (Path(bindir) / "pyx").symlink_to(sys.executable)
             with mock.patch.dict(os.environ, {"PATH": bindir + os.pathsep + os.environ.get("PATH", "")}):
                 self.assertNotEqual(_probe_hook_interpreter("pyx")[1], "missing")
+
+    def test_a_bare_name_not_on_path_is_missing_even_in_the_cwd(self):
+        from puppetmaster.diagnostics import _probe_hook_interpreter
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"PATH": tmp}):
+            self.assertEqual(_probe_hook_interpreter("no-such-interpreter-xyz"), (False, "missing"))
 
 
 if __name__ == "__main__":

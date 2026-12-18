@@ -19,6 +19,7 @@ not a sandbox: a worker with a shell can still read files of the user.
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import shlex
 from pathlib import Path
@@ -35,7 +36,7 @@ PASS_ENV = "PUPPETMASTER_WORKER_ENV_PASS"
 _SIZE_WORDS = "BUDGET|LIMIT|LIMITS|COUNT|COUNTS|MAX|MIN|SIZE|LEN|LENGTH|RATE|RATIO|USAGE|CAP|WINDOW"
 _SECRET_NAME = re.compile(
     r"(?:^|_)(?:TOKEN|AUTHTOKEN|AUTH|KEY)(?:_\d+)?$"
-    r"|(?:^|_)(?:TOKEN|BEARER)_(?!(?:" + _SIZE_WORDS + r")$)[A-Z0-9]+$"
+    r"|(?:^|_)(?:TOKEN|BEARER)_(?!(?:" + _SIZE_WORDS + r")(?:_\d+)?$)[A-Z0-9]+(?:_\d+)?$"
     r"|API_?KEY|ACCESS_KEY|PRIVATE_KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL",
     re.IGNORECASE,
 )
@@ -180,7 +181,7 @@ def write_claude_shell_file(env: dict, names: Iterable[str], path: Path) -> None
 
     lines = ["# Puppetmaster: secret-named variables the worker's shell does not get (worker_env.py)."]
     previous = env.get("CLAUDE_ENV_FILE")
-    if previous and Path(previous) != Path(path):
+    if previous and os.path.realpath(previous) != os.path.realpath(path):
         lines.append(f"[ -f {shlex.quote(previous)} ] && . {shlex.quote(previous)}")
     lines.append("unset " + " ".join(sorted(n for n in names if _NAME.fullmatch(n))))
     try:
@@ -206,11 +207,20 @@ _EXPORT_TAIL = re.compile(r"\b(?:export|typeset|declare)\b(.*)")
 
 def _set_names(text: str) -> set:
     """The names that a shell file assigns or exports (see above). Names only."""
-    text = re.sub(r"\\\r?\n", " ", text)  # A continued line is one line.
     names: set = set()
-    for line in text.splitlines():
-        if line.lstrip().startswith("#"):
+    joined: list = []
+    pending = ""
+    for raw in text.splitlines():
+        if not pending and raw.lstrip().startswith("#"):
+            continue  # A comment ends at its newline, also after a backslash.
+        if raw.endswith("\\"):
+            pending += raw[:-1] + " "  # A continued line is one line.
             continue
+        joined.append(pending + raw)
+        pending = ""
+    if pending:
+        joined.append(pending)
+    for line in joined:
         names.update(_ASSIGNED.findall(line))
         for tail in _EXPORT_TAIL.findall(line):
             names.update(word for word in re.split(r"[\s;&|]+", tail) if _NAME.fullmatch(word))

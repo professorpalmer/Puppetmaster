@@ -568,8 +568,9 @@ def _probe_hook_interpreter(exe: str) -> tuple[bool, str]:
     path = Path(exe).expanduser()
     if os.sep not in exe and "/" not in exe:
         found = shutil.which(exe)
-        if found:
-            path = Path(found)
+        if not found:
+            return False, "missing"  # The shell looks on PATH only, not in the cwd.
+        path = Path(found)
     try:
         exists = path.is_file()
     except OSError:

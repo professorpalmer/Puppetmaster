@@ -137,14 +137,17 @@ def run_codex_session(
     result = CodexSessionResult(status="failed", protocol_log_path=str(protocol_log_path) if protocol_log_path else None)
     active_turn: Optional[str] = None; stdout_eof = False; stderr_eof = False; started = False
     deadline = time.monotonic() + max(0.01, timeout)
-    def emit(obj: Dict[str, Any]) -> int:
-        nonlocal next_id
-        request_id = next_id; next_id += 1
-        obj["id"] = request_id
+    def send(obj: Dict[str, Any]) -> None:
         line = json.dumps(obj, separators=(",", ":"))
         _bounded(captured, "> " + line)
         if proc.stdin is None: raise OSError("app-server stdin unavailable")
         proc.stdin.write(line + "\n"); proc.stdin.flush()
+
+    def emit(obj: Dict[str, Any]) -> int:
+        nonlocal next_id
+        request_id = next_id; next_id += 1
+        obj["id"] = request_id
+        send(obj)
         return request_id
     def request(method: str, params: Dict[str, Any], tag: str = "", ack: Optional[Callable[..., Any]] = None) -> int:
         ident = emit({"jsonrpc": "2.0", "method": method, "params": params}); waiting[ident] = (tag, ack); return ident
@@ -156,7 +159,8 @@ def run_codex_session(
         ident = obj.get("id")
         if ident is not None:
             # Explicit refusal is safer than leaving a never-approved child hung.
-            emit({"jsonrpc":"2.0", "id":ident, "result":{"decision":"decline"}})
+            # A reply keeps the server's id (emit gives a new request id).
+            send({"jsonrpc":"2.0", "id":ident, "result":{"decision":"decline"}})
     try:
         init = request("initialize", {"clientInfo":{"name":"puppetmaster","version":"1"}, "capabilities":{}})
         while time.monotonic() < deadline:
@@ -204,7 +208,7 @@ def run_codex_session(
                     result.rejected_steering.append(tag); acknowledge(ack, tag, "failed", str(obj["error"]))
                     continue
                 if obj.get("id") == init:
-                    emit({"jsonrpc":"2.0", "method":"initialized", "params":{}})
+                    send({"jsonrpc":"2.0", "method":"initialized", "params":{}})  # A notification has no id.
                     thread = request("thread/start", {"model":model,"cwd":str(Path(cwd).resolve()),"sandbox":sandbox,"approvalPolicy":approval_policy,"ephemeral":bool(ephemeral),"config":config or {}})
                     waiting[thread] = ("thread", None)
                 elif tag == "thread":
