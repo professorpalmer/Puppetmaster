@@ -72,6 +72,8 @@ class SignInTests(unittest.TestCase):
         self.assertEqual(sorted(env), ["OPENAI_API_KEY"])
         env, _ = worker_env.worker_env({**SECRETS, "CURSOR_API_KEY": "c"}, "cursor")
         self.assertEqual(sorted(env), ["CURSOR_API_KEY"])
+        env, _ = worker_env.worker_env({**SECRETS, "GEMINI_API_KEY": "g", "GOOGLE_API_KEY": "k"}, "antigravity")
+        self.assertEqual(sorted(env), ["GEMINI_API_KEY"])
 
     def test_a_cli_with_any_provider_keeps_each_model_key_and_no_other_secret(self):
         env, withheld = worker_env.worker_env(SECRETS, "hermes")

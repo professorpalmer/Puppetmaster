@@ -36,8 +36,8 @@ _SECRET_NAME = re.compile(
     re.IGNORECASE,
 )
 
-# The sign-in variables that each agent CLI reads: read from the Claude Code binary
-# and the Codex and fx source. The Antigravity names are the Google ones (no binary here).
+# The sign-in variables that each agent CLI reads: from the Claude Code binary, the
+# Codex and fx source, and the Antigravity CLI docs (antigravity.google/docs/cli/install).
 _SIGN_IN = {
     "claude-code": (
         "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY",
@@ -46,7 +46,8 @@ _SIGN_IN = {
     ),
     "codex": ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"),
     "cursor": ("CURSOR_API_KEY",),
-    "antigravity": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"),
+    # Antigravity reads only GEMINI_API_KEY; AGY_ADC_AUTH uses the Google ADC file.
+    "antigravity": ("GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"),
     "fx": ("AI_GATEWAY_API_KEY", "FX_AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"),
 }
 
