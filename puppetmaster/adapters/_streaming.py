@@ -4,7 +4,7 @@ import re
 
 import os
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -143,7 +143,8 @@ _RECEIPT_ENV_KEYS = (
 
 def _write_dispatch_receipt(directory: Optional[Path], *, task: Task, sidecar_name: str,
                             command: list[str], cwd: Optional[str], env: dict,
-                            stdin_data: Optional[str], pid: int) -> Optional[str]:
+                            stdin_data: Optional[str], pid: int,
+                            env_withheld: Optional[list] = None) -> Optional[str]:
     """Record what was actually launched, once, beside the attempt's captures.
 
     The receipt is claimed exclusively before anything else is written, so a
@@ -187,6 +188,7 @@ def _write_dispatch_receipt(directory: Optional[Path], *, task: Task, sidecar_na
                 "launched_at": now_iso(), "argv": [redact_secrets(str(arg)) or "" for arg in command],
                 "cwd": str(cwd) if cwd is not None else None, "stdin": stdin_meta,
                 "env": {key: env[key] for key in _RECEIPT_ENV_KEYS if env.get(key)},
+                "env_withheld": list(env_withheld or []),
                 "pid": pid, "process": process_identity(pid),
                 "parent_pid": os.getpid(), "parent_process": process_identity(os.getpid()),
             }
@@ -222,6 +224,8 @@ class StreamedProcess:
     # The process reported a session-to-date cost, not this attempt's (a
     # resumed Claude Code run's ``total_cost_usd``); its token counts are its own.
     session_cumulative_cost: bool = False
+    # Secret-named variables kept out of the child's env (names only).
+    env_withheld: list = field(default_factory=list)
 
 
 _SESSION_KEY_RE = re.compile(r'"(?:session_id|sessionId|thread_id|threadId)"\s*:\s*"([^"\s]{6,200})"')
@@ -307,7 +311,15 @@ def run_streamed_subprocess(
     # must never launch an interactive pager or credential prompt. On Windows
     # a console-less grandchild git + less allocates a visible terminal window
     # per invocation ("Press RETURN to continue" flood).
-    env = dict(env) if env is not None else os.environ.copy()
+    from puppetmaster.worker_env import shell_secret_names, worker_env, write_claude_shell_file
+
+    # The agent runs model-written commands: a secret its CLI does not sign in
+    # with stays out of its env (see worker_env).
+    source_env = env if env is not None else os.environ
+    env, env_withheld = worker_env(source_env, task.adapter)
+    shell_names = shell_secret_names(source_env) if task.adapter == "claude-code" else []
+    if shell_names and live_path is not None:
+        write_claude_shell_file(env, shell_names, live_path.parent / f"{sidecar_name}.shell_env.sh")
     env.setdefault("PAGER", "cat")
     env["GIT_PAGER"] = "cat"
     process_owner = new_id("process")
@@ -391,12 +403,13 @@ def run_streamed_subprocess(
             live_log_path=str(live_path) if live_path is not None else None,
             attempt_id=current_attempt(task),
             spawn_error=message,
+            env_withheld=env_withheld,
         )
 
     dispatch_receipt = _write_dispatch_receipt(
         live_path.parent if live_path is not None else None, task=task,
         sidecar_name=sidecar_name, command=command, cwd=cwd, env=env,
-        stdin_data=stdin_data, pid=process.pid)
+        stdin_data=stdin_data, pid=process.pid, env_withheld=env_withheld)
 
     from puppetmaster.win_process import cleanup_owned_process
 
@@ -545,5 +558,6 @@ def run_streamed_subprocess(
         dispatch_receipt=dispatch_receipt,
         elapsed_seconds=_time.monotonic() - started,
         output_limit_hit=output_limit_hit.is_set(),
+        env_withheld=env_withheld,
     )
 

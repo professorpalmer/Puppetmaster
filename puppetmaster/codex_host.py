@@ -87,7 +87,10 @@ def start(run_dir: Path, command_base: list, env: Optional[Mapping[str, str]] = 
 
     run_dir = Path(run_dir)
     reap(run_dir)
-    host_env = inject_worker_cli_env(dict(os.environ if env is None else env))
+    from puppetmaster.worker_env import worker_env
+
+    # The host runs each thread's model-written commands (see worker_env).
+    host_env, _ = worker_env(inject_worker_cli_env(dict(os.environ if env is None else env)), "codex")
     home: Optional[Path] = None
     if codex_home.enabled(host_env):
         try:

@@ -15,6 +15,7 @@ from puppetmaster.usage import selected_token_usage
 from puppetmaster.session_lease import SessionLease, acquire_codex_thread
 from puppetmaster.worker_attribution import attribution_payload, codex_event_references
 from puppetmaster.worker_resume import is_fork, resolved_resume, task_resume_record
+from puppetmaster.worker_env import shell_secret_names, worker_env
 
 from . import codex_rollout
 
@@ -222,7 +223,7 @@ class CodexAdapter(CliWorkerAdapter):
                 approval_policy=approval_policy,
                 skip_git_repo_check=skip_git_repo_check,
                 dangerously_bypass=bypass,
-                extra_args=task.payload.get("extra_args", []),
+                extra_args=[*shell_exclude_args(), *command_parts(task.payload.get("extra_args") or [])],
             )
         else:
             command = build_codex_exec_command(
@@ -234,7 +235,7 @@ class CodexAdapter(CliWorkerAdapter):
                 ephemeral=ephemeral,
                 skip_git_repo_check=skip_git_repo_check,
                 dangerously_bypass=bypass,
-                extra_args=task.payload.get("extra_args", []),
+                extra_args=[*shell_exclude_args(), *command_parts(task.payload.get("extra_args") or [])],
             )
         return CliInvocation(
             command=command,
@@ -376,6 +377,7 @@ class CodexAdapter(CliWorkerAdapter):
         env = prepared.env
         if env is None:
             env = inject_worker_cli_env(apply_worktree_ports(os.environ.copy(), cwd))
+        env, env_withheld = worker_env(env, "codex")
         config["shell_environment_policy"] = _host_shell_policy(env)
         resume_record = prepared.extras.get("resume") if prepared.extras.get("resumed") else None
         session_id = _resumed_session_id(resume_record)
@@ -390,7 +392,7 @@ class CodexAdapter(CliWorkerAdapter):
         receipt = _write_dispatch_receipt(
             log_dir, task=task, sidecar_name="codex_host",
             command=["codex-host", str(host.get("socket")), "resume" if session_id else "start"],
-            cwd=str(cwd), env=env, stdin_data=prompt, pid=int(host["pid"]))
+            cwd=str(cwd), env=env, stdin_data=prompt, pid=int(host["pid"]), env_withheld=env_withheld)
         budget = task.payload.get("max_output_bytes")
         requested_at = time.time()
         result = run_host_turn(
@@ -439,6 +441,7 @@ class CodexAdapter(CliWorkerAdapter):
             attempt_id=current_attempt(task),
             dispatch_receipt=receipt,
             attempt_usage=usage,
+            env_withheld=env_withheld,
         )
 
     def _invoke_app_server(self, task: Task, prepared: CliInvocation, cwd: Path,
@@ -460,6 +463,7 @@ class CodexAdapter(CliWorkerAdapter):
         env = prepared.env
         if env is None:
             env = inject_worker_cli_env(apply_worktree_ports(os.environ.copy(), cwd))
+        env, env_withheld = worker_env(env, "codex")
         state_dir = _resolve_sidecar_state_dir()
         log_dir = capture_dir(state_dir, task) if state_dir is not None else None
         log_path = None
@@ -471,9 +475,10 @@ class CodexAdapter(CliWorkerAdapter):
         def spawned(command: list, child_env: dict, pid: int) -> None:
             receipt["path"] = _write_dispatch_receipt(
                 log_dir, task=task, sidecar_name="codex_app_server", command=command,
-                cwd=str(cwd), env=child_env, stdin_data=prompt, pid=pid)
+                cwd=str(cwd), env=child_env, stdin_data=prompt, pid=pid, env_withheld=env_withheld)
 
         budget = task.payload.get("max_output_bytes")
+        excluded = shell_exclude()
         result = run_codex_session(
             command_prefix=prepared.extras.get("command_base") or prepared.command[:1],
             cwd=cwd,
@@ -484,6 +489,7 @@ class CodexAdapter(CliWorkerAdapter):
             ephemeral=bool(prepared.extras.get("ephemeral", True)),
             timeout=float(timeout_seconds),
             env=env,
+            config={"shell_environment_policy.exclude": excluded} if excluded else None,
             cancellation_check=cancelled,
             pending_steering=pending,
             protocol_log_path=log_path,
@@ -504,6 +510,7 @@ class CodexAdapter(CliWorkerAdapter):
             attempt_id=current_attempt(task),
             dispatch_receipt=receipt.get("path"),
             attempt_usage=_app_server_attempt_usage(result),
+            env_withheld=env_withheld,
         )
 
     def _finalize_cli_run(
@@ -882,13 +889,37 @@ def _host_config(extra_args: object) -> Optional[dict]:
 
 def _host_shell_policy(env: Mapping[str, str]) -> dict:
     """The thread shell environment: this worker's env where it differs from the host's."""
-    host_env = inject_worker_cli_env(os.environ.copy())
+    host_env, _ = worker_env(inject_worker_cli_env(os.environ.copy()), "codex")
     changed = {key: value for key, value in env.items() if host_env.get(key) != value}
     policy: dict = {"inherit": "all", "set": changed}
-    dropped = sorted(key for key in host_env if key not in env)
+    dropped = sorted(set(key for key in host_env if key not in env) | set(shell_exclude()))
     if dropped:
         policy["exclude"] = dropped
     return policy
+
+
+def shell_exclude(env: Optional[Mapping[str, str]] = None) -> list:
+    """The ``shell_environment_policy.exclude`` for a worker thread: the user's own list
+    and each secret-named variable of the env (see worker_env.shell_secret_names).
+
+    Codex applies it to its shell snapshot too, so a secret that ``~/.zshrc``
+    exports again stays out of a model-written command. Empty when both are empty.
+    """
+    env = os.environ if env is None else env
+    names = set(shell_secret_names(env))
+    try:
+        text = (_codex_home().user_home(env) / "config.toml").read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        text = ""
+    table = _codex_home().table_keys(text, ["shell_environment_policy"]) or {}
+    names.update(_codex_home().array_strings(table.get("exclude") or ""))
+    return sorted(names)
+
+
+def shell_exclude_args(env: Optional[Mapping[str, str]] = None) -> list:
+    """``-c shell_environment_policy.exclude=[...]`` for ``codex exec``, or [] when there is none."""
+    names = shell_exclude(env)
+    return ["-c", "shell_environment_policy.exclude=" + json.dumps(names)] if names else []
 
 
 def _app_server_attempt_usage(result: Any) -> Optional[dict]:

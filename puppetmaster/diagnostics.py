@@ -88,7 +88,50 @@ def run_doctor(root: Path, state_dir: Optional[Path] = None) -> list[Check]:
     checks.append(_guard("pi-pilot", lambda: pi_pilot_check()))
     checks.append(_guard("omp-pilot", lambda: omp_pilot_check()))
     checks.append(_guard("rate-limit-harvest", _rate_limit_harvest_check))
+    checks.append(_guard("worker-env", _worker_env_check))
+    checks.append(_guard("shell-startup-secrets", _shell_startup_secrets_check))
     return checks
+
+
+def _shell_startup_secrets_check(home: Optional[Path] = None) -> Check:
+    """Name the secrets a shell startup file exports, which an env filter cannot hold back."""
+    from puppetmaster.worker_env import EVERY_SHELL_FILES, startup_file_secrets
+
+    found = startup_file_secrets(home or Path.home())
+    if not found:
+        return Check("shell-startup-secrets", "ok", "no shell startup file exports a secret-named variable")
+    every = {f: n for f, n in found.items() if f in EVERY_SHELL_FILES}
+    listed = "; ".join(f"~/{f}: {', '.join(n)}" for f, n in found.items())
+    if every:
+        reach = ", ".join(sorted({n for names in every.values() for n in names}))
+        detail = (f"{listed}. zsh reads ~/.zshenv for every shell, so the commands of Codex, Hermes, "
+                  f"fx and Cursor workers get {reach} (Claude Code workers unset them). "
+                  "Keep a secret out of shell startup files (for example in the macOS Keychain).")
+        status = "warn"
+    else:
+        detail = (f"{listed}. Codex and Claude Code workers drop these in their shells; a nested "
+                  "login or interactive shell reads them again. Keep a secret out of shell startup "
+                  "files (for example in the macOS Keychain).")
+        status = "ok"
+    return Check("shell-startup-secrets", status, detail,
+                 evidence=[f"{f}:{n}" for f, names in found.items() for n in names])
+
+
+def _worker_env_check() -> Check:
+    """Name the secret variables of this env that a worker agent does not get (values never read)."""
+    from puppetmaster.worker_env import PASS_ENV, withhold_secrets
+
+    _, withheld = withhold_secrets(os.environ)
+    passed = os.environ.get(PASS_ENV, "")
+    if not withheld:
+        return Check("worker-env", "ok", "no secret-named variable is withheld from workers"
+                     + (f" ({PASS_ENV}={passed})" if passed else ""))
+    return Check(
+        "worker-env", "ok",
+        f"{len(withheld)} secret-named variable(s) reach a worker only as its own CLI sign-in: "
+        f"{', '.join(withheld)}. Pass one to every worker with {PASS_ENV}=<NAME>.",
+        evidence=[f"withheld:{name}" for name in withheld],
+    )
 
 
 def _rate_limit_harvest_check() -> Check:

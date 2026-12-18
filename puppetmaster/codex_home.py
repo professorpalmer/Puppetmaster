@@ -37,7 +37,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import Iterator, Optional, Sequence, Tuple
 
 from puppetmaster.interprocess_lock import InterProcessFileLock
 
@@ -280,19 +280,16 @@ def array_strings(value: str) -> list:
     return items
 
 
-def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
-    """The keys of one table of TOML text, each with the text of its value, or None when
-    the text does not define the table.
+def _key_values(text: str) -> Iterator[tuple]:
+    """``(key path, value text)`` for each key of TOML text, in order; a table header
+    gives its path with the value None.
 
-    A table is read in each form that TOML has for it: a header (``[a.b]``,
-    ``["a".b]``, ``[ a . b ]``), a key with dots (``a.b.c = 1`` at the top level,
-    ``b.c = 1`` under ``[a]``) and an inline table (``a = { b = { c = 1 } }``). A
-    statement ends where no array, inline table or multi-line string is open, so a
-    line in a multi-line string is not a statement and a value keeps all its lines.
-    The first value of a key wins. A table below this one has no key here.
+    Each form that TOML has for a key is read: under a header (``[a.b]``,
+    ``["a".b]``, ``[ a . b ]``), with dots (``a.b.c = 1``) and in an inline table
+    (``a = { b = { c = 1 } }``, which also gives each inner key). A statement ends
+    where no array, inline table or multi-line string is open, so a line in a
+    multi-line string is not a statement and a value keeps all its lines.
     """
-    want = list(table)
-    found: Optional[dict] = None
     depth = 0
     quote: Optional[str] = None
     header: list = []
@@ -317,15 +314,48 @@ def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
             path, value = pending.pop(0)
             if value is not None and value.startswith("{"):
                 pending.extend((path + keys, inner) for keys, inner in _inline_items(value))
-            if path[:len(want)] != want:
-                continue
-            if path == want and value is not None and not value.startswith("{"):
-                # A value that is not a table: the text does not define the table here.
-                continue
-            found = {} if found is None else found
-            if len(path) == len(want) + 1 and value is not None:
-                found.setdefault(path[-1], value)
+            yield path, value
+
+
+def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
+    """The keys of one table of TOML text, each with the text of its value, or None when
+    the text does not define the table.
+
+    A table is read in each form that :func:`_key_values` reads. The first value of
+    a key wins. A table below this one has no key here.
+    """
+    want = list(table)
+    found: Optional[dict] = None
+    for path, value in _key_values(text):
+        if path[:len(want)] != want:
+            continue
+        if path == want and value is not None and not value.startswith("{"):
+            # A value that is not a table: the text does not define the table here.
+            continue
+        found = {} if found is None else found
+        if len(path) == len(want) + 1 and value is not None:
+            found.setdefault(path[-1], value)
     return found
+
+
+def provider_env_keys(env: Optional[dict] = None) -> set:
+    """The ``env_key`` of each ``model_providers`` table in the user's Codex config.
+
+    A custom Codex provider names the variable that holds its key, so a worker
+    must keep that variable. A config that cannot be read gives none.
+    """
+    try:
+        text = (user_home(env) / "config.toml").read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return set()
+    names = set()
+    for path, value in _key_values(text):
+        if len(path) == 3 and path[0] == "model_providers" and path[2] == "env_key" \
+                and value is not None and value[:1] in "\"'":
+            name = _toml_string(value)
+            if name:
+                names.add(name)
+    return names
 
 
 def lean_config(text: str) -> str:

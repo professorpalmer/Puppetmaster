@@ -105,8 +105,10 @@ def run_codex_session(
 
     command = [command_prefix] if isinstance(command_prefix, str) else list(command_prefix)
     command += ["app-server", "--listen", "stdio://"]
-    child_env = dict(os.environ)
-    child_env.update(env or {})
+    from puppetmaster.worker_env import worker_env
+
+    # The caller's env wins over this process's; secrets the CLI does not sign in with stay out.
+    child_env, _ = worker_env({**os.environ, **(env or {})}, "codex")
     # A nested worker must not discover/re-enter the parent MCP transport.
     child_env["PUPPETMASTER_WORKER"] = "1"
     child_env["PUPPETMASTER_AUTO_INVOKE_DISABLED"] = "1"
