@@ -182,6 +182,7 @@ class SpawnTests(unittest.TestCase):
         # A startup file can export the names again: the thread excludes them all.
         self.assertTrue(set(SECRETS) <= set(policy["exclude"]))
 
+    @unittest.skipIf(os.name == "nt", "runs a POSIX shell, as Claude Code does on macOS and Linux")
     def test_claude_code_unsets_the_names_in_its_shell_after_a_startup_file_exports_them(self):
         from puppetmaster.adapters._streaming import run_streamed_subprocess
 

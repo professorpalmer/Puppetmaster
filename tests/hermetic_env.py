@@ -111,7 +111,11 @@ def _clear_provider_credentials(env) -> "list[str]":
     for key in _provider_credential_env_names():
         if env.pop(key, None) is not None:
             removed.append(key)
-    for key in [name for name in env if _SECRET_NAME.search(name)]:
+    from puppetmaster.worker_env import is_secret_name
+
+    # The product rule too (PGPASSWORD, which Windows runner images set), so a
+    # test of the worker env policy never sees a host secret.
+    for key in [name for name in env if _SECRET_NAME.search(name) or is_secret_name(name)]:
         env.pop(key)
         removed.append(key)
     return removed
