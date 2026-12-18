@@ -229,7 +229,8 @@ def run_codex_session(
             method, params = obj.get("method"), obj.get("params", {})
             if method == "turn/started" and isinstance(params, dict): active_turn = str(params.get("turnId") or active_turn or "") or None; result.turn_id = active_turn or result.turn_id
             if method == "thread/tokenUsage/updated": result.input_tokens, result.output_tokens, result.cached_input_tokens = _usage(params)
-            result.messages.extend(_text_from(params))
+            # Only a finished item carries the agent's text, as in run_host_turn.
+            if method == "item/completed": result.messages.extend(t for t in _text_from(params) if t)
             if method == "turn/completed":
                 turn = params.get("turn") if isinstance(params, dict) and isinstance(params.get("turn"), dict) else {}
                 state = str(turn.get("status") or "completed")

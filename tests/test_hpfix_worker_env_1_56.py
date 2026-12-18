@@ -100,6 +100,9 @@ while True:
         send({"jsonrpc": "2.0", "id": i, "result": {"turn": {"id": "one"}}})
         if mode == "retry":
             send({"jsonrpc": "2.0", "method": "error", "params": {"willRetry": True}})
+        if mode == "started":
+            send({"jsonrpc": "2.0", "method": "item/started", "params": {"item": {"type": "agentMessage", "text": ""}}})
+            send({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "hi"}}})
         status = "failed" if mode == "failed" else "completed"
         send({"jsonrpc": "2.0", "method": "turn/completed",
               "params": {"turn": {"id": "one", "status": status, "error": {"message": "x"} if status == "failed" else None}}})
@@ -120,6 +123,9 @@ class CodexSessionTests(unittest.TestCase):
         env = {"FAKE_MODE": mode, "FAKE_LOG": str(self.log)}
         return run_codex_session([sys.executable, str(self.script)], self.tmp.name, "hi",
                                  model="m", sandbox="read-only", env=env, timeout=20, **kwargs)
+
+    def test_only_a_finished_item_gives_text(self):
+        self.assertEqual(self.run_mode("started").messages, ["hi"])
 
     def test_a_failed_turn_is_reported_as_failed(self):
         self.assertEqual(self.run_mode("failed").status, "failed")
