@@ -99,7 +99,7 @@ def _shell_startup_secrets_check(home: Optional[Path] = None) -> Check:
 
     found = startup_file_secrets(home or Path.home())
     if not found:
-        return Check("shell-startup-secrets", "ok", "no shell startup file exports a secret-named variable")
+        return Check("shell-startup-secrets", "ok", "no shell startup file sets or exports a secret-named variable")
     every = {f: n for f, n in found.items() if f in EVERY_SHELL_FILES}
     listed = "; ".join(f"~/{f}: {', '.join(n)}" for f, n in found.items())
     if every:
@@ -563,8 +563,13 @@ def _agent_rules_check(root: Path) -> Check:
 
 def _probe_hook_interpreter(exe: str) -> tuple[bool, str]:
     """Return ``(ok, reason)`` for a hook interpreter's ``import puppetmaster``."""
-    # The installer writes a leading ~ unquoted: the host shell expands it.
+    # The installer writes a leading ~ unquoted, or a bare name: the host shell
+    # expands the ~ and finds a bare name on PATH.
     path = Path(exe).expanduser()
+    if os.sep not in exe and "/" not in exe:
+        found = shutil.which(exe)
+        if found:
+            path = Path(found)
     try:
         exists = path.is_file()
     except OSError:

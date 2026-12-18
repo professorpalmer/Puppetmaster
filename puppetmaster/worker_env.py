@@ -74,8 +74,13 @@ _CLAUDE_CLOUD = {
 _ON = {"1", "true", "yes", "on"}
 
 
+# Puppetmaster's own settings whose names have the shape of a secret.
+# PM_BROWSER_ISOLATE_KEY is "job_id:task_id" (browser_cdp.stamp_worker_isolate).
+_NOT_SECRET = frozenset({"PM_BROWSER_ISOLATE_KEY"})
+
+
 def is_secret_name(name: str) -> bool:
-    return bool(_SECRET_NAME.search(name))
+    return name not in _NOT_SECRET and bool(_SECRET_NAME.search(name))
 
 
 def _model_provider_keys() -> set:
@@ -177,7 +182,7 @@ def write_claude_shell_file(env: dict, names: Iterable[str], path: Path) -> None
     previous = env.get("CLAUDE_ENV_FILE")
     if previous and Path(previous) != Path(path):
         lines.append(f"[ -f {shlex.quote(previous)} ] && . {shlex.quote(previous)}")
-    lines.append("unset " + " ".join(sorted(names)))
+    lines.append("unset " + " ".join(sorted(n for n in names if _NAME.fullmatch(n))))
     try:
         write_private_text(path, "\n".join(lines) + "\n", lock=False)
     except OSError:
@@ -192,76 +197,35 @@ EVERY_SHELL_FILES = (".zshenv",)
 # env file drop their secret exports.
 STARTUP_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc", ".profile")
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_EXPORT_WORDS = {"export", "typeset", "declare", "local", "readonly"}
+# A name that a line assigns (NAME=, also after export, ;, && or set -a), or a
+# name word after export, typeset or declare. No shell parser: a scan that
+# reports a set-only name too is safe for a warning, a missed export is not.
+_ASSIGNED = re.compile(r"(?<![A-Za-z0-9_$({])([A-Za-z_][A-Za-z0-9_]*)\+?=")
+_EXPORT_TAIL = re.compile(r"\b(?:export|typeset|declare)\b(.*)")
 
 
-def _exported_names(text: str) -> set:
-    """The variable names that a shell file exports: ``export A=1 B``, ``typeset -x``,
-    ``declare -x``, an export after ``;``, ``&&`` or ``||``, and ``set -a`` / ``setopt
-    allexport`` (each later assignment). Names only: a value is never kept."""
+def _set_names(text: str) -> set:
+    """The names that a shell file assigns or exports (see above). Names only."""
+    text = re.sub(r"\\\r?\n", " ", text)  # A continued line is one line.
     names: set = set()
-    allexport = False
     for line in text.splitlines():
-        try:
-            words = shlex.split(line, comments=True, posix=True)
-        except ValueError:
-            words = line.split("#", 1)[0].split()
-        command: list = []
-        for word in words + [";"]:
-            parts = re.split(r"(;|&&|\|\|)", word) if word not in (";", "&&", "||") else [word]
-            for part in parts:
-                if part in (";", "&&", "||", ""):
-                    if part == "":
-                        continue
-                    allexport = _apply(command, names, allexport)
-                    command = []
-                else:
-                    command.append(part)
+        if line.lstrip().startswith("#"):
+            continue
+        names.update(_ASSIGNED.findall(line))
+        for tail in _EXPORT_TAIL.findall(line):
+            names.update(word for word in re.split(r"[\s;&|]+", tail) if _NAME.fullmatch(word))
     return names
 
 
-def _apply(command: list, names: set, allexport: bool) -> bool:
-    """Add the names that one simple command exports; return the new allexport state."""
-    words = [w for w in command if w not in ("then", "do", "else", "{", "(", "!")]
-    if not words:
-        return allexport
-    head = words[0]
-    if head in ("set", "setopt", "unsetopt"):
-        flags = words[1:]
-        if head == "set" and any(f.startswith("-") and "a" in f[1:] for f in flags):
-            return True
-        if head == "set" and any(f.startswith("+") and "a" in f[1:] for f in flags):
-            return False
-        if any(f.lower().replace("_", "") == "allexport" for f in flags):
-            return head == "setopt"
-        return allexport
-    if head in _EXPORT_WORDS:
-        flags = [w for w in words[1:] if w.startswith(("-", "+"))]
-        exports = head == "export" or any(f.startswith("-") and "x" in f for f in flags)
-        if exports:
-            for word in words[1:]:
-                m = _NAME.match(word)
-                if m and not word.startswith(("-", "+")) and (len(m.group()) == len(word) or word[len(m.group())] == "="):
-                    names.add(m.group())
-        return allexport
-    if allexport:
-        for word in words:
-            m = _NAME.match(word)
-            if not m or len(m.group()) == len(word) or word[len(m.group())] != "=":
-                break
-            names.add(m.group())
-    return allexport
-
-
 def startup_file_secrets(home: Path) -> dict:
-    """``{file name: [secret-named variable]}`` that each shell startup file in ``home`` exports. Names only."""
+    """``{file name: [secret-named variable]}`` that each shell startup file in ``home`` sets or exports. Names only."""
     found: dict = {}
     for name in STARTUP_FILES:
         try:
             text = (home / name).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        names = sorted(n for n in _exported_names(text) if is_secret_name(n))
+        names = sorted(n for n in _set_names(text) if is_secret_name(n))
         if names:
             found[name] = names
     return found

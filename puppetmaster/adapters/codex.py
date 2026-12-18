@@ -926,8 +926,10 @@ def shell_exclude(env: Optional[Mapping[str, str]] = None) -> list:
 def shell_exclude_args(env: Optional[Mapping[str, str]] = None) -> list:
     """``-c shell_environment_policy.exclude=[...]`` for ``codex exec``, or [] when there is none."""
     names = shell_exclude(env)
-    # ensure_ascii=False: a JSON surrogate pair escape is not valid TOML.
-    return ["-c", "shell_environment_policy.exclude=" + json.dumps(names, ensure_ascii=False)] if names else []
+    # A JSON string is a TOML basic string, except for a surrogate pair escape
+    # (ensure_ascii=False keeps the character) and a raw DEL (escaped here).
+    value = json.dumps(names, ensure_ascii=False).replace("\x7f", "\\u007f")
+    return ["-c", "shell_environment_policy.exclude=" + value] if names else []
 
 
 def _app_server_attempt_usage(result: Any) -> Optional[dict]:

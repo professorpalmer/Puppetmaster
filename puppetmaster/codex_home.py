@@ -122,7 +122,7 @@ def _toml_unescape(match: "re.Match[str]") -> str:
     code = match.group(1)
     if code in _TOML_SIMPLE:
         return _TOML_SIMPLE[code]
-    if len(code) > 1 and int(code[1:], 16) <= 0x10FFFF:
+    if len(code) > 1 and int(code[1:], 16) <= 0x10FFFF and not 0xD800 <= int(code[1:], 16) <= 0xDFFF:
         return chr(int(code[1:], 16))
     return match.group(0)
 

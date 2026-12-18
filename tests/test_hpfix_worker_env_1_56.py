@@ -32,6 +32,15 @@ class UntrackedFilesTests(unittest.TestCase):
             (Path(tmp) / "sp ace.txt").write_text("y\n")
             self.assertEqual(sorted(git_untracked_files(Path(tmp))), ["newdir/f.py", "sp ace.txt"])
 
+    @unittest.skipIf(os.name == "nt", "a carriage return is not legal in a Windows file name")
+    def test_a_carriage_return_in_a_name_stays(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _git(tmp, "init", "-q")
+            (Path(tmp) / "a\rb.txt").write_text("x\n")
+            names = git_untracked_files(Path(tmp))
+            self.assertEqual(names, ["a\rb.txt"])
+            self.assertTrue((Path(tmp) / names[0]).is_file())
+
 
 class DispatchReceiptTests(unittest.TestCase):
     def test_a_lone_surrogate_in_stdin_still_gives_a_valid_receipt(self):
@@ -75,6 +84,8 @@ def send(x): print(json.dumps(x), flush=True)
 for raw in sys.stdin:
     x = json.loads(raw); m = x.get("method"); i = x.get("id")
     if m == "initialize": send({"jsonrpc": "2.0", "id": i, "result": {}})
+    elif m == "thread/start" and mode == "start_error":
+        send({"jsonrpc": "2.0", "id": i, "error": {"code": -1, "message": "no such model"}})
     elif m == "thread/start":
         open(os.environ["FAKE_LOG"], "w").write(json.dumps(x["params"]))
         send({"jsonrpc": "2.0", "id": i, "result": {"thread": {"id": "th"}}})
@@ -109,6 +120,12 @@ class CodexSessionTests(unittest.TestCase):
     def test_an_error_the_server_retries_does_not_end_the_turn(self):
         self.assertEqual(self.run_mode("retry").status, "completed")
 
+    def test_a_thread_start_error_is_the_run_error(self):
+        result = self.run_mode("start_error")
+        self.assertEqual(result.status, "failed")
+        self.assertIn("no such model", result.error)
+        self.assertEqual(result.rejected_steering, [])
+
     def test_the_approval_policy_reaches_the_thread(self):
         self.run_mode("ok", approval_policy="on-request")
         self.assertEqual(json.loads(self.log.read_text())["approvalPolicy"], "on-request")
@@ -142,6 +159,15 @@ class TomlStringTests(unittest.TestCase):
         self.assertNotIn("\\ud83d", args[1])
         self.assertIn("\U0001F600", args[1])
 
+    def test_a_del_character_is_escaped_in_the_exclude(self):
+        with mock.patch.object(codex_adapter, "shell_exclude", return_value=["A\x7fB"]):
+            args = codex_adapter.shell_exclude_args()
+        self.assertNotIn("\x7f", args[1])
+        self.assertIn("\\u007f", args[1])
+
+    def test_a_surrogate_escape_stays_as_written(self):
+        self.assertEqual(codex_home._toml_string('"\\ud800"'), "\\ud800")
+
 
 class StartupFileTests(unittest.TestCase):
     def scan(self, text):
@@ -156,8 +182,10 @@ class StartupFileTests(unittest.TestCase):
             "[ -f x ] && export GH_TOKEN=x\n": ["GH_TOKEN"],
             "GH_TOKEN=x\nexport GH_TOKEN\n": ["GH_TOKEN"],
             "typeset -x GH_TOKEN=x\n": ["GH_TOKEN"],
-            "set -a\nGH_TOKEN=x\nset +a\nNPM_TOKEN=y\n": ["GH_TOKEN"],
-            "# export GH_TOKEN=x\necho 'export NPM_TOKEN=1'\nlocal X_TOKEN=1\n": [],
+            "set -o allexport\nGH_TOKEN=x\n": ["GH_TOKEN"],
+            "export A=1 \\\n  GH_TOKEN=x\n": ["GH_TOKEN"],
+            "export A='x;y' B_TOKEN=z\n": ["B_TOKEN"],
+            "export A=\"$GH_TOKEN\"\n# export NPM_TOKEN=1\n": [],
         }
         for text, names in cases.items():
             with self.subTest(text=text):
@@ -175,7 +203,8 @@ class SignInTests(unittest.TestCase):
     def test_a_bedrock_bearer_token_is_secret_and_a_token_budget_is_not(self):
         self.assertTrue(worker_env.is_secret_name("AWS_BEARER_TOKEN_BEDROCK"))
         self.assertTrue(worker_env.is_secret_name("GH_TOKEN_PROD"))
-        for name in ("PUPPETMASTER_SKILL_TOKEN_BUDGET", "MAX_TOKENS", "TOKEN_LIMIT", "TOKENIZERS_PARALLELISM"):
+        for name in ("PUPPETMASTER_SKILL_TOKEN_BUDGET", "MAX_TOKENS", "TOKEN_LIMIT", "TOKENIZERS_PARALLELISM",
+                     "PM_BROWSER_ISOLATE_KEY"):
             self.assertFalse(worker_env.is_secret_name(name), name)
 
     def test_antigravity_keeps_the_adc_file_only_in_adc_mode(self):
@@ -199,8 +228,15 @@ class SignInTests(unittest.TestCase):
             worker_env.write_claude_shell_file(env, ["A_KEY"], target)
             self.assertNotIn(". ", target.read_text().split("\n", 1)[1])
 
+    def test_a_name_that_is_not_an_identifier_is_not_written_as_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "s.sh"
+            worker_env.write_claude_shell_file({}, ["BAD;touch x_KEY", "GOOD_KEY"], target)
+            self.assertEqual(target.read_text().splitlines()[-1], "unset GOOD_KEY")
+
 
 class HookProbeTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "symlink needs admin rights; ~ is USERPROFILE")
     def test_a_tilde_interpreter_is_expanded(self):
         from puppetmaster.diagnostics import _probe_hook_interpreter
 
@@ -209,6 +245,15 @@ class HookProbeTests(unittest.TestCase):
             exe.symlink_to(sys.executable)
             ok, reason = _probe_hook_interpreter("~/py")
             self.assertNotEqual(reason, "missing")
+
+    @unittest.skipIf(os.name == "nt", "symlink needs admin rights on Windows")
+    def test_a_bare_interpreter_name_is_found_on_path(self):
+        from puppetmaster.diagnostics import _probe_hook_interpreter
+
+        with tempfile.TemporaryDirectory() as bindir:
+            (Path(bindir) / "pyx").symlink_to(sys.executable)
+            with mock.patch.dict(os.environ, {"PATH": bindir + os.pathsep + os.environ.get("PATH", "")}):
+                self.assertNotEqual(_probe_hook_interpreter("pyx")[1], "missing")
 
 
 if __name__ == "__main__":

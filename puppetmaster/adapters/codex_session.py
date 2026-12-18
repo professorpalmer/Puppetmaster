@@ -198,9 +198,10 @@ def run_codex_session(
             if "id" in obj:
                 tag, ack = waiting.pop(obj.get("id"), ("", None))
                 if "error" in obj:
-                    if tag:
-                        result.rejected_steering.append(tag); acknowledge(ack, tag, "failed", str(obj["error"]))
-                    else: result.error = str(obj["error"])
+                    if tag in ("thread", "turn") or not tag:
+                        # A failed thread/start or turn/start ends the run with the server's error.
+                        result.status = "failed"; result.error = str(obj["error"])[:2000]; break
+                    result.rejected_steering.append(tag); acknowledge(ack, tag, "failed", str(obj["error"]))
                     continue
                 if obj.get("id") == init:
                     emit({"jsonrpc":"2.0", "method":"initialized", "params":{}})
