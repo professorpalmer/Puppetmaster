@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from puppetmaster.failure import (
     json_output_diagnostic,
 )
 from puppetmaster.models import Artifact, ArtifactType, Task
+from puppetmaster.rate_limit_headers import RateLimitSnapshot, RateLimitWindow
 from puppetmaster.usage import token_usage
 from puppetmaster.worker_attribution import (
     attribution_payload,
@@ -191,6 +193,18 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
         cwd: Path,
         resolved: str,
     ) -> Union[list[Artifact], CliInvocation]:
+        # An API-billed run does not use the plan window of the sign-in.
+        held = "" if task.payload.get("billing") == "api" else plan_hold_message(cwd)
+        if held:
+            # The window belongs to the sign-in: a new run can only fail the
+            # same way, so no CLI starts and recovery moves to another adapter.
+            return [
+                failure_verification(
+                    task, worker_id, "claude-code",
+                    ["adapter:claude-code", "status:plan-hold"],
+                    BILLING_OR_QUOTA, "", extra={"provider_body": held},
+                )
+            ]
         # Marker seam so memory / CodeGraph land before the per-task instruction
         # (static-first prefix caching). Report contract injects before the marker.
         raw_instruction = task.payload.get("prompt") or task.instruction
@@ -450,6 +464,8 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
                 # The window belongs to the sign-in, so each Claude model shares
                 # it: the task must move to another adapter, not another model.
                 failure = BILLING_OR_QUOTA
+        if task.payload.get("billing") != "api":
+            record_plan_window(cwd, rate_limit, refused=bool(plan_limit), succeeded=succeeded)
         verification = verification_artifact(
             task=task,
             worker_id=worker_id,
@@ -695,6 +711,83 @@ def plan_limit_message(rate_limit: Optional[dict]) -> str:
         text += f" It resets at {when.strftime('%Y-%m-%d %H:%M UTC')}."
     return text + (" Each Claude model on this sign-in shares the limit."
                    " After an account switch, run `claude auth login`.")
+
+
+def _plan_hold_key(cwd: "Union[str, Path]") -> str:
+    """The quota admission key of the Claude sign-in that workers run on.
+
+    The plan window belongs to the account, so every model shares one key.
+    The key holds a hash of the account file path and the account id, so an
+    account switch (``claude auth login``) gets a new key and no old hold.
+    """
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    path = Path(os.path.abspath(Path(cwd) / config_dir / ".claude.json")) if config_dir \
+        else Path.home() / ".claude.json"
+    account = ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        found = data.get("oauthAccount", {}).get("accountUuid") if isinstance(data, dict) else None
+        account = found if isinstance(found, str) else ""
+    except (OSError, ValueError, AttributeError):
+        pass
+    scope = hashlib.sha256(f"{path}\0{account}".encode("utf-8")).hexdigest()[:16]
+    return f"claude-code\x1f\x1fplan\x1f{scope}"
+
+
+def plan_hold_message(cwd: "Union[str, Path]", *, now: Optional[float] = None) -> str:
+    """The refusal text while a failed run recorded a spent plan window, else ""."""
+    from puppetmaster import rate_limit_state
+
+    if not rate_limit_state.admission_enabled():
+        return ""
+    try:
+        record = rate_limit_state.get_rate_limit_store().get(_plan_hold_key(cwd))
+    except Exception:
+        return ""
+    reset = record.blocking_reset_at(now=now) if record is not None else None
+    if reset is None:
+        return ""
+    return plan_limit_message({"status": "rejected", "resets_at": int(reset)}) + (
+        " No worker started. To start workers before the reset, set"
+        " PUPPETMASTER_RATE_LIMIT_ADMISSION=0."
+    )
+
+
+def record_plan_window(
+    cwd: "Union[str, Path]",
+    rate_limit: Optional[dict],
+    *,
+    refused: bool,
+    succeeded: bool,
+    now: Optional[float] = None,
+) -> None:
+    """Record or clear the plan hold of the sign-in. Never raises.
+
+    Only a run that the window refused, with a stated reset, starts a hold.
+    A run that finished clears it: the sign-in works again (for example with
+    overage on), even when the window still says ``rejected``.
+    """
+    from puppetmaster import rate_limit_state
+
+    if not rate_limit_state.harvest_enabled():
+        return
+    reset = (rate_limit or {}).get("resets_at")
+    try:
+        store = rate_limit_state.get_rate_limit_store()
+        key = _plan_hold_key(cwd)
+        if refused and reset:
+            window = RateLimitWindow(kind="requests", limit=None, remaining=0, reset_at=float(reset))
+        elif succeeded:
+            prior = store.get(key)
+            if prior is None or prior.blocking_reset_at(now=now) is None:
+                return
+            window = RateLimitWindow(kind="requests", limit=None, remaining=None, reset_at=None)
+        else:
+            return
+        store.upsert(admission_key=key, provider="claude-code",
+                     snapshot=RateLimitSnapshot(requests=window), now=now)
+    except Exception:
+        return
 
 
 def build_claude_code_command(
