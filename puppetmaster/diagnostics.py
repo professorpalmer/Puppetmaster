@@ -93,28 +93,35 @@ def run_doctor(root: Path, state_dir: Optional[Path] = None) -> list[Check]:
     return checks
 
 
-def _shell_startup_secrets_check(home: Optional[Path] = None) -> Check:
-    """Name the secrets a shell startup file exports, which an env filter cannot hold back."""
-    from puppetmaster.worker_env import EVERY_SHELL_FILES, startup_file_secrets
+def _shell_startup_secrets_check(home: Optional[Path] = None, shell: Optional[str] = None) -> Check:
+    """Name the secrets the user's shell exports from its startup files, which an env filter cannot hold back."""
+    from puppetmaster.worker_env import shell_exported_secrets
 
-    found = startup_file_secrets(home or Path.home())
-    if not found:
-        return Check("shell-startup-secrets", "ok", "no shell startup file sets or exports a secret-named variable")
-    every = {f: n for f, n in found.items() if f in EVERY_SHELL_FILES}
-    listed = "; ".join(f"~/{f}: {', '.join(n)}" for f, n in found.items())
+    found = shell_exported_secrets(home or Path.home(), shell)
+    every, login, errors = found["every"], found["login"], found["errors"]
+    name = Path(found["shell"]).name
+    evidence = [f"every:{n}" for n in every] + [f"login:{n}" for n in login]
+    advice = "Keep a secret out of shell startup files (for example in the macOS Keychain)."
+    if errors and all(why == "no POSIX shell" for why in errors.values()):
+        return Check("shell-startup-secrets", "ok", f"{name}: no POSIX shell, startup files not checked")
+    if errors:
+        # A mode with no answer: a name cannot be placed, so nothing reads as safe.
+        reasons = "; ".join(f"{mode}: {why}" for mode, why in errors.items())
+        seen = ", ".join(sorted(set(every) | set(login))) or "none"
+        return Check("shell-startup-secrets", "warn",
+                     f"{name} startup files not fully checked ({reasons}). Secret names seen: {seen}. {advice}",
+                     evidence=evidence)
     if every:
-        reach = ", ".join(sorted({n for names in every.values() for n in names}))
-        detail = (f"{listed}. zsh reads ~/.zshenv for every shell, so the commands of Codex, Hermes, "
-                  f"fx and Cursor workers get {reach} (Claude Code workers unset them). "
-                  "Keep a secret out of shell startup files (for example in the macOS Keychain).")
-        status = "warn"
-    else:
-        detail = (f"{listed}. Codex and Claude Code workers drop these in their shells; a nested "
-                  "login or interactive shell reads them again. Keep a secret out of shell startup "
-                  "files (for example in the macOS Keychain).")
-        status = "ok"
-    return Check("shell-startup-secrets", status, detail,
-                 evidence=[f"{f}:{n}" for f, names in found.items() for n in names])
+        return Check("shell-startup-secrets", "warn",
+                     f"{name} exports {', '.join(every)} for every shell, so the commands of Codex, Hermes, "
+                     f"fx and Cursor workers get them (Claude Code workers unset them). {advice}",
+                     evidence=evidence)
+    if login:
+        return Check("shell-startup-secrets", "ok",
+                     f"{name} login and interactive shells export {', '.join(login)}. Codex and Claude Code "
+                     f"workers drop these in their shells; a nested login or interactive shell reads them "
+                     f"again. {advice}", evidence=evidence)
+    return Check("shell-startup-secrets", "ok", f"{name} exports no secret-named variable from its startup files")
 
 
 def _worker_env_check() -> Check:
