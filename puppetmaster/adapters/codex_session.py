@@ -105,8 +105,10 @@ def run_codex_session(
 
     command = [command_prefix] if isinstance(command_prefix, str) else list(command_prefix)
     command += ["app-server", "--listen", "stdio://"]
-    child_env = dict(os.environ)
-    child_env.update(env or {})
+    from puppetmaster.worker_env import worker_env
+
+    # The caller's env wins over this process's; secrets the CLI does not sign in with stay out.
+    child_env, _ = worker_env({**os.environ, **(env or {})}, "codex")
     # A nested worker must not discover/re-enter the parent MCP transport.
     child_env["PUPPETMASTER_WORKER"] = "1"
     child_env["PUPPETMASTER_AUTO_INVOKE_DISABLED"] = "1"
@@ -135,14 +137,17 @@ def run_codex_session(
     result = CodexSessionResult(status="failed", protocol_log_path=str(protocol_log_path) if protocol_log_path else None)
     active_turn: Optional[str] = None; stdout_eof = False; stderr_eof = False; started = False
     deadline = time.monotonic() + max(0.01, timeout)
-    def emit(obj: Dict[str, Any]) -> int:
-        nonlocal next_id
-        request_id = next_id; next_id += 1
-        obj["id"] = request_id
+    def send(obj: Dict[str, Any]) -> None:
         line = json.dumps(obj, separators=(",", ":"))
         _bounded(captured, "> " + line)
         if proc.stdin is None: raise OSError("app-server stdin unavailable")
         proc.stdin.write(line + "\n"); proc.stdin.flush()
+
+    def emit(obj: Dict[str, Any]) -> int:
+        nonlocal next_id
+        request_id = next_id; next_id += 1
+        obj["id"] = request_id
+        send(obj)
         return request_id
     def request(method: str, params: Dict[str, Any], tag: str = "", ack: Optional[Callable[..., Any]] = None) -> int:
         ident = emit({"jsonrpc": "2.0", "method": method, "params": params}); waiting[ident] = (tag, ack); return ident
@@ -154,7 +159,8 @@ def run_codex_session(
         ident = obj.get("id")
         if ident is not None:
             # Explicit refusal is safer than leaving a never-approved child hung.
-            emit({"jsonrpc":"2.0", "id":ident, "result":{"decision":"decline"}})
+            # A reply keeps the server's id (emit gives a new request id).
+            send({"jsonrpc":"2.0", "id":ident, "result":{"decision":"decline"}})
     try:
         init = request("initialize", {"clientInfo":{"name":"puppetmaster","version":"1"}, "capabilities":{}})
         while time.monotonic() < deadline:
@@ -196,13 +202,14 @@ def run_codex_session(
             if "id" in obj:
                 tag, ack = waiting.pop(obj.get("id"), ("", None))
                 if "error" in obj:
-                    if tag:
-                        result.rejected_steering.append(tag); acknowledge(ack, tag, "failed", str(obj["error"]))
-                    else: result.error = str(obj["error"])
+                    if tag in ("thread", "turn") or not tag:
+                        # A failed thread/start or turn/start ends the run with the server's error.
+                        result.status = "failed"; result.error = str(obj["error"])[:2000]; break
+                    result.rejected_steering.append(tag); acknowledge(ack, tag, "failed", str(obj["error"]))
                     continue
                 if obj.get("id") == init:
-                    emit({"jsonrpc":"2.0", "method":"initialized", "params":{}})
-                    thread = request("thread/start", {"model":model,"cwd":str(Path(cwd).resolve()),"sandbox":sandbox,"approvalPolicy":"never","ephemeral":bool(ephemeral),"config":config or {}})
+                    send({"jsonrpc":"2.0", "method":"initialized", "params":{}})  # A notification has no id.
+                    thread = request("thread/start", {"model":model,"cwd":str(Path(cwd).resolve()),"sandbox":sandbox,"approvalPolicy":approval_policy,"ephemeral":bool(ephemeral),"config":config or {}})
                     waiting[thread] = ("thread", None)
                 elif tag == "thread":
                     payload = obj.get("result", {}); result.thread_id = payload.get("thread", {}).get("id") if isinstance(payload, dict) else None
@@ -222,9 +229,18 @@ def run_codex_session(
             method, params = obj.get("method"), obj.get("params", {})
             if method == "turn/started" and isinstance(params, dict): active_turn = str(params.get("turnId") or active_turn or "") or None; result.turn_id = active_turn or result.turn_id
             if method == "thread/tokenUsage/updated": result.input_tokens, result.output_tokens, result.cached_input_tokens = _usage(params)
-            result.messages.extend(_text_from(params))
-            if method == "turn/completed": result.status = "completed"; break
-            if method in ("turn/failed", "error"): result.error = str(params); result.status = "failed"; break
+            # Only a finished item carries the agent's text, as in run_host_turn.
+            if method == "item/completed": result.messages.extend(t for t in _text_from(params) if t)
+            if method == "turn/completed":
+                turn = params.get("turn") if isinstance(params, dict) and isinstance(params.get("turn"), dict) else {}
+                state = str(turn.get("status") or "completed")
+                if state in ("failed", "interrupted"):
+                    result.status, result.error = "failed", str(turn.get("error") or state)
+                else:
+                    result.status = "completed"
+                break
+            if method in ("turn/failed", "error") and not (isinstance(params, dict) and params.get("willRetry")):
+                result.error = str(params); result.status = "failed"; break
         else: result.status = "timeout"; result.error = "app-server timeout"
     except (OSError, ValueError) as exc:
         result.status = "failed"; result.error = str(exc)

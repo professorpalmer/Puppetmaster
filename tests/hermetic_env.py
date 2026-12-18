@@ -15,6 +15,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -88,8 +89,18 @@ def _provider_credential_env_names() -> "tuple[str, ...]":
     return tuple(dict.fromkeys(names))
 
 
+# A host secret outside the provider list (PYPI_API_TOKEN, WIKI_OWNER_TOKEN,
+# GH_TOKEN ...) must not reach the suite either: a failed assert on a mocked
+# launch prints the whole worker env into the test log.
+_SECRET_NAME = re.compile(
+    r"(?:^|_)(?:TOKEN|SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?)(?:_|$)"
+    r"|API_?KEY|PRIVATE_KEY|ACCESS_KEY|_KEY(?:_\d+)?$",
+    re.IGNORECASE,
+)
+
+
 def _clear_provider_credentials(env) -> "list[str]":
-    """Remove every provider credential from ``env``; return what was removed.
+    """Remove every provider credential and secret-named var from ``env``; return what was removed.
 
     Split out from :func:`apply_hermetic_isolation` so the behaviour is
     testable on a fixture dict. Testing it against ``os.environ`` alone is
@@ -100,6 +111,13 @@ def _clear_provider_credentials(env) -> "list[str]":
     for key in _provider_credential_env_names():
         if env.pop(key, None) is not None:
             removed.append(key)
+    from puppetmaster.worker_env import is_secret_name
+
+    # The product rule too (PGPASSWORD, which Windows runner images set), so a
+    # test of the worker env policy never sees a host secret.
+    for key in [name for name in env if _SECRET_NAME.search(name) or is_secret_name(name)]:
+        env.pop(key)
+        removed.append(key)
     return removed
 
 

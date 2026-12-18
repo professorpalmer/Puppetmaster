@@ -85,9 +85,12 @@ def start(run_dir: Path, command_base: list, env: Optional[Mapping[str, str]] = 
     from puppetmaster import codex_home
     from puppetmaster.codegraph import inject_worker_cli_env
 
-    run_dir = Path(run_dir)
+    run_dir = Path(run_dir).resolve()  # The host runs in run_dir: a relative socket path would resolve twice.
     reap(run_dir)
-    host_env = inject_worker_cli_env(dict(os.environ if env is None else env))
+    from puppetmaster.worker_env import worker_env
+
+    # The host runs each thread's model-written commands (see worker_env).
+    host_env, _ = worker_env(inject_worker_cli_env(dict(os.environ if env is None else env)), "codex")
     home: Optional[Path] = None
     if codex_home.enabled(host_env):
         try:

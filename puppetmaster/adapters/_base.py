@@ -236,6 +236,21 @@ def missing_cli_artifact(
     ]
 
 
+def _note_withheld_env(artifacts: list, withheld: list) -> list:
+    """Name the withheld secret variables on a sign-in failure, where the operator looks first."""
+    from puppetmaster.failure import NOT_AUTHENTICATED
+    from puppetmaster.worker_env import withheld_hint
+
+    if not withheld:
+        return artifacts
+    for artifact in artifacts:
+        payload = artifact.payload if isinstance(artifact.payload, dict) else None
+        if payload is not None and payload.get("failure") == NOT_AUTHENTICATED:
+            payload["env_withheld"] = list(withheld)
+            payload["env_hint"] = withheld_hint(withheld)
+    return artifacts
+
+
 def failure_verification(
     task: Task,
     worker_id: str,
@@ -422,9 +437,10 @@ class CliWorkerAdapter(FullEditWorkerAdapter):
                     )
                 )
             return artifacts
-        return self._finalize_cli_run(
+        artifacts = self._finalize_cli_run(
             task, worker_id, goal, prepared, before, after, completed
         )
+        return _note_withheld_env(artifacts, completed.env_withheld)
 
     def _resolve_cli_executable(self, task: Task) -> tuple[str, Optional[str]]:
         raise NotImplementedError

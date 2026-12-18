@@ -80,6 +80,7 @@ from puppetmaster.redaction import redact_secrets
 from puppetmaster.usage import selected_token_usage
 from puppetmaster.swarm_reasoning import DEFAULT_SWARM_REASONING_EFFORT
 from puppetmaster.state import export_state_dir, resolve_state_dir
+from puppetmaster.worker_env import worker_env
 from puppetmaster.hashline import (
     SnapshotStore,
     apply_patch,
@@ -2733,8 +2734,9 @@ def _run_owned_shell(
     from puppetmaster.win_process import cleanup_owned_process, close_owned_process, popen_owned
 
     owner = new_id("process")
+    # This worker calls its model in-process, so its shell needs no secret (see worker_env).
     env = {
-        **export_state_dir(dict(os.environ)),
+        **export_state_dir(worker_env(os.environ, None)[0]),
         "GIT_PAGER": "cat",
         "PAGER": "cat",
         "GIT_TERMINAL_PROMPT": "0",

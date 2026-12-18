@@ -289,12 +289,20 @@ def git_untracked_diff(cwd: Path, untracked: list[str]) -> str:
 
 
 def git_untracked_files(cwd: Path) -> list[str]:
-    output = git_output(cwd, ["status", "--short"])
-    files = []
-    for line in output.splitlines():
-        if line.startswith("?? "):
-            files.append(line[3:])
-    return files
+    """Each untracked, not ignored file, by its own path: a file in a new folder is
+    ``newdir/f.py`` (not ``newdir/``) and a name with a space or a quote is not quoted,
+    so the list matches the changed paths."""
+    try:
+        completed = facade("subprocess").run(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+            cwd=cwd, capture_output=True, check=False, timeout=_GIT_SUBPROCESS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return []
+    if completed.returncode != 0 or not isinstance(completed.stdout, bytes):
+        return []
+    # Bytes, not text mode: a carriage return in a name is not a newline here.
+    return [os.fsdecode(name) for name in completed.stdout.split(b"\0") if name]
 
 
 def worktree_guard(

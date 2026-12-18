@@ -37,7 +37,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import Iterator, Optional, Sequence, Tuple
 
 from puppetmaster.interprocess_lock import InterProcessFileLock
 
@@ -122,7 +122,7 @@ def _toml_unescape(match: "re.Match[str]") -> str:
     code = match.group(1)
     if code in _TOML_SIMPLE:
         return _TOML_SIMPLE[code]
-    if len(code) > 1 and int(code[1:], 16) <= 0x10FFFF:
+    if len(code) > 1 and int(code[1:], 16) <= 0x10FFFF and not 0xD800 <= int(code[1:], 16) <= 0xDFFF:
         return chr(int(code[1:], 16))
     return match.group(0)
 
@@ -172,10 +172,41 @@ def _toml_string(text: str) -> str:
                 extra = 0
                 while extra < 2 and body.startswith(delimiter[0], i + 3):
                     i, extra = i + 1, extra + 1
-            return _TOML_ESCAPE.sub(_toml_unescape, body[:i]) if basic else body[:i]
+            content = body[:i]
+            if len(delimiter) == 3:
+                # A newline right after the opening delimiter is trimmed.
+                if content.startswith("\r\n"):
+                    content = content[2:]
+                elif content.startswith("\n"):
+                    content = content[1:]
+                if basic:
+                    content = _join_line_ending_backslashes(content)
+            return _TOML_ESCAPE.sub(_toml_unescape, content) if basic else content
         else:
             i += 1
     return ""
+
+
+_LINE_ENDING_BACKSLASH = re.compile(r"\\[ \t]*\r?\n[ \t\r\n]*")
+
+
+def _join_line_ending_backslashes(content: str) -> str:
+    """A basic multi-line string without each line-ending backslash and the whitespace
+    after it, up to the next text. A backslash that another backslash escapes stays."""
+    out = []
+    i = 0
+    while i < len(content):
+        if content[i] == "\\":
+            match = _LINE_ENDING_BACKSLASH.match(content, i)
+            if match:
+                i = match.end()
+                continue
+            out.append(content[i:i + 2])
+            i += 2
+            continue
+        out.append(content[i])
+        i += 1
+    return "".join(out)
 
 
 def _key_path(text: str) -> Tuple[list, str]:
@@ -280,19 +311,16 @@ def array_strings(value: str) -> list:
     return items
 
 
-def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
-    """The keys of one table of TOML text, each with the text of its value, or None when
-    the text does not define the table.
+def _key_values(text: str) -> Iterator[tuple]:
+    """``(key path, value text)`` for each key of TOML text, in order; a table header
+    gives its path with the value None.
 
-    A table is read in each form that TOML has for it: a header (``[a.b]``,
-    ``["a".b]``, ``[ a . b ]``), a key with dots (``a.b.c = 1`` at the top level,
-    ``b.c = 1`` under ``[a]``) and an inline table (``a = { b = { c = 1 } }``). A
-    statement ends where no array, inline table or multi-line string is open, so a
-    line in a multi-line string is not a statement and a value keeps all its lines.
-    The first value of a key wins. A table below this one has no key here.
+    Each form that TOML has for a key is read: under a header (``[a.b]``,
+    ``["a".b]``, ``[ a . b ]``), with dots (``a.b.c = 1``) and in an inline table
+    (``a = { b = { c = 1 } }``, which also gives each inner key). A statement ends
+    where no array, inline table or multi-line string is open, so a line in a
+    multi-line string is not a statement and a value keeps all its lines.
     """
-    want = list(table)
-    found: Optional[dict] = None
     depth = 0
     quote: Optional[str] = None
     header: list = []
@@ -317,15 +345,48 @@ def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
             path, value = pending.pop(0)
             if value is not None and value.startswith("{"):
                 pending.extend((path + keys, inner) for keys, inner in _inline_items(value))
-            if path[:len(want)] != want:
-                continue
-            if path == want and value is not None and not value.startswith("{"):
-                # A value that is not a table: the text does not define the table here.
-                continue
-            found = {} if found is None else found
-            if len(path) == len(want) + 1 and value is not None:
-                found.setdefault(path[-1], value)
+            yield path, value
+
+
+def table_keys(text: str, table: Sequence[str]) -> Optional[dict]:
+    """The keys of one table of TOML text, each with the text of its value, or None when
+    the text does not define the table.
+
+    A table is read in each form that :func:`_key_values` reads. The first value of
+    a key wins. A table below this one has no key here.
+    """
+    want = list(table)
+    found: Optional[dict] = None
+    for path, value in _key_values(text):
+        if path[:len(want)] != want:
+            continue
+        if path == want and value is not None and not value.startswith("{"):
+            # A value that is not a table: the text does not define the table here.
+            continue
+        found = {} if found is None else found
+        if len(path) == len(want) + 1 and value is not None:
+            found.setdefault(path[-1], value)
     return found
+
+
+def provider_env_keys(env: Optional[dict] = None) -> set:
+    """The ``env_key`` of each ``model_providers`` table in the user's Codex config.
+
+    A custom Codex provider names the variable that holds its key, so a worker
+    must keep that variable. A config that cannot be read gives none.
+    """
+    try:
+        text = (user_home(env) / "config.toml").read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return set()
+    names = set()
+    for path, value in _key_values(text):
+        if len(path) == 3 and path[0] == "model_providers" and path[2] == "env_key" \
+                and value is not None and value[:1] in "\"'":
+            name = _toml_string(value)
+            if name:
+                names.add(name)
+    return names
 
 
 def lean_config(text: str) -> str:

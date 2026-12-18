@@ -306,3 +306,69 @@ class PlanLimitTests(unittest.TestCase):
                          "Claude plan limit reached (usage window). Each Claude model on this sign-in "
                          "shares the limit. After an account switch, run `claude auth login`.")
         self.assertEqual(plan_limit_message({"status": "allowed_warning"}), "")
+
+
+class PlanHoldTests(unittest.TestCase):
+    """After a run that a spent plan window refused, no new Claude worker starts until the reset."""
+
+    def setUp(self) -> None:
+        # One account for each test: the hold key holds the account id.
+        self.config = Path(_HOMES.name) / "claude"
+        self.config.mkdir(parents=True, exist_ok=True)
+        self._account(str(uuid.uuid4()))
+
+    def _account(self, account: str) -> None:
+        (self.config / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": account}}))
+
+    def _refused(self, resets_at: int) -> None:
+        _run(_task(permission_mode="plan"),
+             _stream(_limit_event("rejected", resetsAt=resets_at), PlanLimitTests.LIMITED), returncode=1)
+
+    def test_a_spent_window_refuses_the_next_worker_before_it_starts(self) -> None:
+        import time
+        reset = int(time.time()) + 3600
+        self._refused(reset)
+        artifacts, kwargs = _run(_task(permission_mode="plan"), _stream(RESULT))
+        self.assertIsNone(kwargs)  # no CLI started
+        payload = artifacts[0].payload
+        self.assertEqual((payload["result"], payload["failure"]), ("failed", "billing_or_quota"))
+        self.assertIn("No worker started", payload["provider_body"])
+        self.assertIn("It resets at", payload["provider_body"])
+        self.assertIn("status:plan-hold", artifacts[0].evidence)
+
+    def test_a_past_reset_or_a_finished_run_starts_no_hold(self) -> None:
+        import time
+        self._refused(int(time.time()) - 60)
+        _, kwargs = _run(_task(permission_mode="plan"), _stream(RESULT))
+        self.assertIsNotNone(kwargs)
+        # A run that finished with the window at rejected (overage on) is no hold.
+        _run(_task(permission_mode="plan"),
+             _stream(_limit_event("rejected", resetsAt=int(time.time()) + 3600), RESULT))
+        _, kwargs = _run(_task(permission_mode="plan"), _stream(RESULT))
+        self.assertIsNotNone(kwargs)
+
+    def test_another_account_and_the_off_switch_are_not_held(self) -> None:
+        import time
+        self._refused(int(time.time()) + 3600)
+        _, kwargs = _run(_task(permission_mode="plan", billing="api"), _stream(RESULT))
+        self.assertIsNotNone(kwargs)
+        # The API run that finished does not clear the hold of the plan window.
+        _, kwargs = _run(_task(permission_mode="plan"), _stream(RESULT))
+        self.assertIsNone(kwargs)
+        self._account(str(uuid.uuid4()))
+        _, kwargs = _run(_task(permission_mode="plan"), _stream(RESULT))
+        self.assertIsNotNone(kwargs)
+        self._refused(int(time.time()) + 3600)
+        with patch.dict("os.environ", {"PUPPETMASTER_RATE_LIMIT_ADMISSION": "0"}):
+            _, kwargs = _run(_task(permission_mode="plan"), _stream(RESULT))
+        self.assertIsNotNone(kwargs)
+
+    def test_a_finished_run_clears_the_hold(self) -> None:
+        import time
+        from puppetmaster.adapters.claude_code import plan_hold_message, record_plan_window
+        cwd = Path.cwd()
+        record_plan_window(cwd, {"status": "rejected", "resets_at": int(time.time()) + 3600},
+                           refused=True, succeeded=False)
+        self.assertTrue(plan_hold_message(cwd))
+        record_plan_window(cwd, {"status": "rejected"}, refused=False, succeeded=True)
+        self.assertEqual(plan_hold_message(cwd), "")
