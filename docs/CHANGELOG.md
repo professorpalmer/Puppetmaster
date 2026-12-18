@@ -7,7 +7,9 @@
 - Codex app-server and host runs: the task approval policy reaches the thread, a failed or interrupted turn is a failure (it was reported as completed), and an error that the server retries does not end the turn. A failed prepare step releases the Codex thread lease.
 - The PATCH payload lists each untracked file by its own path (`git ls-files --others -z`). Before, a file in a new folder showed as `newdir/` and a name with a space was quoted, so neither matched the changed paths.
 - A dispatch receipt is built before its claim: a prompt with a lone surrogate gave an empty receipt that blocked the next one.
-- Release audit: 34 changed functions, 14 confirmed bugs, 14 closed, 0 waived.
+- The `shell-startup-secrets` check reads no shell grammar. It names each secret-named variable that a startup file assigns or names after `export`, `typeset` or `declare`, so a variable that a file only sets gives a warning too. A shell parser missed an export after a quote, a continued line, `set -o allexport` or a separator in a value.
+- Antigravity workers keep `GEMINI_API_KEY`, and the ADC file only with `AGY_ADC_AUTH`. fx workers keep only their Vercel AI Gateway sign-in (fx reads no other provider key).
+- Release audit: five rounds (the change, then each fix) with 14, 9, 4, 1 and 0 confirmed bugs. 26 closed by a fix with a test that fails before it, 2 waived by the owner (the fx keys and the set-only warning above, both by design). About $20.8 API-equivalent on the Claude plan.
 
 ## v1.55.0 — 2026-12-14
 
