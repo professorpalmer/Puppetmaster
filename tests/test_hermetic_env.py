@@ -77,6 +77,11 @@ class HermeticEnvIsolationTests(unittest.TestCase):
             "ANTHROPIC_API_KEY": "a",
             "OPENAI_API_KEY_3": "numbered sibling",
             "CURSOR_API_KEY": "c",
+            "PYPI_API_TOKEN": "p",
+            "WIKI_OWNER_TOKEN": "w",
+            "GH_TOKEN": "g",
+            "AWS_SECRET_ACCESS_KEY": "a",
+            "CLAUDE_CODE_MESSAGING_TOKEN": "m",
             "PATH": "/keep/me",
         }
         removed = hermetic_env._clear_provider_credentials(fake)
@@ -88,6 +93,11 @@ class HermeticEnvIsolationTests(unittest.TestCase):
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY_3",
             "CURSOR_API_KEY",
+            "PYPI_API_TOKEN",
+            "WIKI_OWNER_TOKEN",
+            "GH_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
         ):
             self.assertIn(expected, removed)
 
