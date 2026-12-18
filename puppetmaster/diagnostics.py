@@ -102,6 +102,15 @@ def _shell_startup_secrets_check(home: Optional[Path] = None, shell: Optional[st
     name = Path(found["shell"]).name
     evidence = [f"every:{n}" for n in every] + [f"login:{n}" for n in login]
     advice = "Keep a secret out of shell startup files (for example in the macOS Keychain)."
+    if errors and all(why == "no POSIX shell" for why in errors.values()):
+        return Check("shell-startup-secrets", "ok", f"{name}: no POSIX shell, startup files not checked")
+    if errors:
+        # A mode with no answer: a name cannot be placed, so nothing reads as safe.
+        reasons = "; ".join(f"{mode}: {why}" for mode, why in errors.items())
+        seen = ", ".join(sorted(set(every) | set(login))) or "none"
+        return Check("shell-startup-secrets", "warn",
+                     f"{name} startup files not fully checked ({reasons}). Secret names seen: {seen}. {advice}",
+                     evidence=evidence)
     if every:
         return Check("shell-startup-secrets", "warn",
                      f"{name} exports {', '.join(every)} for every shell, so the commands of Codex, Hermes, "
@@ -112,10 +121,6 @@ def _shell_startup_secrets_check(home: Optional[Path] = None, shell: Optional[st
                      f"{name} login and interactive shells export {', '.join(login)}. Codex and Claude Code "
                      f"workers drop these in their shells; a nested login or interactive shell reads them "
                      f"again. {advice}", evidence=evidence)
-    if errors:
-        reasons = "; ".join(f"{mode}: {why}" for mode, why in errors.items())
-        status = "ok" if all(why == "no POSIX shell" for why in errors.values()) else "warn"
-        return Check("shell-startup-secrets", status, f"{name} startup files not checked ({reasons})")
     return Check("shell-startup-secrets", "ok", f"{name} exports no secret-named variable from its startup files")
 
 

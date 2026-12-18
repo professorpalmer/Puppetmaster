@@ -243,6 +243,31 @@ class StartupFileTests(unittest.TestCase):
         found = self.probe({".bash_profile": "sleep 30\n"}, BASH, timeout=1.0)
         self.assertEqual(found["errors"], {"login": "the shell did not answer"})
 
+    @unittest.skipUnless(BASH, "bash")
+    def test_text_that_a_startup_file_prints_is_not_a_name(self):
+        found = self.probe({".bash_profile": "echo FAKE_SECRET_TOKEN\nprintf 'X_TOKEN\\n'\n"}, BASH)
+        self.assertEqual((found["every"], found["login"], found["errors"]), ([], [], {}))
+
+    def test_a_shell_that_fails_gives_an_error_not_an_empty_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "fakesh"
+            fake.write_text("#!/bin/sh\nexit 3\n")
+            fake.chmod(0o755)
+            found = worker_env.shell_exported_secrets(Path(tmp), str(fake))
+        self.assertEqual(found["errors"], {"every": "the shell exited 3 with no name list",
+                                           "login": "the shell exited 3 with no name list"})
+
+    @unittest.skipUnless(ZSH, "zsh")
+    def test_an_unchecked_mode_warns_and_names_what_it_saw(self):
+        from puppetmaster.diagnostics import _shell_startup_secrets_check
+
+        answer = {"shell": ZSH, "every": [], "login": ["GH_TOKEN"], "errors": {"every": "the shell did not answer"}}
+        with mock.patch.object(worker_env, "shell_exported_secrets", return_value=answer):
+            check = _shell_startup_secrets_check(Path("/"), ZSH)
+        self.assertEqual(check.status, "warn")
+        self.assertIn("every: the shell did not answer", check.detail)
+        self.assertIn("GH_TOKEN", check.detail)
+
     def test_no_value_leaves_the_shell(self):
         found = self.probe({".profile": "export GH_TOKEN=valuevalue\n"}, BASH or "/bin/sh")
         self.assertNotIn("valuevalue", repr(found))

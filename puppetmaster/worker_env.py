@@ -21,6 +21,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import secrets
 import shlex
 import signal
 import subprocess
@@ -199,7 +200,9 @@ def write_claude_shell_file(env: dict, names: Iterable[str], path: Path) -> None
 # so each worker command shell gets it); "login" adds what a login or
 # interactive shell exports on top.
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_LIST_NAMES = "awk 'BEGIN { for (k in ENVIRON) print k }'"
+# A random marker line comes first: text that a startup file prints goes
+# before it and is not read as a name.
+_LIST_NAMES = "printf '\\n%s\\n' {marker}; awk 'BEGIN {{ for (k in ENVIRON) print k }}'"
 SHELL_PROBE_SECONDS = 10.0
 _PROBE_MODES = (("every", ("-c",)), ("login", ("-l", "-i", "-c")))
 
@@ -209,7 +212,8 @@ def _shell_names(shell: str, flags: tuple, home: Path, timeout: float) -> set:
     for key in ("USER", "LOGNAME"):
         if os.environ.get(key):
             env[key] = os.environ[key]
-    proc = subprocess.Popen([shell, *flags, _LIST_NAMES], env=env, cwd=str(home), stdin=subprocess.DEVNULL,
+    marker = "PM_NAMES_" + secrets.token_hex(8)
+    proc = subprocess.Popen([shell, *flags, _LIST_NAMES.format(marker=marker)], env=env, cwd=str(home), stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         out, _ = proc.communicate(timeout=timeout)
@@ -220,7 +224,11 @@ def _shell_names(shell: str, flags: tuple, home: Path, timeout: float) -> set:
             pass
         proc.communicate()
         raise
-    return {n for n in out.decode("utf-8", "replace").split("\n") if _NAME.fullmatch(n)}
+    lines = out.decode("utf-8", "replace").split("\n")
+    if proc.returncode != 0 or marker not in lines:
+        raise OSError(f"the shell exited {proc.returncode} with no name list")
+    tail = lines[len(lines) - 1 - lines[::-1].index(marker) + 1:]
+    return {n for n in tail if _NAME.fullmatch(n)}
 
 
 def shell_exported_secrets(home: Path, shell: Optional[str] = None,
@@ -243,7 +251,7 @@ def shell_exported_secrets(home: Path, shell: Optional[str] = None,
             result["errors"][mode] = "the shell did not answer"
             continue
         except OSError as exc:
-            result["errors"][mode] = type(exc).__name__
+            result["errors"][mode] = str(exc) if str(exc).startswith("the shell") else type(exc).__name__
             continue
         result[mode] = sorted(n for n in names - seen if is_secret_name(n))
         seen |= names
