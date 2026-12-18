@@ -233,24 +233,6 @@ class SignInHintTests(unittest.TestCase):
         self.assertNotIn("env_hint", other.payload)
 
 
-class DoctorTests(unittest.TestCase):
-    def test_doctor_names_the_secrets_a_startup_file_exports(self):
-        from puppetmaster.diagnostics import _shell_startup_secrets_check
-
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            check = _shell_startup_secrets_check(home)
-            self.assertEqual(check.status, "ok")
-            (home / ".zshrc").write_text("export PATH=/x\nexport GH_TOKEN=fake\n")
-            check = _shell_startup_secrets_check(home)
-            self.assertEqual((check.status, check.evidence), ("ok", [".zshrc:GH_TOKEN"]))
-            (home / ".zshenv").write_text("  export OPENAI_API_KEY=fake\n")
-            check = _shell_startup_secrets_check(home)
-            self.assertEqual(check.status, "warn")
-            self.assertIn("workers get OPENAI_API_KEY (", check.detail)
-            self.assertNotIn("fake", check.detail)
-
-
 class SpawnSiteTests(unittest.TestCase):
     def test_each_agent_spawn_point_applies_the_policy(self):
         """A new place that starts an agent process must filter its env too."""

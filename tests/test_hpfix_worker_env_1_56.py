@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import shutil
 import tempfile
 import textwrap
 import unittest
@@ -191,17 +192,27 @@ class TomlStringTests(unittest.TestCase):
         self.assertEqual(codex_home._toml_string('"\\ud800"'), "\\ud800")
 
 
-class StartupFileTests(unittest.TestCase):
-    def scan(self, text):
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / ".zshenv").write_text(text)
-            return worker_env.startup_file_secrets(Path(tmp)).get(".zshenv", [])
+ZSH = shutil.which("zsh")
+BASH = shutil.which("bash")
 
-    def test_each_export_form_is_seen(self):
+
+@unittest.skipIf(os.name == "nt", "a POSIX shell")
+class StartupFileTests(unittest.TestCase):
+    """The shell itself says what it exports: a set-only name is not reported."""
+
+    def probe(self, files, shell, timeout=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                (Path(tmp) / name).write_text(text)
+            return worker_env.shell_exported_secrets(Path(tmp), shell, timeout)
+
+    @unittest.skipUnless(ZSH, "zsh")
+    def test_each_export_form_is_seen_and_a_set_only_name_is_not(self):
         cases = {
             "export A=1 GH_TOKEN=x\n": ["GH_TOKEN"],
             "export A=1; export GH_TOKEN=x\n": ["GH_TOKEN"],
-            "[ -f x ] && export GH_TOKEN=x\n": ["GH_TOKEN"],
+            "[ -d / ] && export GH_TOKEN=x\n": ["GH_TOKEN"],
+            "[ -f /no/such/file ] && export GH_TOKEN=x\n": [],
             "GH_TOKEN=x\nexport GH_TOKEN\n": ["GH_TOKEN"],
             "typeset -x GH_TOKEN=x\n": ["GH_TOKEN"],
             "set -o allexport\nGH_TOKEN=x\n": ["GH_TOKEN"],
@@ -209,17 +220,51 @@ class StartupFileTests(unittest.TestCase):
             "export A='x;y' B_TOKEN=z\n": ["B_TOKEN"],
             "export A=\"$GH_TOKEN\"\n# export NPM_TOKEN=1\n": [],
             "# a note \\\nexport GH_TOKEN=x\n": ["GH_TOKEN"],
+            "GH_TOKEN=x\n": [],
+            "setopt no_allexport\nGH_TOKEN=x\n": [],
         }
         for text, names in cases.items():
             with self.subTest(text=text):
-                self.assertEqual(self.scan(text), names)
+                found = self.probe({".zshenv": text}, ZSH)
+                self.assertEqual((found["every"], found["errors"]), (names, {}))
 
-    def test_the_doctor_warns_on_each_form(self):
+    @unittest.skipUnless(ZSH, "zsh")
+    def test_a_login_file_is_reported_apart_from_every_shell(self):
+        found = self.probe({".zshenv": "export GH_TOKEN=x\n", ".zshrc": "export NPM_TOKEN=y GH_TOKEN=z\n"}, ZSH)
+        self.assertEqual((found["every"], found["login"]), (["GH_TOKEN"], ["NPM_TOKEN"]))
+
+    @unittest.skipUnless(BASH, "bash")
+    def test_bash_reads_its_login_file_only_in_a_login_shell(self):
+        found = self.probe({".bash_profile": "export NPM_TOKEN=y\nOTHER_TOKEN=z\n"}, BASH)
+        self.assertEqual((found["every"], found["login"], found["errors"]), ([], ["NPM_TOKEN"], {}))
+
+    @unittest.skipUnless(BASH, "bash")
+    def test_a_shell_that_does_not_answer_is_an_error_not_a_hang(self):
+        found = self.probe({".bash_profile": "sleep 30\n"}, BASH, timeout=1.0)
+        self.assertEqual(found["errors"], {"login": "the shell did not answer"})
+
+    def test_no_value_leaves_the_shell(self):
+        found = self.probe({".profile": "export GH_TOKEN=valuevalue\n"}, BASH or "/bin/sh")
+        self.assertNotIn("valuevalue", repr(found))
+
+    def test_a_missing_shell_is_reported(self):
+        found = self.probe({}, "/no/such/shell")
+        self.assertEqual(found["errors"]["every"], "no POSIX shell")
+
+    @unittest.skipUnless(ZSH, "zsh")
+    def test_the_doctor_warns_only_for_every_shell(self):
         from puppetmaster.diagnostics import _shell_startup_secrets_check
 
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / ".zshenv").write_text("export A=1; export GH_TOKEN=x\n")
-            self.assertEqual(_shell_startup_secrets_check(Path(tmp)).status, "warn")
+            self.assertEqual(_shell_startup_secrets_check(Path(tmp), ZSH).status, "ok")
+            (Path(tmp) / ".zshrc").write_text("export GH_TOKEN=fake\n")
+            check = _shell_startup_secrets_check(Path(tmp), ZSH)
+            self.assertEqual((check.status, check.evidence), ("ok", ["login:GH_TOKEN"]))
+            (Path(tmp) / ".zshenv").write_text("export A=1; export OPENAI_API_KEY=fake\nPLAIN_TOKEN=x\n")
+            check = _shell_startup_secrets_check(Path(tmp), ZSH)
+            self.assertEqual(check.status, "warn")
+            self.assertEqual(check.evidence, ["every:OPENAI_API_KEY", "login:GH_TOKEN"])
+            self.assertNotIn("fake", check.detail)
 
 
 class SignInTests(unittest.TestCase):

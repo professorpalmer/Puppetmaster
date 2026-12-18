@@ -22,6 +22,8 @@ import fnmatch
 import os
 import re
 import shlex
+import signal
+import subprocess
 from pathlib import Path
 from typing import Iterable, Mapping, Optional
 
@@ -191,51 +193,58 @@ def write_claude_shell_file(env: dict, names: Iterable[str], path: Path) -> None
     env["CLAUDE_ENV_FILE"] = str(path)
 
 
-# zsh reads ~/.zshenv for every shell, also each command shell of a worker, after
-# the env and the CLI's own shell policy: a secret it exports reaches the command.
-EVERY_SHELL_FILES = (".zshenv",)
-# Read by login or interactive shells; the Codex snapshot and the Claude Code
-# env file drop their secret exports.
-STARTUP_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc", ".profile")
+# The user's shell answers which names its startup files export: no shell
+# grammar of ours. The child prints names only (awk over ENVIRON), so no
+# value leaves it. "every" is a plain `$SHELL -c` (zsh reads ~/.zshenv there,
+# so each worker command shell gets it); "login" adds what a login or
+# interactive shell exports on top.
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-# A name that a line assigns (NAME=, also after export, ;, && or set -a), or a
-# name word after export, typeset or declare. No shell parser: a scan that
-# reports a set-only name too is safe for a warning, a missed export is not.
-_ASSIGNED = re.compile(r"(?<![A-Za-z0-9_$({])([A-Za-z_][A-Za-z0-9_]*)\+?=")
-_EXPORT_TAIL = re.compile(r"\b(?:export|typeset|declare)\b(.*)")
+_LIST_NAMES = "awk 'BEGIN { for (k in ENVIRON) print k }'"
+SHELL_PROBE_SECONDS = 10.0
+_PROBE_MODES = (("every", ("-c",)), ("login", ("-l", "-i", "-c")))
 
 
-def _set_names(text: str) -> set:
-    """The names that a shell file assigns or exports (see above). Names only."""
-    names: set = set()
-    joined: list = []
-    pending = ""
-    for raw in text.splitlines():
-        if not pending and raw.lstrip().startswith("#"):
-            continue  # A comment ends at its newline, also after a backslash.
-        if raw.endswith("\\"):
-            pending += raw[:-1] + " "  # A continued line is one line.
-            continue
-        joined.append(pending + raw)
-        pending = ""
-    if pending:
-        joined.append(pending)
-    for line in joined:
-        names.update(_ASSIGNED.findall(line))
-        for tail in _EXPORT_TAIL.findall(line):
-            names.update(word for word in re.split(r"[\s;&|]+", tail) if _NAME.fullmatch(word))
-    return names
-
-
-def startup_file_secrets(home: Path) -> dict:
-    """``{file name: [secret-named variable]}`` that each shell startup file in ``home`` sets or exports. Names only."""
-    found: dict = {}
-    for name in STARTUP_FILES:
+def _shell_names(shell: str, flags: tuple, home: Path, timeout: float) -> set:
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": shell, "TERM": "dumb"}
+    for key in ("USER", "LOGNAME"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    proc = subprocess.Popen([shell, *flags, _LIST_NAMES], env=env, cwd=str(home), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
         try:
-            text = (home / name).read_text(encoding="utf-8", errors="replace")
+            os.killpg(proc.pid, signal.SIGKILL)  # An interactive startup file can start children.
         except OSError:
+            pass
+        proc.communicate()
+        raise
+    return {n for n in out.decode("utf-8", "replace").split("\n") if _NAME.fullmatch(n)}
+
+
+def shell_exported_secrets(home: Path, shell: Optional[str] = None,
+                           timeout: Optional[float] = None) -> dict:
+    """``{"shell", "every", "login", "errors"}``: the secret-named variables that ``shell`` exports from its startup files. Names only.
+
+    ``login`` lists only the names that ``every`` does not. ``errors`` names
+    each mode that gave no answer (no POSIX shell, a timeout, a start failure).
+    """
+    shell = shell or os.environ.get("SHELL") or "/bin/sh"
+    result: dict = {"shell": shell, "every": [], "login": [], "errors": {}}
+    if os.name == "nt" or not os.path.isabs(shell) or not os.access(shell, os.X_OK):
+        result["errors"] = {mode: "no POSIX shell" for mode, _ in _PROBE_MODES}
+        return result
+    seen: set = set()
+    for mode, flags in _PROBE_MODES:
+        try:
+            names = _shell_names(shell, flags, home, SHELL_PROBE_SECONDS if timeout is None else timeout)
+        except subprocess.TimeoutExpired:
+            result["errors"][mode] = "the shell did not answer"
             continue
-        names = sorted(n for n in _set_names(text) if is_secret_name(n))
-        if names:
-            found[name] = names
-    return found
+        except OSError as exc:
+            result["errors"][mode] = type(exc).__name__
+            continue
+        result[mode] = sorted(n for n in names - seen if is_secret_name(n))
+        seen |= names
+    return result
