@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -734,21 +735,39 @@ def _plan_hold_key(cwd: "Union[str, Path]") -> str:
     return f"claude-code\x1f\x1fplan\x1f{scope}"
 
 
+# The longest Claude plan window is the seven-day one. A stated reset beyond this
+# bound is not a window of the plan (a stray or invalid value), so it starts no
+# hold and an older hold with such a reset is ignored.
+_PLAN_HOLD_MAX_AHEAD_SECONDS = 8 * 24 * 3600
+# While a hold stands, one worker may start each interval to test it. A run that
+# finished clears the hold, which no other path can do while all workers wait.
+_PLAN_HOLD_PROBE_SECONDS = 600
+
+
 def plan_hold_message(cwd: "Union[str, Path]", *, now: Optional[float] = None) -> str:
     """The refusal text while a failed run recorded a spent plan window, else ""."""
     from puppetmaster import rate_limit_state
 
     if not rate_limit_state.admission_enabled():
         return ""
+    clock = time.time() if now is None else float(now)
     try:
-        record = rate_limit_state.get_rate_limit_store().get(_plan_hold_key(cwd))
+        store = rate_limit_state.get_rate_limit_store()
+        key = _plan_hold_key(cwd)
+        record = store.get(key)
+        reset = record.blocking_reset_at(now=clock) if record is not None else None
+        if reset is None or reset - clock > _PLAN_HOLD_MAX_AHEAD_SECONDS:
+            return ""
+        # The first worker after each interval is the probe. Its claim moves the time of the
+        # row, so a worker that read the same row at the same moment stays held.
+        if clock - record.updated_at >= _PLAN_HOLD_PROBE_SECONDS and store.claim(
+                key, seen_updated_at=record.updated_at, now=clock):
+            return ""
     except Exception:
         return ""
-    reset = record.blocking_reset_at(now=now) if record is not None else None
-    if reset is None:
-        return ""
     return plan_limit_message({"status": "rejected", "resets_at": int(reset)}) + (
-        " No worker started. To start workers before the reset, set"
+        " No worker started. One worker tries again every"
+        f" {_PLAN_HOLD_PROBE_SECONDS // 60} minutes. To start workers before the reset, set"
         " PUPPETMASTER_RATE_LIMIT_ADMISSION=0."
     )
 
@@ -772,9 +791,12 @@ def record_plan_window(
     if not rate_limit_state.harvest_enabled():
         return
     reset = (rate_limit or {}).get("resets_at")
+    clock = time.time() if now is None else float(now)
     try:
         store = rate_limit_state.get_rate_limit_store()
         key = _plan_hold_key(cwd)
+        if refused and reset and reset - clock > _PLAN_HOLD_MAX_AHEAD_SECONDS:
+            return
         if refused and reset:
             window = RateLimitWindow(kind="requests", limit=None, remaining=0, reset_at=float(reset))
         elif succeeded:

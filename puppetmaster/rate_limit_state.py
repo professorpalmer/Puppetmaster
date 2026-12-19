@@ -208,6 +208,19 @@ class RateLimitStore:
         finally:
             connection.close()
 
+    def claim(self, admission_key: str, *, seen_updated_at: float, now: float) -> bool:
+        """Move ``updated_at`` from the value the caller read to ``now``.
+
+        True for one caller only: a second caller that read the same row finds
+        a changed ``updated_at`` and gets False.
+        """
+        with self._session() as connection:
+            cursor = connection.execute(
+                "UPDATE rate_limits SET updated_at = ? WHERE admission_key = ? AND updated_at = ?",
+                (float(now), (admission_key or "").strip(), float(seen_updated_at)),
+            )
+            return cursor.rowcount == 1
+
     def get(self, admission_key: str) -> Optional[RateLimitRecord]:
         key = (admission_key or "").strip()
         if not key:
