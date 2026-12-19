@@ -317,6 +317,11 @@ class PlanHoldTests(unittest.TestCase):
         self.config.mkdir(parents=True, exist_ok=True)
         self._account(str(uuid.uuid4()))
 
+    def tearDown(self) -> None:
+        # Another test of this file must not read the account of this one: a hold that this test
+        # left (the key holds the account id) would refuse the workers of that test.
+        (self.config / ".claude.json").unlink(missing_ok=True)
+
     def _account(self, account: str) -> None:
         (self.config / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": account}}))
 
