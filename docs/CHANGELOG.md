@@ -1,3 +1,12 @@
+## v1.56.2 — 2026-12-19
+
+**The Claude plan hold cannot lock all Claude workers with a bad reset time.**
+
+- On 2026-12-18 at 12:32 PM, a scratch script of an audit reviewer ran the adapter finish step with a fake `rate_limit_event` (`rejected`, reset 1800000000, four weeks ahead). That step wrote a hold for the real sign-in into `~/.puppetmaster/rate_limits.sqlite3`. Each Claude Code worker then failed at once, and no worker could run to clear the hold.
+- A reset more than 8 days ahead starts no hold. The longest Claude plan window is 7 days. A stored hold with such a reset is ignored.
+- While a hold stands, one worker starts each 10 minutes to test it. If it finishes, the hold clears. If the window refuses it, the hold stays. The hold text says so.
+- Scripts that call the adapter finish step must set `PUPPETMASTER_RATE_LIMIT_PATH` to a scratch file, or run with `PUPPETMASTER_RATE_LIMIT_HARVEST=0`.
+
 ## v1.56.1 — 2026-12-18
 
 **The `shell-startup-secrets` check asks the user's shell what it exports.**
