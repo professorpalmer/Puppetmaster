@@ -363,6 +363,52 @@ class PlanHoldTests(unittest.TestCase):
             _, kwargs = _run(_task(permission_mode="plan"), _stream(RESULT))
         self.assertIsNotNone(kwargs)
 
+    def test_a_reset_beyond_any_plan_window_starts_no_hold(self) -> None:
+        import time
+        from puppetmaster.adapters.claude_code import plan_hold_message, record_plan_window
+        cwd = Path.cwd()
+        now = 1_000_000.0
+        record_plan_window(cwd, {"status": "rejected", "resets_at": int(now) + 9 * 24 * 3600},
+                           refused=True, succeeded=False, now=now)
+        self.assertEqual(plan_hold_message(cwd, now=now + 1), "")
+        record_plan_window(cwd, {"status": "rejected", "resets_at": int(now) + 7 * 24 * 3600},
+                           refused=True, succeeded=False, now=now)
+        self.assertTrue(plan_hold_message(cwd, now=now + 1))
+
+    def test_an_old_hold_with_an_impossible_reset_is_ignored(self) -> None:
+        from puppetmaster import rate_limit_state
+        from puppetmaster.adapters.claude_code import _plan_hold_key, plan_hold_message
+        from puppetmaster.rate_limit_headers import RateLimitSnapshot, RateLimitWindow
+        cwd = Path.cwd()
+        now = 1_000_000.0
+        rate_limit_state.get_rate_limit_store().upsert(
+            admission_key=_plan_hold_key(cwd), provider="claude-code", now=now,
+            snapshot=RateLimitSnapshot(requests=RateLimitWindow(
+                kind="requests", limit=None, remaining=0, reset_at=now + 30 * 24 * 3600)))
+        self.assertEqual(plan_hold_message(cwd, now=now + 1), "")
+
+    def test_one_worker_tries_again_each_interval_and_a_finished_run_clears_the_hold(self) -> None:
+        from puppetmaster.adapters.claude_code import (
+            _PLAN_HOLD_PROBE_SECONDS, plan_hold_message, record_plan_window)
+        cwd = Path.cwd()
+        now = 1_000_000.0
+        record_plan_window(cwd, {"status": "rejected", "resets_at": int(now) + 3600},
+                           refused=True, succeeded=False, now=now)
+        self.assertIn("No worker started", plan_hold_message(cwd, now=now + 1))
+        self.assertIn("No worker started", plan_hold_message(cwd, now=now + _PLAN_HOLD_PROBE_SECONDS - 1))
+        # The first worker after the interval is the probe. The next waits a full interval.
+        later = now + _PLAN_HOLD_PROBE_SECONDS
+        self.assertEqual(plan_hold_message(cwd, now=later), "")
+        self.assertIn("No worker started", plan_hold_message(cwd, now=later + 1))
+        again = later + _PLAN_HOLD_PROBE_SECONDS
+        self.assertEqual(plan_hold_message(cwd, now=again), "")
+        # A probe that the window refuses again keeps the hold. One that finished clears it.
+        record_plan_window(cwd, {"status": "rejected", "resets_at": int(now) + 3600},
+                           refused=True, succeeded=False, now=again + 2)
+        self.assertIn("No worker started", plan_hold_message(cwd, now=again + 3))
+        record_plan_window(cwd, {"status": "allowed"}, refused=False, succeeded=True, now=again + 4)
+        self.assertEqual(plan_hold_message(cwd, now=again + 5), "")
+
     def test_a_finished_run_clears_the_hold(self) -> None:
         import time
         from puppetmaster.adapters.claude_code import plan_hold_message, record_plan_window
