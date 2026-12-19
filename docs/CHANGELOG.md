@@ -5,7 +5,9 @@
 - On 2026-12-18 at 12:32 PM, a scratch script of an audit reviewer ran the adapter finish step with a fake `rate_limit_event` (`rejected`, reset 1800000000, four weeks ahead). That step wrote a hold for the real sign-in into `~/.puppetmaster/rate_limits.sqlite3`. Each Claude Code worker then failed at once, and no worker could run to clear the hold.
 - A reset more than 8 days ahead starts no hold. The longest Claude plan window is 7 days. A stored hold with such a reset is ignored.
 - While a hold stands, one worker starts each 10 minutes to test it. If it finishes, the hold clears. If the window refuses it, the hold stays. The hold text says so.
-- Scripts that call the adapter finish step must set `PUPPETMASTER_RATE_LIMIT_PATH` to a scratch file, or run with `PUPPETMASTER_RATE_LIMIT_HARVEST=0`.
+- Scripts that call the adapter finish step must set `PUPPETMASTER_RATE_LIMIT_PATH` to a scratch file, or run with `PUPPETMASTER_RATE_LIMIT_HARVEST=0`. hpflow 0.11.2 does this for its workers.
+- The probe claim is a compare-and-set (`RateLimitStore.claim`): two workers that read the same hold at the same moment get one probe.
+- Release audit: two rounds (the change, then the probe claim), 0 confirmed bugs, 1 claim real but not reachable (`claim` with `now` equal to the old time; the only caller claims after 600 s). 0 waived, about $0.36 API-equivalent on the Claude plan.
 
 ## v1.56.1 — 2026-12-18
 
