@@ -414,6 +414,19 @@ class PlanHoldTests(unittest.TestCase):
         record_plan_window(cwd, {"status": "allowed"}, refused=False, succeeded=True, now=again + 4)
         self.assertEqual(plan_hold_message(cwd, now=again + 5), "")
 
+    def test_two_workers_that_read_the_same_hold_get_one_probe(self) -> None:
+        from puppetmaster import rate_limit_state
+        from puppetmaster.adapters.claude_code import _PLAN_HOLD_PROBE_SECONDS, _plan_hold_key, record_plan_window
+        cwd = Path.cwd()
+        now = 1_000_000.0
+        record_plan_window(cwd, {"status": "rejected", "resets_at": int(now) + 3600},
+                           refused=True, succeeded=False, now=now)
+        store = rate_limit_state.get_rate_limit_store()
+        seen = store.get(_plan_hold_key(cwd)).updated_at
+        later = now + _PLAN_HOLD_PROBE_SECONDS
+        self.assertTrue(store.claim(_plan_hold_key(cwd), seen_updated_at=seen, now=later))
+        self.assertFalse(store.claim(_plan_hold_key(cwd), seen_updated_at=seen, now=later))
+
     def test_a_finished_run_clears_the_hold(self) -> None:
         import time
         from puppetmaster.adapters.claude_code import plan_hold_message, record_plan_window

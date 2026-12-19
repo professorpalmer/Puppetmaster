@@ -758,11 +758,10 @@ def plan_hold_message(cwd: "Union[str, Path]", *, now: Optional[float] = None) -
         reset = record.blocking_reset_at(now=clock) if record is not None else None
         if reset is None or reset - clock > _PLAN_HOLD_MAX_AHEAD_SECONDS:
             return ""
-        if clock - record.updated_at >= _PLAN_HOLD_PROBE_SECONDS:
-            # This worker is the probe. Touch the row so the next one waits a full interval.
-            store.upsert(admission_key=key, provider="claude-code", now=clock,
-                         snapshot=RateLimitSnapshot(requests=RateLimitWindow(
-                             kind="requests", limit=None, remaining=0, reset_at=float(reset))))
+        # The first worker after each interval is the probe. Its claim moves the time of the
+        # row, so a worker that read the same row at the same moment stays held.
+        if clock - record.updated_at >= _PLAN_HOLD_PROBE_SECONDS and store.claim(
+                key, seen_updated_at=record.updated_at, now=clock):
             return ""
     except Exception:
         return ""
