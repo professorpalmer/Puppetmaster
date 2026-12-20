@@ -151,6 +151,17 @@ class EvaluationContext:
     turn_is_past: Callable[[str], bool] = lambda _turn: False
 
 
+def command_target(entry: SessionCommandEntry) -> Optional[str]:
+    """The task a command is for, or None for every task of the job."""
+    payload = entry.payload or {}
+    return payload.get("task_id") or entry.mapped_task_id or None
+
+
+def is_record_only(entry: SessionCommandEntry) -> bool:
+    """A record of a broadcast: no task runs it."""
+    return bool((entry.payload or {}).get("record_only"))
+
+
 def evaluate_command(
     entry: SessionCommandEntry,
     cx: EvaluationContext,
@@ -167,6 +178,8 @@ def evaluate_command(
             and other.kind == kind
             and other.status == SessionCommandStatus.PENDING
             and other.issued_at_ms > entry.issued_at_ms
+            and not is_record_only(other)
+            and command_target(other) == command_target(entry)
             for other in cx.entries
         )
         if has_newer:

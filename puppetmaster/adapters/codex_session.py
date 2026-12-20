@@ -133,7 +133,7 @@ def run_codex_session(
             inbox.put((name, None))
     for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
         threading.Thread(target=reader, args=(name, stream), daemon=True).start()
-    next_id = 1; waiting: Dict[int, Tuple[str, Optional[Callable[..., Any]]]] = {}
+    next_id = 1; waiting: Dict[int, Tuple[str, str, Optional[Callable[..., Any]]]] = {}
     result = CodexSessionResult(status="failed", protocol_log_path=str(protocol_log_path) if protocol_log_path else None)
     active_turn: Optional[str] = None; stdout_eof = False; stderr_eof = False; started = False
     deadline = time.monotonic() + max(0.01, timeout)
@@ -149,8 +149,9 @@ def run_codex_session(
         obj["id"] = request_id
         send(obj)
         return request_id
-    def request(method: str, params: Dict[str, Any], tag: str = "", ack: Optional[Callable[..., Any]] = None) -> int:
-        ident = emit({"jsonrpc": "2.0", "method": method, "params": params}); waiting[ident] = (tag, ack); return ident
+    def request(method: str, params: Dict[str, Any], kind: str = "", tag: str = "", ack: Optional[Callable[..., Any]] = None) -> int:
+        # kind is "thread", "turn" or "steer"; a steer tag is the steering id, so it never names a kind.
+        ident = emit({"jsonrpc": "2.0", "method": method, "params": params}); waiting[ident] = (kind, tag, ack); return ident
     def acknowledge(callback: Optional[Callable[..., Any]], msg_id: str, state: str, detail: str) -> None:
         if callback:
             try: callback(msg_id, state, detail)
@@ -172,7 +173,7 @@ def run_codex_session(
                     if isinstance(pending, dict): mid, text, ack = str(pending.get("id")), str(pending.get("text", "")), pending.get("acknowledge")
                     else: mid, text, ack = pending[0], pending[1], pending[2] if len(pending) > 2 else None
                     result.queued_steering.append(str(mid)); acknowledge(ack, str(mid), "queued", "queued for active turn")
-                    request("turn/steer", {"threadId":result.thread_id,"expectedTurnId":active_turn,"input":[{"type":"text","text":str(text)}],"clientUserMessageId":str(mid)}, str(mid), ack)
+                    request("turn/steer", {"threadId":result.thread_id,"expectedTurnId":active_turn,"input":[{"type":"text","text":str(text)}],"clientUserMessageId":str(mid)}, "steer", str(mid), ack)
             if max_output_bytes and output_bytes[0] > max_output_bytes:
                 result.status = "output_limit"; result.error = f"output exceeded {max_output_bytes} bytes"; break
             try: source, line = inbox.get(timeout=min(.05, max(.001, deadline-time.monotonic())))
@@ -200,9 +201,9 @@ def run_codex_session(
                 result.error = "unexpected approval/server request"
                 break
             if "id" in obj:
-                tag, ack = waiting.pop(obj.get("id"), ("", None))
+                kind, tag, ack = waiting.pop(obj.get("id"), ("", "", None))
                 if "error" in obj:
-                    if tag in ("thread", "turn") or not tag:
+                    if kind != "steer":
                         # A failed thread/start or turn/start ends the run with the server's error.
                         result.status = "failed"; result.error = str(obj["error"])[:2000]; break
                     result.rejected_steering.append(tag); acknowledge(ack, tag, "failed", str(obj["error"]))
@@ -210,8 +211,8 @@ def run_codex_session(
                 if obj.get("id") == init:
                     send({"jsonrpc":"2.0", "method":"initialized", "params":{}})  # A notification has no id.
                     thread = request("thread/start", {"model":model,"cwd":str(Path(cwd).resolve()),"sandbox":sandbox,"approvalPolicy":approval_policy,"ephemeral":bool(ephemeral),"config":config or {}})
-                    waiting[thread] = ("thread", None)
-                elif tag == "thread":
+                    waiting[thread] = ("thread", "", None)
+                elif kind == "thread":
                     payload = obj.get("result", {}); result.thread_id = payload.get("thread", {}).get("id") if isinstance(payload, dict) else None
                     result.thread_id = result.thread_id or (payload.get("threadId") if isinstance(payload, dict) else None)
                     if not result.thread_id: result.error = "thread/start response missing thread id"; break
@@ -219,10 +220,10 @@ def run_codex_session(
                     if model: params["model"] = model
                     if effort: params["effort"] = effort
                     request("turn/start", params, "turn"); started = True
-                elif tag == "turn":
+                elif kind == "turn":
                     payload = obj.get("result", {}); result.turn_id = payload.get("turn", {}).get("id") if isinstance(payload, dict) else None
                     result.turn_id = result.turn_id or (payload.get("turnId") if isinstance(payload, dict) else None); active_turn = result.turn_id
-                elif tag:
+                elif kind == "steer":
                     # Do not follow a response turnId: steering is constrained by expectedTurnId.
                     result.accepted_steering.append(tag); acknowledge(ack, tag, "accepted", "server accepted delivery")
                 continue
@@ -242,7 +243,7 @@ def run_codex_session(
             if method in ("turn/failed", "error") and not (isinstance(params, dict) and params.get("willRetry")):
                 result.error = str(params); result.status = "failed"; break
         else: result.status = "timeout"; result.error = "app-server timeout"
-        for tag, ack in list(waiting.values()):
+        for _kind, tag, ack in list(waiting.values()):
             if ack is not None:
                 acknowledge(ack, tag, "unanswered", "no reply before the turn ended")
     except (OSError, ValueError) as exc:

@@ -10,6 +10,7 @@ if _HERMETIC_DIR not in sys.path:
 import hermetic_env  # noqa: F401
 
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -67,6 +68,24 @@ class EvaluateCommandTests(unittest.TestCase):
         )
         self.assertEqual(evaluate_command(older, cx), CommandDisposition.SUPERSEDED)
         self.assertEqual(evaluate_command(newer, cx), CommandDisposition.EXECUTE)
+
+    def test_steer_for_another_task_or_a_broadcast_record_does_not_supersede(self) -> None:
+        older = self._entry(id="cmd_a", issued_at_ms=1000, payload={"text": "x", "task_id": "task_a"})
+        other_task = self._entry(id="cmd_b", issued_at_ms=2000, payload={"text": "x", "task_id": "task_b"})
+        record = self._entry(
+            id="cmd_rec", issued_at_ms=3000, payload={"text": "x", "record_only": True}
+        )
+        same_task = self._entry(id="cmd_a2", issued_at_ms=4000, payload={"text": "y", "task_id": "task_a"})
+        cx = EvaluationContext(
+            is_processed=lambda _cid: False,
+            now_ms=4500,
+            entries=(older, other_task, record),
+        )
+        self.assertEqual(evaluate_command(older, cx), CommandDisposition.EXECUTE)
+        self.assertEqual(evaluate_command(other_task, cx), CommandDisposition.EXECUTE)
+        cx = replace(cx, entries=(older, other_task, record, same_task))
+        self.assertEqual(evaluate_command(older, cx), CommandDisposition.SUPERSEDED)
+        self.assertEqual(evaluate_command(other_task, cx), CommandDisposition.EXECUTE)
 
     def test_interrupt_past_turn_superseded(self) -> None:
         entry = self._entry(

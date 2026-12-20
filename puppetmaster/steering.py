@@ -17,6 +17,8 @@ from puppetmaster.session_commands import (
     SessionCommandEntry,
     SessionCommandKind,
     SessionCommandStatus,
+    command_target,
+    is_record_only,
     ledger_for_store,
 )
 
@@ -347,13 +349,9 @@ def native_steer_items(store: Any, task: Task) -> List[dict]:
 
 
 def _targets_task(entry: SessionCommandEntry, task: Task) -> bool:
-    payload = entry.payload or {}
-    if payload.get("record_only"):
+    if is_record_only(entry):
         return False
-    target = payload.get("task_id") or entry.mapped_task_id
-    if target in (None, "", task.id):
-        return True
-    return False
+    return command_target(entry) in (None, task.id)
 
 
 def _command_text(entry: SessionCommandEntry) -> str:

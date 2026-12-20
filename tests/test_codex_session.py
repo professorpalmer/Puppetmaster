@@ -80,12 +80,12 @@ class CodexSessionTests(unittest.TestCase):
         self.assertEqual(result.accepted_steering, ["mail-1"])
         self.assertTrue(any(x[1] == "accepted" for x in acknowledgements))
 
-    def _one_steer(self, acknowledgements):
+    def _one_steer(self, acknowledgements, steer_id="mail-1"):
         sent = [False]
         def pending():
             if sent[0]: return []
             sent[0] = True
-            return [("mail-1", "final BETA", lambda *args: acknowledgements.append(args))]
+            return [(steer_id, "final BETA", lambda *args: acknowledgements.append(args))]
         return pending
 
     def test_refused_steer_is_acknowledged_failed(self):
@@ -94,6 +94,13 @@ class CodexSessionTests(unittest.TestCase):
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.rejected_steering, ["mail-1"])
         self.assertEqual([x[1] for x in acknowledgements], ["queued", "failed"])
+
+    def test_refused_steer_with_an_internal_tag_as_id_does_not_fail_the_run(self):
+        for steer_id in ("turn", "thread", ""):
+            acknowledgements = []
+            result = self.invoke("steer_error", pending_steering=self._one_steer(acknowledgements, steer_id))
+            self.assertEqual(result.status, "completed", steer_id)
+            self.assertEqual(result.rejected_steering, [steer_id])
 
     def test_steer_with_no_reply_at_turn_end_is_acknowledged_unanswered(self):
         acknowledgements = []

@@ -25,6 +25,7 @@ from puppetmaster.steering import (
     broadcast_steer,
     drain_pending,
     enqueue_steer,
+    native_steer_items,
     spawn_successors_for_job,
 )
 
@@ -145,6 +146,22 @@ class SteeringRuntimeTests(unittest.TestCase):
                 if not item.get("payload", {}).get("record_only")
             ]
             self.assertEqual(targets, [live.id])
+
+    def test_broadcast_reaches_each_live_task(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            job = store.create_job("fanout")
+            tasks = [
+                Task(job_id=job.id, role=role, instruction=role, status=TaskStatus.RUNNING)
+                for role in ("a", "b")
+            ]
+            for task in tasks:
+                store.save_task(task)
+            broadcast_steer(store, job.id, "stop and summarize")
+            first = native_steer_items(store, tasks[0])
+            self.assertEqual([item["text"] for item in first], ["stop and summarize"])
+            texts = drain_pending(store, tasks[1], boundary=BOUNDARY_PRE_DISPATCH)
+            self.assertEqual(texts, ["stop and summarize"])
 
     def test_interrupt_requests_cancel(self) -> None:
         with TemporaryDirectory() as tmp:
