@@ -178,6 +178,7 @@ def evaluate_command(
             and other.kind == kind
             and other.status == SessionCommandStatus.PENDING
             and other.issued_at_ms > entry.issued_at_ms
+            and cx.now_ms < other.effective_expiry_ms()
             and not is_record_only(other)
             and command_target(other) == command_target(entry)
             for other in cx.entries

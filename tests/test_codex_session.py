@@ -102,6 +102,30 @@ class CodexSessionTests(unittest.TestCase):
             self.assertEqual(result.status, "completed", steer_id)
             self.assertEqual(result.rejected_steering, [steer_id])
 
+    def test_native_steer_outcome_reaches_the_ledger(self):
+        from puppetmaster.models import Task, TaskStatus
+        from puppetmaster.session_commands import SessionCommandStatus, ledger_for_store
+        from puppetmaster.sqlite_store import SQLiteSwarmStore
+        from puppetmaster.steering import STATUS_QUEUED_FOR_SUCCESSOR, enqueue_steer, native_steer_items
+
+        cases = (
+            ("normal", SessionCommandStatus.APPLIED, "accepted_native"),
+            ("steer_error", SessionCommandStatus.PENDING, STATUS_QUEUED_FOR_SUCCESSOR),
+            ("steer_silent", SessionCommandStatus.PENDING, STATUS_QUEUED_FOR_SUCCESSOR),
+        )
+        for mode, status, resolution in cases:
+            with tempfile.TemporaryDirectory() as root:
+                store = SQLiteSwarmStore(Path(root) / ".puppetmaster")
+                store.init()
+                job = store.create_job("native steer")
+                task = Task(job_id=job.id, role="implement", instruction="x", adapter="codex", status=TaskStatus.RUNNING)
+                store.save_task(task)
+                enqueue_steer(store, job.id, "final BETA", task_id=task.id)
+                result = self.invoke(mode, pending_steering=lambda: native_steer_items(store, task))
+                self.assertEqual(result.status, "completed", mode)
+                entry = ledger_for_store(store, job.id).list_entries()[0]
+                self.assertEqual((entry.status, entry.resolution), (status, resolution), mode)
+
     def test_steer_with_no_reply_at_turn_end_is_acknowledged_unanswered(self):
         acknowledgements = []
         result = self.invoke("steer_silent", pending_steering=self._one_steer(acknowledgements))

@@ -92,7 +92,7 @@ def run_codex_session(
 
     ``pending_steering`` yields ``(id, text, acknowledge)`` tuples or mappings
     with those names.  ``acknowledge`` receives ``(id, state, details)`` where
-    state is queued, accepted, or failed.  A response to ``turn/steer`` means
+    state is queued, accepted, failed, or unanswered.  A response to ``turn/steer`` means
     delivery acceptance only; it never claims that the model applied text.
 
     The app-server runs as an owned process (see ``win_process.popen_owned``),
@@ -154,8 +154,7 @@ def run_codex_session(
         ident = emit({"jsonrpc": "2.0", "method": method, "params": params}); waiting[ident] = (kind, tag, ack); return ident
     def acknowledge(callback: Optional[Callable[..., Any]], msg_id: str, state: str, detail: str) -> None:
         if callback:
-            try: callback(msg_id, state, detail)
-            except TypeError: callback(state, detail)
+            callback(msg_id, state, detail)
     def deny_server_request(obj: Dict[str, Any]) -> None:
         ident = obj.get("id")
         if ident is not None:

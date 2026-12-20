@@ -342,7 +342,7 @@ def native_steer_items(store: Any, task: Task) -> List[dict]:
             {
                 "id": entry.id,
                 "text": text,
-                "acknowledge": lambda state, detail="", _id=entry.id: _ack(_id, state, detail),
+                "acknowledge": lambda _msg_id, state, detail="", _id=entry.id: _ack(_id, state, detail),
             }
         )
     return items

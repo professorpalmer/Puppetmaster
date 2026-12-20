@@ -87,6 +87,16 @@ class EvaluateCommandTests(unittest.TestCase):
         self.assertEqual(evaluate_command(older, cx), CommandDisposition.SUPERSEDED)
         self.assertEqual(evaluate_command(other_task, cx), CommandDisposition.EXECUTE)
 
+    def test_expired_newer_steer_does_not_supersede(self) -> None:
+        older = self._entry(id="cmd_old", issued_at_ms=1000)
+        newer = self._entry(id="cmd_new", issued_at_ms=2000, expires_at_ms=2100)
+        cx = EvaluationContext(
+            is_processed=lambda _cid: False,
+            now_ms=2500,
+            entries=(older, newer),
+        )
+        self.assertEqual(evaluate_command(older, cx), CommandDisposition.EXECUTE)
+
     def test_interrupt_past_turn_superseded(self) -> None:
         entry = self._entry(
             id="cmd_int",

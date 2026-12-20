@@ -105,8 +105,8 @@ class SteeringRuntimeTests(unittest.TestCase):
                 enqueue_steer(store, job.id, "also add a test", task_id=task.id)
                 items = native_steer_items(store, task)
                 self.assertEqual([item["text"] for item in items], ["also add a test"])
-                items[0]["acknowledge"]("queued", "queued for active turn")
-                items[0]["acknowledge"](state, "expectedTurnId mismatch")
+                items[0]["acknowledge"](items[0]["id"], "queued", "queued for active turn")
+                items[0]["acknowledge"](items[0]["id"], state, "expectedTurnId mismatch")
                 # The worker ends; the post-output drain must not apply it twice.
                 task = replace(task, status=TaskStatus.COMPLETE)
                 store.save_task(task)
