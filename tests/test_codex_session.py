@@ -33,11 +33,13 @@ for raw in sys.stdin:
   if mode == "stderr": sys.stderr.write("x"*200000);sys.stderr.flush()
   if mode == "timeout": time.sleep(30)
   if mode == "error": send({"jsonrpc":"2.0","method":"turn/failed","params":{"message":"bad"}}); continue
-  if mode == "normal":
+  if mode in ("normal", "steer_error", "steer_silent"):
    threading.Thread(target=finish_later, daemon=True).start()
    continue
   finish("ALPHA")
  elif m == "turn/steer":
+  if mode == "steer_error": send({"jsonrpc":"2.0","id":i,"error":{"code":-32600,"message":"expectedTurnId mismatch"}}); continue
+  if mode == "steer_silent": continue
   beta[0]=True
   send({"jsonrpc":"2.0","id":i,"result":{"turnId":"one"}})
  elif m == "turn/interrupt": send({"jsonrpc":"2.0","id":i,"result":{}})
@@ -77,6 +79,28 @@ class CodexSessionTests(unittest.TestCase):
         self.assertEqual(result.messages, ["BETA"])
         self.assertEqual(result.accepted_steering, ["mail-1"])
         self.assertTrue(any(x[1] == "accepted" for x in acknowledgements))
+
+    def _one_steer(self, acknowledgements):
+        sent = [False]
+        def pending():
+            if sent[0]: return []
+            sent[0] = True
+            return [("mail-1", "final BETA", lambda *args: acknowledgements.append(args))]
+        return pending
+
+    def test_refused_steer_is_acknowledged_failed(self):
+        acknowledgements = []
+        result = self.invoke("steer_error", pending_steering=self._one_steer(acknowledgements))
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.rejected_steering, ["mail-1"])
+        self.assertEqual([x[1] for x in acknowledgements], ["queued", "failed"])
+
+    def test_steer_with_no_reply_at_turn_end_is_acknowledged_unanswered(self):
+        acknowledgements = []
+        result = self.invoke("steer_silent", pending_steering=self._one_steer(acknowledgements))
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.messages, ["ALPHA"])
+        self.assertEqual([x[1] for x in acknowledgements], ["queued", "unanswered"])
 
     def test_error_malformed_timeout_and_cancellation_cleanup(self):
         self.assertEqual(self.invoke("error").status, "failed")

@@ -242,6 +242,9 @@ def run_codex_session(
             if method in ("turn/failed", "error") and not (isinstance(params, dict) and params.get("willRetry")):
                 result.error = str(params); result.status = "failed"; break
         else: result.status = "timeout"; result.error = "app-server timeout"
+        for tag, ack in list(waiting.values()):
+            if ack is not None:
+                acknowledge(ack, tag, "unanswered", "no reply before the turn ended")
     except (OSError, ValueError) as exc:
         result.status = "failed"; result.error = str(exc)
     finally:

@@ -1,3 +1,7 @@
+## Unreleased
+
+- A native Codex steer (`native_steer`) that the app-server refuses, or that has no reply when the turn ends, goes to a successor task with the steer text, and the event `steer.queued_for_successor` names the cause (`native`: `failed` or `unanswered`). Before, the ledger marked the steer processed before it was sent, and only an accepted reply wrote an outcome, so such a steer was lost with no event. Live on Codex CLI 0.160.0: a steer sent after the final message was still accepted in 3 of 3 runs, so the window is small. Idea from omnigent-ai/omnigent (accepted, refused and ambiguous delivery of a live message), Apache-2.0; code ours.
+
 ## v1.56.2 — 2026-12-19
 
 **The Claude plan hold cannot lock all Claude workers with a bad reset time.**

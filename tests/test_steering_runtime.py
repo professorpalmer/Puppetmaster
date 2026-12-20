@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -83,6 +84,41 @@ class SteeringRuntimeTests(unittest.TestCase):
             self.assertTrue(children[0].payload["steering_successor"])
             self.assertIn("one more file", children[0].instruction)
             self.assertIn(task.id, children[0].depends_on)
+
+    def test_refused_or_unanswered_native_steer_reaches_a_successor(self) -> None:
+        from puppetmaster.session_commands import ledger_for_store
+        from puppetmaster.steering import native_steer_items
+
+        for state in ("failed", "unanswered"):
+            with TemporaryDirectory() as tmp:
+                store = self._store(tmp)
+                job = store.create_job("native steer")
+                task = Task(
+                    job_id=job.id,
+                    role="implement",
+                    instruction="build it",
+                    adapter="codex",
+                    status=TaskStatus.RUNNING,
+                )
+                store.save_task(task)
+                enqueue_steer(store, job.id, "also add a test", task_id=task.id)
+                items = native_steer_items(store, task)
+                self.assertEqual([item["text"] for item in items], ["also add a test"])
+                items[0]["acknowledge"]("queued", "queued for active turn")
+                items[0]["acknowledge"](state, "expectedTurnId mismatch")
+                # The worker ends; the post-output drain must not apply it twice.
+                task = replace(task, status=TaskStatus.COMPLETE)
+                store.save_task(task)
+                self.assertEqual(drain_pending(store, task, boundary=BOUNDARY_POST_OUTPUT), [])
+                entry = ledger_for_store(store, job.id).list_entries()[0]
+                self.assertEqual(entry.status, SessionCommandStatus.PENDING)
+                self.assertEqual(entry.resolution, STATUS_QUEUED_FOR_SUCCESSOR)
+                spawned = spawn_successors_for_job(store, job.id)
+                self.assertEqual(len(spawned), 1, state)
+                self.assertIn("also add a test", spawned[0].instruction)
+                self.assertEqual(spawn_successors_for_job(store, job.id), [])
+                names = [event.get("event") for event in store.read_events(job.id)]
+                self.assertIn("steer.queued_for_successor", names)
 
     def test_broadcast_fans_out_live_tasks_only(self) -> None:
         with TemporaryDirectory() as tmp:

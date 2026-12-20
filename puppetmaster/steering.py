@@ -308,6 +308,22 @@ def native_steer_items(store: Any, task: Task) -> List[dict]:
                 "steer.accepted_native",
                 {"command_id": command_id, "task_id": task.id, "detail": detail},
             )
+        elif state in ("failed", "unanswered"):
+            # The id is already processed, so no drain sees it again. A steer
+            # that the server refused, or that had no reply when the turn
+            # ended, goes to a successor like a steer that came after the output.
+            ledger.rewrite_status(
+                command_id,
+                SessionCommandStatus.PENDING,
+                resolution=STATUS_QUEUED_FOR_SUCCESSOR,
+                mapped_task_id=task.id,
+            )
+            _emit(
+                store,
+                task.job_id,
+                "steer.queued_for_successor",
+                {"command_id": command_id, "task_id": task.id, "native": state, "detail": detail},
+            )
 
     for entry, disposition in ledger.evaluate_pending():
         if disposition != CommandDisposition.EXECUTE:
