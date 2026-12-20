@@ -105,6 +105,22 @@ def broadcast_steer(
     return entries
 
 
+def _settle(
+    store: Any,
+    ledger: JobCommandLedger,
+    task: Task,
+    entry: SessionCommandEntry,
+    disposition: CommandDisposition,
+) -> None:
+    ledger.apply_disposition(entry, disposition)
+    _emit(
+        store,
+        task.job_id,
+        "steer.%s" % disposition.value,
+        {"command_id": entry.id, "task_id": task.id, "delivery": disposition.value},
+    )
+
+
 def drain_pending(
     store: Any,
     task: Task,
@@ -124,13 +140,7 @@ def drain_pending(
         if not _targets_task(entry, task):
             continue
         if disposition != CommandDisposition.EXECUTE:
-            ledger.apply_disposition(entry, disposition)
-            _emit(
-                store,
-                task.job_id,
-                "steer.%s" % disposition.value,
-                {"command_id": entry.id, "task_id": task.id, "delivery": disposition.value},
-            )
+            _settle(store, ledger, task, entry, disposition)
             continue
         if entry.kind == SessionCommandKind.INTERRUPT:
             ledger.apply_disposition(entry, disposition)
@@ -328,11 +338,13 @@ def native_steer_items(store: Any, task: Task) -> List[dict]:
             )
 
     for entry, disposition in ledger.evaluate_pending():
+        if not _targets_task(entry, task) or entry.kind != SessionCommandKind.STEER:
+            continue
+        if disposition in (CommandDisposition.SUPERSEDED, CommandDisposition.EXPIRED):
+            # Record it now: once the newer steer is applied, nothing supersedes it any more.
+            _settle(store, ledger, task, entry, disposition)
+            continue
         if disposition != CommandDisposition.EXECUTE:
-            continue
-        if not _targets_task(entry, task):
-            continue
-        if entry.kind != SessionCommandKind.STEER:
             continue
         text = _command_text(entry)
         if not text:

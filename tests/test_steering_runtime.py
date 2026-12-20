@@ -147,6 +147,23 @@ class SteeringRuntimeTests(unittest.TestCase):
             ]
             self.assertEqual(targets, [live.id])
 
+    def test_native_steer_settles_a_superseded_steer(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            job = store.create_job("native supersede")
+            task = Task(job_id=job.id, role="a", instruction="a", adapter="codex", status=TaskStatus.RUNNING)
+            store.save_task(task)
+            enqueue_steer(store, job.id, "old", task_id=task.id)
+            enqueue_steer(store, job.id, "new", task_id=task.id)
+            first = native_steer_items(store, task)
+            self.assertEqual([item["text"] for item in first], ["new"])
+            first[0]["acknowledge"](first[0]["id"], "accepted", "")
+            self.assertEqual(native_steer_items(store, task), [])
+            from puppetmaster.session_commands import ledger_for_store
+
+            statuses = [entry.status for entry in ledger_for_store(store, job.id).list_entries()]
+            self.assertEqual(statuses, [SessionCommandStatus.SUPERSEDED, SessionCommandStatus.APPLIED])
+
     def test_broadcast_reaches_each_live_task(self) -> None:
         with TemporaryDirectory() as tmp:
             store = self._store(tmp)
