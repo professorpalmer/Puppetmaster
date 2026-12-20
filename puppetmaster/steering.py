@@ -17,6 +17,8 @@ from puppetmaster.session_commands import (
     SessionCommandEntry,
     SessionCommandKind,
     SessionCommandStatus,
+    command_target,
+    is_record_only,
     ledger_for_store,
 )
 
@@ -103,6 +105,24 @@ def broadcast_steer(
     return entries
 
 
+def _settle(
+    store: Any,
+    ledger: JobCommandLedger,
+    task: Task,
+    entry: SessionCommandEntry,
+    disposition: CommandDisposition,
+) -> None:
+    if disposition == CommandDisposition.SKIP:
+        return  # Already processed and in flight: nothing to record.
+    ledger.apply_disposition(entry, disposition)
+    _emit(
+        store,
+        task.job_id,
+        "steer.%s" % disposition.value,
+        {"command_id": entry.id, "task_id": task.id, "delivery": disposition.value},
+    )
+
+
 def drain_pending(
     store: Any,
     task: Task,
@@ -122,13 +142,7 @@ def drain_pending(
         if not _targets_task(entry, task):
             continue
         if disposition != CommandDisposition.EXECUTE:
-            ledger.apply_disposition(entry, disposition)
-            _emit(
-                store,
-                task.job_id,
-                "steer.%s" % disposition.value,
-                {"command_id": entry.id, "task_id": task.id, "delivery": disposition.value},
-            )
+            _settle(store, ledger, task, entry, disposition)
             continue
         if entry.kind == SessionCommandKind.INTERRUPT:
             ledger.apply_disposition(entry, disposition)
@@ -144,10 +158,12 @@ def drain_pending(
             )
             continue
         if boundary == BOUNDARY_POST_OUTPUT:
+            # The task id names the successor's parent, also for a job-wide steer.
             ledger.rewrite_status(
                 entry.id,
                 SessionCommandStatus.PENDING,
                 resolution=STATUS_QUEUED_FOR_SUCCESSOR,
+                mapped_task_id=task.id,
             )
             _emit(
                 store,
@@ -308,13 +324,31 @@ def native_steer_items(store: Any, task: Task) -> List[dict]:
                 "steer.accepted_native",
                 {"command_id": command_id, "task_id": task.id, "detail": detail},
             )
+        elif state in ("failed", "unanswered"):
+            # The id is already processed, so no drain sees it again. A steer
+            # that the server refused, or that had no reply when the turn
+            # ended, goes to a successor like a steer that came after the output.
+            ledger.rewrite_status(
+                command_id,
+                SessionCommandStatus.PENDING,
+                resolution=STATUS_QUEUED_FOR_SUCCESSOR,
+                mapped_task_id=task.id,
+            )
+            _emit(
+                store,
+                task.job_id,
+                "steer.queued_for_successor",
+                {"command_id": command_id, "task_id": task.id, "native": state, "detail": detail},
+            )
 
     for entry, disposition in ledger.evaluate_pending():
+        if not _targets_task(entry, task) or entry.kind != SessionCommandKind.STEER:
+            continue
+        if disposition in (CommandDisposition.SUPERSEDED, CommandDisposition.EXPIRED):
+            # Record it now: once the newer steer is applied, nothing supersedes it any more.
+            _settle(store, ledger, task, entry, disposition)
+            continue
         if disposition != CommandDisposition.EXECUTE:
-            continue
-        if not _targets_task(entry, task):
-            continue
-        if entry.kind != SessionCommandKind.STEER:
             continue
         text = _command_text(entry)
         if not text:
@@ -324,20 +358,16 @@ def native_steer_items(store: Any, task: Task) -> List[dict]:
             {
                 "id": entry.id,
                 "text": text,
-                "acknowledge": lambda state, detail="", _id=entry.id: _ack(_id, state, detail),
+                "acknowledge": lambda _msg_id, state, detail="", _id=entry.id: _ack(_id, state, detail),
             }
         )
     return items
 
 
 def _targets_task(entry: SessionCommandEntry, task: Task) -> bool:
-    payload = entry.payload or {}
-    if payload.get("record_only"):
+    if is_record_only(entry):
         return False
-    target = payload.get("task_id") or entry.mapped_task_id
-    if target in (None, "", task.id):
-        return True
-    return False
+    return command_target(entry) in (None, task.id)
 
 
 def _command_text(entry: SessionCommandEntry) -> str:

@@ -1,3 +1,14 @@
+## v1.56.3 — 2026-12-20
+
+**A steer reaches the task it is for, also when a native Codex steer is refused, unanswered, or sent to many tasks.**
+
+- The native Codex steer outcome reaches the steering ledger. `codex_session` calls the acknowledge callback as `(id, state, detail)`, but the callback from `native_steer_items` took `(state, detail)`, so the state arrived in the wrong slot and no accepted, refused or unanswered outcome was ever written: an accepted steer stayed PENDING with no `steer.accepted_native` event. One callback shape now, and the `TypeError` fallback is gone. Live on Codex CLI 0.160.0: the ledger row is `applied` / `accepted_native`. Found by the release audit.
+- A native Codex steer (`native_steer`) that the app-server refuses, or that has no reply when the turn ends, goes to a successor task with the steer text, and the event `steer.queued_for_successor` names the cause (`native`: `failed` or `unanswered`). Before, the ledger marked the steer processed before it was sent, and only an accepted reply wrote an outcome, so such a steer was lost with no event. Live on Codex CLI 0.160.0: a steer sent after the final message was still accepted in 3 of 3 runs, so the window is small. Idea from omnigent-ai/omnigent (accepted, refused and ambiguous delivery of a live message), Apache-2.0; code ours.
+- A steer replaces only an older steer for the same task. Before, any newer pending steer in the job replaced each older one, so `puppetmaster broadcast` with two or more live tasks delivered the message to one task at most, and the record-only broadcast entry then replaced that one too (all adapters). An interrupt follows the same rule, and an expired command replaces nothing. The native Codex path records a replaced steer as superseded; before, it left the row pending, and after the newer steer was applied the older text was sent too. Found by the release audit; older than the change.
+- A job-wide steer (no task id) that comes after a task's output now reaches a successor task. Before, it got no parent task, so no successor started and the steer was lost. A drain no longer writes a `steer.skip` event for a steer that is already in flight. Found by the release audit; older than the change.
+- The Codex app-server session tells a steer reply from a `thread/start` or `turn/start` reply by the request kind, not by the steering id. Before, a refused steer whose id was `turn`, `thread` or empty failed the whole run. Generated ids never take those values; found by the release audit.
+- Release audit: five rounds (the change, then each fix) with 1, 1, 1, 2 and 0 confirmed bugs, all closed, 0 waived, about $5.58 API-equivalent on the Claude plan. Two claims were real but not reachable: a newer expired steer replaced an older one (closed), and `drain_pending` would read a `respond_input` entry with text as a steer (no caller writes one).
+
 ## v1.56.2 — 2026-12-19
 
 **The Claude plan hold cannot lock all Claude workers with a bad reset time.**
@@ -5,7 +16,9 @@
 - On 2026-12-18 at 12:32 PM, a scratch script of an audit reviewer ran the adapter finish step with a fake `rate_limit_event` (`rejected`, reset 1800000000, four weeks ahead). That step wrote a hold for the real sign-in into `~/.puppetmaster/rate_limits.sqlite3`. Each Claude Code worker then failed at once, and no worker could run to clear the hold.
 - A reset more than 8 days ahead starts no hold. The longest Claude plan window is 7 days. A stored hold with such a reset is ignored.
 - While a hold stands, one worker starts each 10 minutes to test it. If it finishes, the hold clears. If the window refuses it, the hold stays. The hold text says so.
-- Scripts that call the adapter finish step must set `PUPPETMASTER_RATE_LIMIT_PATH` to a scratch file, or run with `PUPPETMASTER_RATE_LIMIT_HARVEST=0`.
+- Scripts that call the adapter finish step must set `PUPPETMASTER_RATE_LIMIT_PATH` to a scratch file, or run with `PUPPETMASTER_RATE_LIMIT_HARVEST=0`. hpflow 0.11.2 does this for its workers.
+- The probe claim is a compare-and-set (`RateLimitStore.claim`): two workers that read the same hold at the same moment get one probe.
+- Release audit: two rounds (the change, then the probe claim), 0 confirmed bugs, 1 claim real but not reachable (`claim` with `now` equal to the old time; the only caller claims after 600 s). 0 waived, about $0.36 API-equivalent on the Claude plan.
 
 ## v1.56.1 — 2026-12-18
 

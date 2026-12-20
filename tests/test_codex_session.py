@@ -33,11 +33,13 @@ for raw in sys.stdin:
   if mode == "stderr": sys.stderr.write("x"*200000);sys.stderr.flush()
   if mode == "timeout": time.sleep(30)
   if mode == "error": send({"jsonrpc":"2.0","method":"turn/failed","params":{"message":"bad"}}); continue
-  if mode == "normal":
+  if mode in ("normal", "steer_error", "steer_silent"):
    threading.Thread(target=finish_later, daemon=True).start()
    continue
   finish("ALPHA")
  elif m == "turn/steer":
+  if mode == "steer_error": send({"jsonrpc":"2.0","id":i,"error":{"code":-32600,"message":"expectedTurnId mismatch"}}); continue
+  if mode == "steer_silent": continue
   beta[0]=True
   send({"jsonrpc":"2.0","id":i,"result":{"turnId":"one"}})
  elif m == "turn/interrupt": send({"jsonrpc":"2.0","id":i,"result":{}})
@@ -77,6 +79,59 @@ class CodexSessionTests(unittest.TestCase):
         self.assertEqual(result.messages, ["BETA"])
         self.assertEqual(result.accepted_steering, ["mail-1"])
         self.assertTrue(any(x[1] == "accepted" for x in acknowledgements))
+
+    def _one_steer(self, acknowledgements, steer_id="mail-1"):
+        sent = [False]
+        def pending():
+            if sent[0]: return []
+            sent[0] = True
+            return [(steer_id, "final BETA", lambda *args: acknowledgements.append(args))]
+        return pending
+
+    def test_refused_steer_is_acknowledged_failed(self):
+        acknowledgements = []
+        result = self.invoke("steer_error", pending_steering=self._one_steer(acknowledgements))
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.rejected_steering, ["mail-1"])
+        self.assertEqual([x[1] for x in acknowledgements], ["queued", "failed"])
+
+    def test_refused_steer_with_an_internal_tag_as_id_does_not_fail_the_run(self):
+        for steer_id in ("turn", "thread", ""):
+            acknowledgements = []
+            result = self.invoke("steer_error", pending_steering=self._one_steer(acknowledgements, steer_id))
+            self.assertEqual(result.status, "completed", steer_id)
+            self.assertEqual(result.rejected_steering, [steer_id])
+
+    def test_native_steer_outcome_reaches_the_ledger(self):
+        from puppetmaster.models import Task, TaskStatus
+        from puppetmaster.session_commands import SessionCommandStatus, ledger_for_store
+        from puppetmaster.sqlite_store import SQLiteSwarmStore
+        from puppetmaster.steering import STATUS_QUEUED_FOR_SUCCESSOR, enqueue_steer, native_steer_items
+
+        cases = (
+            ("normal", SessionCommandStatus.APPLIED, "accepted_native"),
+            ("steer_error", SessionCommandStatus.PENDING, STATUS_QUEUED_FOR_SUCCESSOR),
+            ("steer_silent", SessionCommandStatus.PENDING, STATUS_QUEUED_FOR_SUCCESSOR),
+        )
+        for mode, status, resolution in cases:
+            with tempfile.TemporaryDirectory() as root:
+                store = SQLiteSwarmStore(Path(root) / ".puppetmaster")
+                store.init()
+                job = store.create_job("native steer")
+                task = Task(job_id=job.id, role="implement", instruction="x", adapter="codex", status=TaskStatus.RUNNING)
+                store.save_task(task)
+                enqueue_steer(store, job.id, "final BETA", task_id=task.id)
+                result = self.invoke(mode, pending_steering=lambda: native_steer_items(store, task))
+                self.assertEqual(result.status, "completed", mode)
+                entry = ledger_for_store(store, job.id).list_entries()[0]
+                self.assertEqual((entry.status, entry.resolution), (status, resolution), mode)
+
+    def test_steer_with_no_reply_at_turn_end_is_acknowledged_unanswered(self):
+        acknowledgements = []
+        result = self.invoke("steer_silent", pending_steering=self._one_steer(acknowledgements))
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.messages, ["ALPHA"])
+        self.assertEqual([x[1] for x in acknowledgements], ["queued", "unanswered"])
 
     def test_error_malformed_timeout_and_cancellation_cleanup(self):
         self.assertEqual(self.invoke("error").status, "failed")

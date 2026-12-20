@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -24,6 +25,7 @@ from puppetmaster.steering import (
     broadcast_steer,
     drain_pending,
     enqueue_steer,
+    native_steer_items,
     spawn_successors_for_job,
 )
 
@@ -84,6 +86,41 @@ class SteeringRuntimeTests(unittest.TestCase):
             self.assertIn("one more file", children[0].instruction)
             self.assertIn(task.id, children[0].depends_on)
 
+    def test_refused_or_unanswered_native_steer_reaches_a_successor(self) -> None:
+        from puppetmaster.session_commands import ledger_for_store
+        from puppetmaster.steering import native_steer_items
+
+        for state in ("failed", "unanswered"):
+            with TemporaryDirectory() as tmp:
+                store = self._store(tmp)
+                job = store.create_job("native steer")
+                task = Task(
+                    job_id=job.id,
+                    role="implement",
+                    instruction="build it",
+                    adapter="codex",
+                    status=TaskStatus.RUNNING,
+                )
+                store.save_task(task)
+                enqueue_steer(store, job.id, "also add a test", task_id=task.id)
+                items = native_steer_items(store, task)
+                self.assertEqual([item["text"] for item in items], ["also add a test"])
+                items[0]["acknowledge"](items[0]["id"], "queued", "queued for active turn")
+                items[0]["acknowledge"](items[0]["id"], state, "expectedTurnId mismatch")
+                # The worker ends; the post-output drain must not apply it twice.
+                task = replace(task, status=TaskStatus.COMPLETE)
+                store.save_task(task)
+                self.assertEqual(drain_pending(store, task, boundary=BOUNDARY_POST_OUTPUT), [])
+                entry = ledger_for_store(store, job.id).list_entries()[0]
+                self.assertEqual(entry.status, SessionCommandStatus.PENDING)
+                self.assertEqual(entry.resolution, STATUS_QUEUED_FOR_SUCCESSOR)
+                spawned = spawn_successors_for_job(store, job.id)
+                self.assertEqual(len(spawned), 1, state)
+                self.assertIn("also add a test", spawned[0].instruction)
+                self.assertEqual(spawn_successors_for_job(store, job.id), [])
+                names = [event.get("event") for event in store.read_events(job.id)]
+                self.assertIn("steer.queued_for_successor", names)
+
     def test_broadcast_fans_out_live_tasks_only(self) -> None:
         with TemporaryDirectory() as tmp:
             store = self._store(tmp)
@@ -109,6 +146,63 @@ class SteeringRuntimeTests(unittest.TestCase):
                 if not item.get("payload", {}).get("record_only")
             ]
             self.assertEqual(targets, [live.id])
+
+    def test_job_wide_steer_after_output_reaches_a_successor(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            job = store.create_job("job-wide late steer")
+            task = Task(job_id=job.id, role="a", instruction="a", status=TaskStatus.COMPLETE)
+            store.save_task(task)
+            enqueue_steer(store, job.id, "also check the docs")
+            self.assertEqual(drain_pending(store, task, boundary=BOUNDARY_POST_OUTPUT), [])
+            spawned = spawn_successors_for_job(store, job.id)
+            self.assertEqual(len(spawned), 1)
+            self.assertIn("also check the docs", spawned[0].instruction)
+
+    def test_in_flight_steer_writes_no_skip_receipt(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            job = store.create_job("in flight")
+            task = Task(job_id=job.id, role="a", instruction="a", adapter="codex", status=TaskStatus.RUNNING)
+            store.save_task(task)
+            enqueue_steer(store, job.id, "x", task_id=task.id)
+            self.assertEqual(len(native_steer_items(store, task)), 1)
+            drain_pending(store, task, boundary=BOUNDARY_PRE_DISPATCH)
+            names = [event.get("event") for event in store.read_events(job.id)]
+            self.assertNotIn("steer.skip", names)
+
+    def test_native_steer_settles_a_superseded_steer(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            job = store.create_job("native supersede")
+            task = Task(job_id=job.id, role="a", instruction="a", adapter="codex", status=TaskStatus.RUNNING)
+            store.save_task(task)
+            enqueue_steer(store, job.id, "old", task_id=task.id)
+            enqueue_steer(store, job.id, "new", task_id=task.id)
+            first = native_steer_items(store, task)
+            self.assertEqual([item["text"] for item in first], ["new"])
+            first[0]["acknowledge"](first[0]["id"], "accepted", "")
+            self.assertEqual(native_steer_items(store, task), [])
+            from puppetmaster.session_commands import ledger_for_store
+
+            statuses = [entry.status for entry in ledger_for_store(store, job.id).list_entries()]
+            self.assertEqual(statuses, [SessionCommandStatus.SUPERSEDED, SessionCommandStatus.APPLIED])
+
+    def test_broadcast_reaches_each_live_task(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            job = store.create_job("fanout")
+            tasks = [
+                Task(job_id=job.id, role=role, instruction=role, status=TaskStatus.RUNNING)
+                for role in ("a", "b")
+            ]
+            for task in tasks:
+                store.save_task(task)
+            broadcast_steer(store, job.id, "stop and summarize")
+            first = native_steer_items(store, tasks[0])
+            self.assertEqual([item["text"] for item in first], ["stop and summarize"])
+            texts = drain_pending(store, tasks[1], boundary=BOUNDARY_PRE_DISPATCH)
+            self.assertEqual(texts, ["stop and summarize"])
 
     def test_interrupt_requests_cancel(self) -> None:
         with TemporaryDirectory() as tmp:
