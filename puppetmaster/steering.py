@@ -112,6 +112,8 @@ def _settle(
     entry: SessionCommandEntry,
     disposition: CommandDisposition,
 ) -> None:
+    if disposition == CommandDisposition.SKIP:
+        return  # Already processed and in flight: nothing to record.
     ledger.apply_disposition(entry, disposition)
     _emit(
         store,
@@ -156,10 +158,12 @@ def drain_pending(
             )
             continue
         if boundary == BOUNDARY_POST_OUTPUT:
+            # The task id names the successor's parent, also for a job-wide steer.
             ledger.rewrite_status(
                 entry.id,
                 SessionCommandStatus.PENDING,
                 resolution=STATUS_QUEUED_FOR_SUCCESSOR,
+                mapped_task_id=task.id,
             )
             _emit(
                 store,

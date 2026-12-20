@@ -147,6 +147,30 @@ class SteeringRuntimeTests(unittest.TestCase):
             ]
             self.assertEqual(targets, [live.id])
 
+    def test_job_wide_steer_after_output_reaches_a_successor(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            job = store.create_job("job-wide late steer")
+            task = Task(job_id=job.id, role="a", instruction="a", status=TaskStatus.COMPLETE)
+            store.save_task(task)
+            enqueue_steer(store, job.id, "also check the docs")
+            self.assertEqual(drain_pending(store, task, boundary=BOUNDARY_POST_OUTPUT), [])
+            spawned = spawn_successors_for_job(store, job.id)
+            self.assertEqual(len(spawned), 1)
+            self.assertIn("also check the docs", spawned[0].instruction)
+
+    def test_in_flight_steer_writes_no_skip_receipt(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            job = store.create_job("in flight")
+            task = Task(job_id=job.id, role="a", instruction="a", adapter="codex", status=TaskStatus.RUNNING)
+            store.save_task(task)
+            enqueue_steer(store, job.id, "x", task_id=task.id)
+            self.assertEqual(len(native_steer_items(store, task)), 1)
+            drain_pending(store, task, boundary=BOUNDARY_PRE_DISPATCH)
+            names = [event.get("event") for event in store.read_events(job.id)]
+            self.assertNotIn("steer.skip", names)
+
     def test_native_steer_settles_a_superseded_steer(self) -> None:
         with TemporaryDirectory() as tmp:
             store = self._store(tmp)
