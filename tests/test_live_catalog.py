@@ -268,7 +268,8 @@ class NewFamilyTests(unittest.TestCase):
         catalog.vendors["google"]["gemini-4-hydrogen"] = LiveModel(
             name="gemini-4-hydrogen", output_per_mtok_usd=1.0, release_date="2026-11-12")
         catalog.vendors["google"]["gemini-helium"] = LiveModel(
-            name="gemini-helium", output_per_mtok_usd=1.0, release_date="2026-12-18")
+            name="gemini-helium", input_per_mtok_usd=0.2, output_per_mtok_usd=1.0,
+            release_date="2026-12-18")
         additions = {
             item.spec.adapter_model_name: item.spec
             for item in plan_additions(registry + [guessed], catalog, today=TODAY)
@@ -338,6 +339,53 @@ class EdgeTests(unittest.TestCase):
             )
             self.assertEqual(updated[0].capability_score, 90, source)
             self.assertEqual(updated[0].score_provenance, {"source": source}, source)
+
+
+class FixAuditTests(unittest.TestCase):
+    def test_a_new_family_needs_both_live_prices(self) -> None:
+        catalog = _catalog(anthropic={
+            "claude-opus-5-5": dict(output_per_mtok_usd=20.0, release_date="2026-09-22"),
+            "claude-sonnet-5-6": dict(output_per_mtok_usd=10.0, release_date="2026-12-21"),
+        })
+        self.assertEqual(plan_additions([_opus55()], catalog, today=TODAY), [])
+
+    def test_a_month_only_release_date_counts(self) -> None:
+        catalog = _catalog(anthropic={
+            "claude-opus-5-5": dict(output_per_mtok_usd=20.0, release_date="2026-09"),
+            "claude-sonnet-5-6": dict(input_per_mtok_usd=2.0, output_per_mtok_usd=10.0,
+                                      release_date="2026-12"),
+        })
+        names = [item.spec.adapter_model_name for item in plan_additions([_opus55()], catalog, today=TODAY)]
+        self.assertEqual(names, ["claude-sonnet-5-6"])
+
+    def test_a_successor_of_a_retired_row_is_not_retired(self) -> None:
+        retired = _opus55(retired=True, retirement_reason="broken build", retirement_authority="user",
+                          enabled=False, disabled_reason="retired", disabled_authority="user")
+        additions = plan_additions([retired], _catalog(anthropic=OPUS_ONLY), today=TODAY)
+        self.assertFalse(additions[0].spec.retired)
+        self.assertEqual(additions[0].spec.retirement_reason, "")
+        # The owner turned the line off: the new version stays off until asked.
+        self.assertFalse(additions[0].spec.enabled)
+
+    def test_a_cache_with_bad_sources_is_read_as_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "cache.json"
+            path.write_text(json.dumps({"version": 1, "attempted_at": NOW, "sources": ["x"],
+                                        "errors": "y"}), encoding="utf-8")
+            catalog = load_catalog(now=NOW + 7200, fetch=False, path=path)
+        self.assertEqual((catalog.vendors, catalog.codex), ({}, None))
+
+    def test_recommend_keeps_pareto_tags_when_it_stamps_effort(self) -> None:
+        from puppetmaster.pareto_recommend import apply_pareto_recommendations
+
+        snapshot = {"rows": [{"identities": ["gpt-5.6-luna"], "effort": "high",
+                              "pareto_optimal": True}], "prior_generation": []}
+        spec = _spec(id="codex/gpt-5-6-luna", adapter_model_name="gpt-5.6-luna", tags=["tools"])
+        updated, _ = apply_pareto_recommendations(
+            [spec], available_ids=["codex/gpt-5-6-luna"], snapshot=snapshot)
+        self.assertIn("pareto", updated[0].tags)
+        self.assertIn("pareto-frontier", updated[0].tags)
+        self.assertTrue(any(tag.startswith("effort:") for tag in updated[0].tags))
 
 
 class RegistryFileTests(unittest.TestCase):

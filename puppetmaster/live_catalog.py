@@ -231,6 +231,15 @@ def _read_cache(path: Path) -> dict:
     version = data.get("version")
     if isinstance(version, bool) or version != _CACHE_VERSION:
         return {}
+    sources = data.get("sources")
+    errors = data.get("errors")
+    data["sources"] = (
+        {str(k): v for k, v in sources.items() if isinstance(v, dict)}
+        if isinstance(sources, dict) else {}
+    )
+    data["errors"] = (
+        {str(k): str(v) for k, v in errors.items()} if isinstance(errors, dict) else {}
+    )
     return data
 
 
@@ -391,8 +400,11 @@ def _new_id(template: ModelSpec, name: str, taken: set[str]) -> str:
 
 
 def _days_since(release: str, today: date) -> Optional[int]:
+    text = str(release or "")[:10]
+    if len(text) == 7:  # a month only, such as "2026-12"
+        text += "-01"
     try:
-        days = (today - date.fromisoformat(release[:10])).days
+        days = (today - date.fromisoformat(text)).days
     except (TypeError, ValueError):
         return None
     return days if days >= 0 else None
@@ -442,6 +454,9 @@ def _successor(
         ),
         context_window=(live.context_window if live and live.context_window else template.context_window),
         tags=tags,
+        retired=False,
+        retirement_reason="",
+        retirement_authority="",
         notes=(
             f"Discovered {today.isoformat()}: newer version of {template.adapter_model_name}. "
             f"Copied the settings of {template.id}; the router skips the older version."
@@ -470,7 +485,7 @@ def _new_family(
         settings,
         id=new_id,
         adapter_model_name=name,
-        capability_score=max(1, anchor.capability_score - 1),
+        capability_score=max(0, anchor.capability_score - 1),
         input_per_mtok_usd=float(live.input_per_mtok_usd or 0.0),
         output_per_mtok_usd=float(live.output_per_mtok_usd or 0.0),
         context_window=live.context_window or settings.context_window,
@@ -486,13 +501,16 @@ def _new_family(
             "source": "discovered_new_family",
             "ranked_below": anchor.id,
             "settings_from": settings.id,
-            "guessed_capability": max(1, anchor.capability_score - 1),
+            "guessed_capability": max(0, anchor.capability_score - 1),
         },
     )
 
 
 def _price_anchors(registry: list[ModelSpec], catalog: LiveCatalog) -> list[tuple[float, ModelSpec]]:
-    """Routable rows with a live output price, from every lane.
+    """Routable rows with a live output price above zero, from every lane.
+
+    A free model is not an anchor: it costs no more than any family, so it
+    would set the rank of each new family.
 
     A row whose rank discovery guessed (see :func:`rank_is_guess`) is not an
     anchor: a guess must not set the rank of the next new family.
@@ -597,7 +615,12 @@ def plan_additions(
             if family_name in held or not family.simple_tier:
                 continue
             live = prices.get(name)
-            if live is None or not live.output_per_mtok_usd or not live.release_date:
+            if (
+                live is None
+                or live.input_per_mtok_usd is None
+                or not live.output_per_mtok_usd
+                or not live.release_date
+            ):
                 continue
             age = _days_since(live.release_date, day)
             if age is None or age > NEW_FAMILY_MAX_AGE_DAYS:

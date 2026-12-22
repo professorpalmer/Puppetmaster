@@ -394,7 +394,9 @@ def apply_pareto_recommendations(
                     tags.append("pareto-workhorse")
                 workhorse_ids.append(spec.id)
             if stamp_effort and matched_row.get("effort"):
-                changes.update(_stamp_effort(spec, str(matched_row.get("effort") or "")))
+                changes.update(
+                    _stamp_effort(replace(spec, tags=tags), str(matched_row.get("effort") or ""))
+                )
                 tags = list(changes.get("tags") or tags)
             if (
                 overwrite_scores
