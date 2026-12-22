@@ -628,6 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--launch-key",
+        default=argparse.SUPPRESS,
         help="Optional caller-generated idempotency key for this asynchronous launch.",
     )
     run.add_argument(
@@ -1377,7 +1378,7 @@ def build_parser() -> argparse.ArgumentParser:
     cursor.add_argument("prompt", help="Prompt for the Cursor worker.")
     cursor.add_argument("--cwd", default=str(Path.cwd()), help="Workspace for the Cursor SDK agent.")
     cursor.add_argument("--model", default="default")
-    cursor.add_argument("--timeout-seconds", type=int, default=600)
+    cursor.add_argument("--timeout-seconds", type=_positive_seconds, default=600)
     cursor.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1446,7 +1447,7 @@ def build_parser() -> argparse.ArgumentParser:
         "Claude Code >= 2.1.204).",
     )
     claude.add_argument("--executable", help="Claude Code executable or command.")
-    claude.add_argument("--timeout-seconds", type=int, default=900)
+    claude.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     claude.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1522,7 +1523,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["none", "low", "medium", "high", "xhigh", "max"],
         help="Reasoning effort level for GPT-5+ models.",
     )
-    openai.add_argument("--timeout-seconds", type=int, default=300)
+    openai.add_argument("--timeout-seconds", type=_positive_seconds, default=300)
     openai.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1575,7 +1576,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable Codex's sandbox AND approval prompts. Only safe when the surrounding environment is externally sandboxed.",
     )
     codex.add_argument("--executable", help="Override the codex executable / command.")
-    codex.add_argument("--timeout-seconds", type=int, default=900)
+    codex.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     codex.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1642,7 +1643,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override the comma-separated Hermes toolsets. Defaults exclude memory/session_search for worker isolation.",
     )
     hermes.add_argument("--executable", help="Override the hermes executable / command.")
-    hermes.add_argument("--timeout-seconds", type=int, default=900)
+    hermes.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     hermes.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1707,7 +1708,7 @@ def build_parser() -> argparse.ArgumentParser:
     antigravity.add_argument(
         "--executable", help="Override the agy executable / command."
     )
-    antigravity.add_argument("--timeout-seconds", type=int, default=600)
+    antigravity.add_argument("--timeout-seconds", type=_positive_seconds, default=600)
     antigravity.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1762,7 +1763,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="Cap on tool-use iterations (default 12).",
     )
-    agentic.add_argument("--timeout-seconds", type=int, default=900)
+    agentic.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     agentic.add_argument(
         "--temperature",
         type=float,
@@ -1829,7 +1830,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         help="Inference provider (Hermes or agentic adapter only; routes credentials).",
     )
-    edit.add_argument("--timeout-seconds", type=int, default=300)
+    edit.add_argument("--timeout-seconds", type=_positive_seconds, default=300)
     edit.add_argument(
         "--routing-policy",
         default="cheap",
@@ -1907,10 +1908,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify-model",
         help="Pin the verify model (overrides balanced auto-routing).",
     )
-    prewalk.add_argument("--timeout-seconds", type=int, default=900)
+    prewalk.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     prewalk.add_argument(
         "--verify-timeout-seconds",
-        type=int,
+        type=_positive_seconds,
         default=None,
         help="Verify-stage timeout (default: --timeout-seconds or 600).",
     )
@@ -1996,7 +1997,11 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         help="Legacy worker role names; use a generated config for structured assignments.",
     )
-    swarm.add_argument("--launch-key", help="Optional idempotency key for detached launch recovery.")
+    swarm.add_argument(
+        "--launch-key",
+        default=argparse.SUPPRESS,
+        help="Optional idempotency key for detached launch recovery.",
+    )
     swarm.add_argument("--model", help="Optional model pin (disables auto-route unless --auto-route).")
     swarm.add_argument(
         "--timeout-seconds",
@@ -2076,16 +2081,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     review.add_argument(
         "--adapter",
+        type=_platform_lock.canonicalize_adapter,  # the nickname agy is antigravity
         choices=list(_platform_lock.KNOWN_ADAPTERS),
         help="Explicit reviewer platform; overrides the configured default.",
     )
     review.add_argument(
         "--platform",
+        type=_platform_lock.canonicalize_adapter,  # the nickname agy is antigravity
         choices=list(_platform_lock.KNOWN_ADAPTERS),
         help="Alias for --adapter; pass only one.",
     )
     review.add_argument(
-        "--launch-key", help="Optional idempotency key for detached launch recovery."
+        "--launch-key",
+        default=argparse.SUPPRESS,
+        help="Optional idempotency key for detached launch recovery.",
     )
     review.add_argument(
         "--model", help="Optional model pin (disables auto-route unless --auto-route)."
@@ -2176,7 +2185,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     browser.add_argument(
         "--timeout-seconds",
-        type=int,
+        type=_positive_seconds,
         default=1200,
         help="Per-worker timeout (default 1200; live browser flows are slow).",
     )
@@ -2461,7 +2470,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     repair.add_argument(
         "--rebuild-timeout-seconds",
-        type=int,
+        type=_positive_seconds,
         default=180,
         help="Hard timeout for the rebuild step (default: 180).",
     )
@@ -2699,6 +2708,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     models_sync.add_argument("--json", action="store_true", help="Emit JSON.")
+    models_refresh = models_sub.add_parser(
+        "refresh",
+        help=(
+            "Read the live model lists now (models.dev and `codex debug models`) "
+            "and add the new versions and new families to the registry. Job "
+            "routing does this by itself every 6 hours."
+        ),
+    )
+    models_refresh.add_argument("--registry-path", help="Override the registry path.")
+    models_refresh.add_argument(
+        "--dry-run", action="store_true", help="Show the additions. Do not write them."
+    )
+    models_refresh.add_argument("--json", action="store_true", help="Emit JSON.")
     models_list = models_sub.add_parser(
         "list",
         help="Print the model registry.",
@@ -2950,18 +2972,25 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         help="Show which provider keys are visible/stored (values hidden).",
     )
-    keys_status.add_argument("--target", help="Path to the mcp.json to inspect.")
+    # SUPPRESS: a value given before the subcommand must not be reset here.
     keys_status.add_argument(
-        "--workspace", action="store_true", help="Inspect <cwd>/.cursor/mcp.json."
+        "--target", default=argparse.SUPPRESS, help="Path to the mcp.json to inspect."
+    )
+    keys_status.add_argument(
+        "--workspace", action="store_true", default=argparse.SUPPRESS,
+        help="Inspect <cwd>/.cursor/mcp.json.",
     )
     keys_set = keys_sub.add_parser(
         "set",
         help="Set one provider's key (prompts hidden, or read from --stdin).",
     )
     keys_set.add_argument("provider", help="Provider slug, e.g. openai, anthropic, gemini.")
-    keys_set.add_argument("--target", help="Path to the mcp.json to write.")
     keys_set.add_argument(
-        "--workspace", action="store_true", help="Write to <cwd>/.cursor/mcp.json."
+        "--target", default=argparse.SUPPRESS, help="Path to the mcp.json to write."
+    )
+    keys_set.add_argument(
+        "--workspace", action="store_true", default=argparse.SUPPRESS,
+        help="Write to <cwd>/.cursor/mcp.json.",
     )
     keys_set.add_argument(
         "--stdin",
@@ -3012,6 +3041,7 @@ def build_parser() -> argparse.ArgumentParser:
     platform_reviewer.add_argument(
         "reviewer_adapter",
         nargs="?",
+        type=_platform_lock.canonicalize_adapter,  # the nickname agy is antigravity
         choices=list(_platform_lock.KNOWN_ADAPTERS),
         help="Reviewer platform to persist. Omit to show the current setting.",
     )

@@ -302,6 +302,15 @@ def apply_hermetic_isolation(*, register_atexit: bool = True) -> None:
 
     # Keep process-local provider circuit state from leaking across tests.
     # Pytest also resets via ``pytest_runtest_setup``; double-reset is a no-op.
+    # Live model discovery reads models.dev and runs `codex debug models`. The
+    # env switch above does not hold in a test that clears os.environ
+    # (test_issue_136 did, and each of its jobs fetched over the network), so
+    # the default readers are replaced. Tests of the readers call them
+    # directly or patch _default_fetchers.
+    from puppetmaster import live_catalog as _live_catalog
+
+    _live_catalog._default_fetchers = lambda: {"models.dev": lambda: None, "codex": lambda: None}
+
     _ORIG_TESTCASE_RUN = unittest.TestCase.run
 
     def _hermetic_run(self, result=None):

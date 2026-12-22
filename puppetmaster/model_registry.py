@@ -34,6 +34,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import hashlib
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -65,6 +66,21 @@ DISCOVERY_SOURCE_TO_ADAPTER: dict[str, str] = {
 # future strings are not accepted here.  New model-backed adapters must first
 # become canonical discovery/runtime adapters and then be added to this set.
 REGISTRY_ADAPTERS = frozenset(DISCOVERY_SOURCE_TO_ADAPTER.values())
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: object) -> bool:
+    """A real number that a float can hold (an int such as 10**400 is not)."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        float(value)
+    except OverflowError:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -137,8 +153,10 @@ class ModelSpec:
         ):
             if not isinstance(value, str):
                 raise ValueError(f"{field_name} for {self.id} must be a string")
-        if bool(self.disabled_reason) != bool(self.disabled_authority):
-            missing = "authority" if self.disabled_reason else "reason"
+            if value and not value.strip():
+                raise ValueError(f"{field_name} for {self.id} must not be blank")
+        if bool(self.disabled_reason.strip()) != bool(self.disabled_authority.strip()):
+            missing = "authority" if self.disabled_reason.strip() else "reason"
             raise ValueError(f"disabled {missing} for {self.id} must be non-empty")
         if self.retired:
             if not isinstance(self.retirement_reason, str) or not self.retirement_reason.strip():
@@ -150,13 +168,27 @@ class ModelSpec:
                 raise ValueError(f"retirement authority for {self.id} must be non-empty")
             if self.enabled:
                 raise ValueError(f"retired model {self.id} must have enabled=false")
+        if not _is_int(self.capability_score):
+            raise ValueError(f"capability_score for {self.id} must be a whole number")
+        if not _is_int(self.context_window):
+            raise ValueError(f"context_window for {self.id} must be a whole number")
+        for field_name in ("input_per_mtok_usd", "output_per_mtok_usd", "output_token_multiplier"):
+            if not _is_number(getattr(self, field_name)):
+                raise ValueError(f"{field_name} for {self.id} must be a number")
+        if not isinstance(self.tags, list) or not all(isinstance(tag, str) for tag in self.tags):
+            raise ValueError(f"tags for {self.id} must be a list of strings")
+        if not isinstance(self.notes, str):
+            raise ValueError(f"notes for {self.id} must be a string")
         if not 0 <= self.capability_score <= 100:
             raise ValueError(
                 f"capability_score for {self.id} must be 0..100, got {self.capability_score}"
             )
-        if self.input_per_mtok_usd < 0 or self.output_per_mtok_usd < 0:
-            raise ValueError(f"per-token cost for {self.id} must be non-negative")
-        if self.output_token_multiplier <= 0:
+        for price in (self.input_per_mtok_usd, self.output_per_mtok_usd):
+            if not math.isfinite(price) or price < 0:
+                raise ValueError(f"per-token cost for {self.id} must be finite and non-negative")
+        if self.context_window < 0:
+            raise ValueError(f"context_window for {self.id} must not be negative")
+        if not math.isfinite(self.output_token_multiplier) or self.output_token_multiplier <= 0:
             raise ValueError(
                 f"output_token_multiplier for {self.id} must be greater than 0"
             )

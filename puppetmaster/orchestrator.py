@@ -2225,6 +2225,11 @@ class Orchestrator:
             if registry_cache is None or registry_path != requested_registry_path:
                 registry_path = requested_registry_path
                 registry_reconciliation = None
+                from puppetmaster.live_catalog import refresh_registry_file
+
+                discovery_report = refresh_registry_file(registry_path)
+                if discovery_report.get("added"):
+                    self.store.emit(job.id, "router.models_discovered", discovery_report)
                 registry_cache = load_registry(registry_path)
                 from puppetmaster.static_catalog import reconcile_agentic_catalog
 
@@ -2394,7 +2399,15 @@ class Orchestrator:
                                      ("registry_billing", "billing_source", "billing_evidence")})
             if registry_reconciliation and registry_reconciliation.dropped:
                 artifact_payload["rejected"] = list(artifact_payload.get("rejected") or [])
+                # When no adapter is healthy, reconcile keeps every row (fail
+                # open): a kept row was not rejected, the chosen one least of all.
+                kept = {kept_spec.id for kept_spec in registry_reconciliation.specs}
+                listed = {str(item.get("id")) for item in artifact_payload["rejected"]
+                          if isinstance(item, dict)}
                 for entry in registry_reconciliation.dropped:
+                    if entry["model_id"] in kept or entry["model_id"] in listed:
+                        continue
+                    listed.add(entry["model_id"])
                     artifact_payload["rejected"].append(
                         {"id": entry["model_id"], "reason": entry["reason"]}
                     )

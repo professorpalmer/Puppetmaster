@@ -401,6 +401,20 @@ def provider_key_pool(
     return keys
 
 
+def anthropic_driver_base_url(url: str) -> str:
+    """``url`` with the ``/v1`` that ``/messages`` and ``/models`` need.
+
+    The Anthropic SDK and Claude Code read ``ANTHROPIC_BASE_URL`` without
+    ``/v1`` (``https://api.anthropic.com``) and add it themselves. A Claude
+    Code session exports that form to each child process, and a worker then
+    called ``https://api.anthropic.com/messages``: HTTP 404.
+    """
+    base = str(url or "").strip().rstrip("/")
+    if not base:
+        return "https://api.anthropic.com/v1"
+    return base if base.lower().endswith("/v1") else f"{base}/v1"
+
+
 def _minimax_driver_base_url(base_url: str) -> str:
     """Ensure MiniMax's Anthropic-compat root ends with ``/v1``.
 
@@ -412,9 +426,7 @@ def _minimax_driver_base_url(base_url: str) -> str:
     url = str(base_url or "").strip().rstrip("/")
     if not url:
         return "https://api.minimax.io/anthropic/v1"
-    if url.endswith("/v1"):
-        return url
-    return f"{url}/v1"
+    return anthropic_driver_base_url(url)
 
 
 def resolve_base_url(
@@ -440,6 +452,8 @@ def resolve_base_url(
             return driver_base_url(url)
         if desc.slug == "minimax":
             return _minimax_driver_base_url(url)
+        if desc.slug == "anthropic":
+            return anthropic_driver_base_url(url)
         return url
     if desc.slug == "bedrock":
         from puppetmaster.bedrock import (
