@@ -217,13 +217,17 @@ def filter_prior_generation(
     """
     if not generation_filter_enabled() or not candidates:
         return list(candidates), []
+    if presence is None:
+        # The successor inventory is the full candidate list, read before
+        # the newer-version step removes an older version from it.
+        presence = list(candidates)
     candidates, family_rejected = _drop_older_versions(candidates)
     rules = prior_generation_rules(snapshot)
     if not rules:
         return list(candidates), family_rejected
     inventory = [
         spec
-        for spec in (presence if presence is not None else candidates)
+        for spec in presence
         if spec.is_routable
     ]
     present_by_lane: dict[tuple[str, str], set[str]] = {}
@@ -324,7 +328,7 @@ def _drop_older_versions(
 
 def _can_overwrite_score(spec: ModelSpec) -> bool:
     source = str((spec.score_provenance or {}).get("source") or "")
-    return source in ("", "none", "arena_pareto", "community_baseline", "manual")
+    return source in ("", "none", "arena_pareto")
 
 
 def _can_auto_disable(spec: ModelSpec) -> bool:
@@ -398,15 +402,16 @@ def apply_pareto_recommendations(
                 and matched_row.get("recommended_capability") is not None
             ):
                 changes["capability_score"] = int(matched_row["recommended_capability"])
-            changes["score_provenance"] = {
-                "source": "arena_pareto",
-                "bundle_id": data.get("bundle_id"),
-                "bundle_version": data.get("version"),
-                "calibrated_at": data.get("published"),
-                "arena_name": matched_row.get("arena_name"),
-                "lane": list(lane),
-                "notes": data.get("workhorse_rule"),
-            }
+            if _can_overwrite_score(spec):
+                changes["score_provenance"] = {
+                    "source": "arena_pareto",
+                    "bundle_id": data.get("bundle_id"),
+                    "bundle_version": data.get("version"),
+                    "calibrated_at": data.get("published"),
+                    "arena_name": matched_row.get("arena_name"),
+                    "lane": list(lane),
+                    "notes": data.get("workhorse_rule"),
+                }
             stamped.append(spec.id)
         if disable_prior_generation and _can_auto_disable(spec):
             for rule in prior_generation_rules(data):

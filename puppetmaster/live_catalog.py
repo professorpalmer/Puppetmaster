@@ -33,6 +33,7 @@ Turn it off with ``PUPPETMASTER_MODEL_DISCOVERY=0`` (or the older
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -113,13 +114,26 @@ class LiveCatalog:
 # ---------------------------------------------------------------- sources
 
 
-def _price(value: object) -> Optional[float]:
+def _number(value: object) -> Optional[float]:
+    """A finite number that is not negative, else None. JSON booleans are not numbers."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
-    if number != number or number < 0 or number == float("inf"):
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number < 0:
         return None
     return number
+
+
+def _price(value: object) -> Optional[float]:
+    return _number(value)
+
+
+def _context(value: object) -> int:
+    number = _number(value)
+    return int(number) if number is not None and number >= 1 else 0
 
 
 def reduce_models_dev(raw: object) -> dict[str, dict[str, dict]]:
@@ -140,11 +154,10 @@ def reduce_models_dev(raw: object) -> dict[str, dict[str, dict]]:
                 continue
             cost = entry.get("cost") if isinstance(entry.get("cost"), dict) else {}
             limit = entry.get("limit") if isinstance(entry.get("limit"), dict) else {}
-            context = limit.get("context")
             kept[str(name)] = {
                 "input": _price(cost.get("input")),
                 "output": _price(cost.get("output")),
-                "context": context if isinstance(context, int) and context > 0 else 0,
+                "context": _context(limit.get("context")),
                 "release": str(entry.get("release_date") or ""),
             }
         out[vendor] = kept
@@ -211,31 +224,37 @@ def _default_fetchers() -> dict[str, Callable[[], object]]:
 def _read_cache(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
-    if not isinstance(data, dict) or data.get("version") != _CACHE_VERSION:
+    if not isinstance(data, dict):
+        return {}
+    version = data.get("version")
+    if isinstance(version, bool) or version != _CACHE_VERSION:
         return {}
     return data
 
 
+def _age(stamp: object, now: float) -> float:
+    """Seconds since ``stamp``. A missing, bad or future stamp counts as never."""
+    moment = _number(stamp)
+    if moment is None or moment > now:
+        return float("inf")
+    return now - moment
+
+
 def _source_age(cache: dict, source: str, now: float) -> float:
     entry = (cache.get("sources") or {}).get(source)
-    if not isinstance(entry, dict):
-        return float("inf")
-    try:
-        return now - float(entry.get("fetched_at"))
-    except (TypeError, ValueError):
-        return float("inf")
+    return _age(entry.get("fetched_at"), now) if isinstance(entry, dict) else float("inf")
 
 
-def _needs_refresh(cache: dict, sources: Iterable[str], now: float) -> bool:
-    try:
-        since_attempt = now - float(cache.get("attempted_at"))
-    except (TypeError, ValueError):
-        since_attempt = float("inf")
-    if since_attempt < RETRY_SECONDS:
-        return False
-    return any(_source_age(cache, source, now) >= REFRESH_SECONDS for source in sources)
+def _stale_sources(cache: dict, sources: Iterable[str], now: float, force: bool) -> list[str]:
+    """The sources to read now. None while a failed attempt is less than an hour old."""
+    if not force and _age(cache.get("attempted_at"), now) < RETRY_SECONDS:
+        return []
+    return [
+        source for source in sources
+        if force or _source_age(cache, source, now) >= REFRESH_SECONDS
+    ]
 
 
 def _catalog_from_cache(cache: dict) -> LiveCatalog:
@@ -251,7 +270,7 @@ def _catalog_from_cache(cache: dict) -> LiveCatalog:
                     name=str(name),
                     input_per_mtok_usd=_price(entry.get("input")),
                     output_per_mtok_usd=_price(entry.get("output")),
-                    context_window=int(entry.get("context") or 0),
+                    context_window=_context(entry.get("context")),
                     release_date=str(entry.get("release") or ""),
                 )
                 for name, entry in models.items()
@@ -282,20 +301,21 @@ def load_catalog(
     target = path or cache_path()
     readers = dict(fetchers) if fetchers is not None else _default_fetchers()
     cache = _read_cache(target)
-    if not fetch or (not force and not _needs_refresh(cache, readers, current)):
+    if not fetch or not _stale_sources(cache, readers, current, force):
         return _catalog_from_cache(cache)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with InterProcessFileLock.for_target(target):
             cache = _read_cache(target)
             # Another process may have read the sources while this one waited.
-            if not force and not _needs_refresh(cache, readers, current):
+            stale = _stale_sources(cache, readers, current, force)
+            if not stale:
                 return _catalog_from_cache(cache)
             sources = dict(cache.get("sources") or {})
             errors: dict[str, str] = {}
-            for source, reader in readers.items():
+            for source in stale:
                 try:
-                    data = reader()
+                    data = readers[source]()
                 except Exception as exc:  # a failed source keeps its old data
                     errors[source] = f"{type(exc).__name__}: {exc}"[:300]
                     continue
@@ -322,7 +342,8 @@ def load_catalog(
 def lane_of(spec: ModelSpec) -> tuple[str, str]:
     from puppetmaster.pareto_recommend import spec_lane
 
-    return spec_lane(spec)
+    adapter, provider = spec_lane(spec)
+    return adapter, provider.lower()
 
 
 def lane_vendor(lane: tuple[str, str]) -> Optional[str]:
@@ -348,20 +369,20 @@ def _slug(text: str) -> str:
 
 def _new_id(template: ModelSpec, name: str, taken: set[str]) -> str:
     """An id in the style of ``template.id``, for example ``claude-code/opus-5-6``."""
-    adapter = template.adapter
-    old_suffix = template.id.split("/", 1)[1] if "/" in template.id else ""
+    head, _, leaf = template.id.rpartition("/")
+    head = head or template.adapter
     old_slug = _slug(template.adapter_model_name)
     new_slug = _slug(name)
     suffix = new_slug
-    if old_suffix and old_slug.endswith(old_suffix):
-        prefix = old_slug[: len(old_slug) - len(old_suffix)]
+    if leaf and old_slug.endswith(leaf):
+        prefix = old_slug[: len(old_slug) - len(leaf)]
         if prefix and new_slug.startswith(prefix) and len(new_slug) > len(prefix):
             suffix = new_slug[len(prefix):]
-    candidate = f"{adapter}/{suffix}"
+    candidate = f"{head}/{suffix}"
     if candidate in taken:
         provider = str((template.payload_defaults or {}).get("provider") or "")
         if provider:
-            candidate = f"{adapter}/{_slug(provider)}-{suffix}"
+            candidate = f"{head}/{_slug(provider)}-{suffix}"
     base, counter = candidate, 2
     while candidate in taken:
         candidate = f"{base}-{counter}"
@@ -371,9 +392,10 @@ def _new_id(template: ModelSpec, name: str, taken: set[str]) -> str:
 
 def _days_since(release: str, today: date) -> Optional[int]:
     try:
-        return (today - date.fromisoformat(release[:10])).days
+        days = (today - date.fromisoformat(release[:10])).days
     except (TypeError, ValueError):
         return None
+    return days if days >= 0 else None
 
 
 @dataclass(frozen=True)
@@ -383,11 +405,26 @@ class Addition:
     template_id: str
 
 
+def rank_is_guess(spec: ModelSpec) -> bool:
+    """True while a row keeps the rank that discovery guessed for a new family.
+
+    ``models set`` does not touch ``score_provenance``, so a score that the
+    owner sets ends the guess by itself.
+    """
+    guessed = (spec.score_provenance or {}).get("guessed_capability")
+    return isinstance(guessed, int) and not isinstance(guessed, bool) and guessed == spec.capability_score
+
+
 def _successor(
     template: ModelSpec, live: Optional[LiveModel], name: str, new_id: str, today: date
 ) -> ModelSpec:
     tags = sorted(set(template.tags) | {DISCOVERED_TAG})
-    provenance = dict(template.score_provenance or {})
+    provenance = {
+        key: value
+        for key, value in (template.score_provenance or {}).items()
+        if key not in ("ranked_below", "settings_from", "priced_like")
+    }
+    # A guessed rank stays a guess: ``guessed_capability`` is copied as is.
     provenance.update({"source": "discovered_successor", "from": template.id})
     return replace(
         template,
@@ -449,6 +486,7 @@ def _new_family(
             "source": "discovered_new_family",
             "ranked_below": anchor.id,
             "settings_from": settings.id,
+            "guessed_capability": max(1, anchor.capability_score - 1),
         },
     )
 
@@ -456,14 +494,12 @@ def _new_family(
 def _price_anchors(registry: list[ModelSpec], catalog: LiveCatalog) -> list[tuple[float, ModelSpec]]:
     """Routable rows with a live output price, from every lane.
 
-    A row that discovery ranked as a new family is not an anchor: its rank is
-    a guess, and a guess must not set the rank of the next new family.
+    A row whose rank discovery guessed (see :func:`rank_is_guess`) is not an
+    anchor: a guess must not set the rank of the next new family.
     """
     anchors: list[tuple[float, ModelSpec]] = []
     for spec in registry:
-        if not spec.is_routable:
-            continue
-        if (spec.score_provenance or {}).get("source") == "discovered_new_family":
+        if not spec.is_routable or rank_is_guess(spec):
             continue
         family = parse_family(spec.adapter_model_name)
         if family is None:
@@ -553,11 +589,7 @@ def plan_additions(
             if spec.adapter_model_name in prices and prices[spec.adapter_model_name].release_date
         ]
         newest_release = max(known_releases) if known_releases else ""
-        lane_rows = [
-            spec for spec in rows
-            if spec.is_routable
-            and (spec.score_provenance or {}).get("source") != "discovered_new_family"
-        ]
+        lane_rows = [spec for spec in rows if spec.is_routable and not rank_is_guess(spec)]
         if not lane_rows:
             continue
         settings = max(lane_rows, key=lambda spec: spec.capability_score)

@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import date
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -260,7 +261,8 @@ class NewFamilyTests(unittest.TestCase):
         registry = self._registry()
         guessed = _spec(
             id="antigravity/gemini-4-hydrogen", adapter_model_name="gemini-4-hydrogen",
-            capability_score=99, score_provenance={"source": "discovered_new_family"},
+            capability_score=99,
+            score_provenance={"source": "discovered_new_family", "guessed_capability": 99},
         )
         catalog = self._catalog()
         catalog.vendors["google"]["gemini-4-hydrogen"] = LiveModel(
@@ -273,6 +275,69 @@ class NewFamilyTests(unittest.TestCase):
         }
         # The cheapest proven model (Flash, 92) anchors it, not the 99 guess.
         self.assertEqual(additions["gemini-helium"].capability_score, 91)
+
+
+    def test_a_successor_of_a_guess_stays_a_guess(self) -> None:
+        from puppetmaster.live_catalog import rank_is_guess
+
+        guessed = _spec(
+            id="antigravity/gemini-4-neon", adapter_model_name="gemini-4-neon", capability_score=98,
+            score_provenance={"source": "discovered_new_family", "ranked_below": "x",
+                              "settings_from": "y", "guessed_capability": 98},
+        )
+        catalog = _catalog(google={"gemini-4.1-neon": dict(output_per_mtok_usd=15.0,
+                                                           release_date="2026-12-20")})
+        successor = plan_additions([guessed], catalog, today=TODAY)[0].spec
+        self.assertTrue(rank_is_guess(successor))
+        self.assertNotIn("ranked_below", successor.score_provenance)
+        # A score that the owner sets with `models set` ends the guess.
+        self.assertFalse(rank_is_guess(replace(successor, capability_score=97)))
+
+
+class EdgeTests(unittest.TestCase):
+    def test_provider_qualified_id_keeps_its_provider_part(self) -> None:
+        sol = _spec(id="agentic/openai-api/gpt-5-6-sol", adapter="agentic",
+                    adapter_model_name="gpt-5.6-sol", payload_defaults={"provider": "openai-api"})
+        catalog = _catalog(openai={"gpt-6.2-sol": dict(output_per_mtok_usd=30.0,
+                                                       release_date="2026-12-01")})
+        additions = plan_additions([sol], catalog, today=TODAY)
+        self.assertEqual([item.spec.id for item in additions], ["agentic/openai-api/gpt-6-2-sol"])
+
+    def test_provider_case_does_not_hide_a_lane(self) -> None:
+        sol = _spec(id="agentic/gpt-5-6-sol", adapter="agentic", adapter_model_name="gpt-5.6-sol",
+                    payload_defaults={"provider": "OpenAI"})
+        catalog = _catalog(openai={"gpt-6.2-sol": dict(output_per_mtok_usd=30.0,
+                                                       release_date="2026-12-01")})
+        self.assertEqual(len(plan_additions([sol], catalog, today=TODAY)), 1)
+
+    def test_a_future_release_date_is_not_a_new_family(self) -> None:
+        catalog = _catalog(anthropic={
+            "claude-opus-5-5": dict(output_per_mtok_usd=20.0, release_date="2026-09-22"),
+            "claude-sonnet-5-6": dict(output_per_mtok_usd=10.0, release_date="2027-03-01"),
+        })
+        self.assertEqual(plan_additions([_opus55()], catalog, today=TODAY), [])
+
+    def test_bad_numbers_from_the_source_are_unknown(self) -> None:
+        reduced = reduce_models_dev({"anthropic": {"models": {"claude-opus-5-6": {
+            "tool_call": True, "cost": {"input": 10 ** 400, "output": float("nan")},
+            "limit": {"context": True}}}}})
+        entry = reduced["anthropic"]["claude-opus-5-6"]
+        self.assertEqual((entry["input"], entry["output"], entry["context"]), (None, None, 0))
+
+    def test_recommend_keeps_a_protected_score_and_its_provenance(self) -> None:
+        from puppetmaster.pareto_recommend import apply_pareto_recommendations
+
+        snapshot = {"rows": [{"identities": ["gpt-5.6-luna"], "recommended_capability": 70}],
+                    "prior_generation": []}
+        for source in ("manual", "community_baseline", "local_audit"):
+            spec = _spec(id="cursor/gpt-5-6-luna", adapter_model_name="gpt-5.6-luna",
+                         capability_score=90, score_provenance={"source": source})
+            updated, _ = apply_pareto_recommendations(
+                [spec], available_ids=["cursor/gpt-5-6-luna"], snapshot=snapshot,
+                overwrite_scores=True,
+            )
+            self.assertEqual(updated[0].capability_score, 90, source)
+            self.assertEqual(updated[0].score_provenance, {"source": source}, source)
 
 
 class RegistryFileTests(unittest.TestCase):
@@ -346,6 +411,21 @@ class RegistryFileTests(unittest.TestCase):
         load_catalog(now=stale + 60, force=True, fetchers=self._fetchers())
         self.assertEqual(self.calls["models.dev"], 3)
 
+    def test_a_future_stamp_after_the_clock_moved_back_is_stale(self) -> None:
+        load_catalog(now=NOW, fetchers=self._fetchers())
+        load_catalog(now=NOW - 3 * 3600, fetchers=self._fetchers())
+        self.assertEqual(self.calls["models.dev"], 2)
+
+    def test_only_the_stale_source_is_read_again(self) -> None:
+        fetchers = self._fetchers()
+        load_catalog(now=NOW, fetchers=fetchers)
+        cache_file = Path(os.environ["PUPPETMASTER_APP_STATE_ROOT"]) / "model-discovery" / "live_catalog.json"
+        cache = json.loads(cache_file.read_text(encoding="utf-8"))
+        cache["sources"]["codex"]["fetched_at"] = NOW - 8 * 3600
+        cache_file.write_text(json.dumps(cache), encoding="utf-8")
+        load_catalog(now=NOW + 7200, fetchers=fetchers)
+        self.assertEqual((self.calls["models.dev"], self.calls["codex"]), (1, 2))
+
     def test_cli_refresh_dry_run(self) -> None:
         from puppetmaster.cli._dispatch import main
 
@@ -412,6 +492,13 @@ class NewerVersionRouteTests(unittest.TestCase):
                        capability_score=99)
         kept, _ = filter_prior_generation([cursor_old, sonnet, self.new])
         self.assertEqual({spec.id for spec in kept}, {cursor_old.id, sonnet.id, self.new.id})
+
+    def test_a_newer_successor_does_not_bring_back_a_prior_generation_row(self) -> None:
+        gpt5 = _spec(id="cursor/gpt-5", adapter_model_name="gpt-5")
+        luna56 = _spec(id="cursor/gpt-5.6-luna", adapter_model_name="gpt-5.6-luna")
+        luna57 = _spec(id="cursor/gpt-5.7-luna", adapter_model_name="gpt-5.7-luna")
+        kept, _ = filter_prior_generation([gpt5, luna56, luna57])
+        self.assertEqual([spec.id for spec in kept], [luna57.id])
 
     def test_generation_filter_switch_turns_it_off(self) -> None:
         with patch.dict(os.environ, {"PUPPETMASTER_GENERATION_FILTER": "0"}):
