@@ -409,8 +409,10 @@ def anthropic_driver_base_url(url: str) -> str:
     Code session exports that form to each child process, and a worker then
     called ``https://api.anthropic.com/messages``: HTTP 404.
     """
-    base = url.strip().rstrip("/")
-    return base if base.endswith("/v1") else f"{base}/v1"
+    base = str(url or "").strip().rstrip("/")
+    if not base:
+        return "https://api.anthropic.com/v1"
+    return base if base.lower().endswith("/v1") else f"{base}/v1"
 
 
 def _minimax_driver_base_url(base_url: str) -> str:

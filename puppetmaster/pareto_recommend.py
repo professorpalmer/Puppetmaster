@@ -385,7 +385,8 @@ def apply_pareto_recommendations(
                 break
         changes: dict[str, Any] = {}
         tags = list(spec.tags)
-        in_lane = bool(tokens & available)
+        # The row itself must be listed: a twin with the same model name is not.
+        in_lane = bool(tokens & available) and spec_in_available_set(spec, available_ids)
         if matched_row and in_lane:
             if "pareto" not in tags:
                 tags.append("pareto")

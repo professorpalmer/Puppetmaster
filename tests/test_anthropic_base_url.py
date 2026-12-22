@@ -16,6 +16,7 @@ class AnthropicBaseUrlTests(unittest.TestCase):
         "https://api.anthropic.com/v1": "https://api.anthropic.com/v1",
         "https://proxy.test/anthropic/v1/": "https://proxy.test/anthropic/v1",
         "  ": "https://api.anthropic.com/v1",
+        "https://proxy.test/anthropic/V1": "https://proxy.test/anthropic/V1",
     }
 
     def test_worker_base_url_always_has_v1(self) -> None:
@@ -27,8 +28,6 @@ class AnthropicBaseUrlTests(unittest.TestCase):
 
     def test_model_list_asks_the_v1_endpoint(self) -> None:
         for value, want in self.CASES.items():
-            if not value.strip():
-                continue
             asked = []
 
             def get(url, headers):

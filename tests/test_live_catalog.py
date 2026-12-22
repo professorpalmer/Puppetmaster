@@ -396,6 +396,19 @@ class FixAuditTests(unittest.TestCase):
         self.assertNotIn("pareto-workhorse", updated[0].tags)
         self.assertIn("pareto-workhorse", updated[1].tags)
 
+    def test_a_twin_not_in_the_allowlist_gets_no_pareto_tags(self) -> None:
+        from puppetmaster.pareto_recommend import apply_pareto_recommendations
+
+        snapshot = {"rows": [{"identities": ["gpt-5.6-sol"], "cost_per_task_usd": 0.5,
+                              "net_improvement_pct": 5, "pareto_optimal": True}],
+                    "prior_generation": []}
+        sol_a = _spec(id="cursor/sol-a", adapter_model_name="gpt-5.6-sol")
+        sol_b = _spec(id="cursor/sol-b", adapter_model_name="gpt-5.6-sol")
+        updated, report = apply_pareto_recommendations(
+            [sol_a, sol_b], available_ids=[sol_a.id], snapshot=snapshot)
+        self.assertIn("pareto-workhorse", updated[0].tags)
+        self.assertEqual(updated[1].tags, sol_b.tags)
+
     def test_a_disabled_twin_of_the_workhorse_is_not_a_workhorse(self) -> None:
         from puppetmaster.pareto_recommend import apply_pareto_recommendations
 

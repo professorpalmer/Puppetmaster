@@ -92,7 +92,7 @@ def fetch_anthropic_models(
         )
     from puppetmaster.providers import anthropic_driver_base_url
 
-    base = anthropic_driver_base_url(env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com")
+    base = anthropic_driver_base_url(env.get("ANTHROPIC_BASE_URL") or "")
     get = getter or _default_getter
     status, body = get(
         f"{base}/models",
