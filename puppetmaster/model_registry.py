@@ -34,6 +34,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import hashlib
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -156,7 +157,7 @@ class ModelSpec:
             )
         if self.input_per_mtok_usd < 0 or self.output_per_mtok_usd < 0:
             raise ValueError(f"per-token cost for {self.id} must be non-negative")
-        if self.output_token_multiplier <= 0:
+        if not math.isfinite(self.output_token_multiplier) or self.output_token_multiplier <= 0:
             raise ValueError(
                 f"output_token_multiplier for {self.id} must be greater than 0"
             )

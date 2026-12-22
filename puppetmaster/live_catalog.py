@@ -74,7 +74,10 @@ _PROVIDER_VENDOR = {
     "openai-api": "openai",
     "gemini": "google",
     "google": "google",
+    # Codex sign-in: the models of the Codex list.
+    "openai-codex": "openai",
 }
+_CODEX_LIST_PROVIDERS = frozenset({"openai-codex"})
 _MULTI_PROVIDER_ADAPTERS = frozenset({"agentic", "hermes"})
 
 
@@ -382,7 +385,7 @@ def _lane_names(lane: tuple[str, str], catalog: LiveCatalog) -> Optional[list[st
     vendor = lane_vendor(lane)
     if vendor is None:
         return None
-    if lane[0] == "codex":
+    if lane[0] == "codex" or lane[1] in _CODEX_LIST_PROVIDERS:
         return catalog.codex
     models = catalog.vendors.get(vendor)
     return sorted(models) if models else None
@@ -437,9 +440,10 @@ def rank_is_guess(spec: ModelSpec) -> bool:
     owner sets ends the guess by itself.
     """
     provenance = spec.score_provenance or {}
+    if provenance.get("source") != "discovered_new_family":
+        return False
     if "guessed_capability" not in provenance:
-        # A row from before guessed_capability: its source says it is a guess.
-        return provenance.get("source") == "discovered_new_family"
+        return True  # a row from before guessed_capability
     guessed = provenance.get("guessed_capability")
     return isinstance(guessed, int) and not isinstance(guessed, bool) and guessed == spec.capability_score
 
@@ -454,6 +458,7 @@ def _successor(
         if key not in ("ranked_below", "settings_from", "priced_like")
     }
     provenance.update({"source": "discovered_successor", "from": template.id})
+    provenance.pop("guessed_capability", None)
     if rank_is_guess(template):
         # The rank is still the guess for the new family: the source says so.
         provenance.update({"source": "discovered_new_family",
@@ -546,7 +551,7 @@ def _price_anchors(registry: list[ModelSpec], catalog: LiveCatalog) -> list[tupl
         family = parse_family(spec.adapter_model_name)
         if family is None:
             continue
-        live = catalog.vendors.get(family.vendor, {}).get(spec.adapter_model_name)
+        live = catalog.vendors.get(family.vendor, {}).get(spec.adapter_model_name.strip().lower())
         if live is not None and live.output_per_mtok_usd:
             anchors.append((live.output_per_mtok_usd, spec))
     return anchors
@@ -677,6 +682,7 @@ def _report(additions: list[Addition], catalog: LiveCatalog) -> dict:
         ],
         "errors": dict(catalog.errors),
         "fetched": catalog.fetched,
+        "lists_read": bool(catalog.vendors) or catalog.codex is not None,
     }
 
 
@@ -717,7 +723,7 @@ def refresh_registry_file(
         if not apply:
             additions = plan_additions(load_registry(path), catalog, today=today)
             report = _report(additions, catalog)
-            report["action"] = "planned" if additions else "current"
+            report["action"] = "planned" if additions else _no_additions(report)
             return report
         with InterProcessFileLock.for_target(path):
             additions = plan_additions(load_registry(path), catalog, today=today)
@@ -731,5 +737,10 @@ def refresh_registry_file(
         report = _report(additions, catalog)
     except Exception as exc:  # discovery never stops a run
         return {"action": "unavailable", "added": [], "error": f"{type(exc).__name__}: {exc}"[:300]}
-    report["action"] = "added" if report["added"] else "current"
+    report["action"] = "added" if report["added"] else _no_additions(report)
     return report
+
+
+def _no_additions(report: dict) -> str:
+    """'current' only when a live list was read: no list proves nothing."""
+    return "current" if report.get("lists_read") else "no_lists"

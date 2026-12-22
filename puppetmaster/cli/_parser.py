@@ -2970,18 +2970,25 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         help="Show which provider keys are visible/stored (values hidden).",
     )
-    keys_status.add_argument("--target", help="Path to the mcp.json to inspect.")
+    # SUPPRESS: a value given before the subcommand must not be reset here.
     keys_status.add_argument(
-        "--workspace", action="store_true", help="Inspect <cwd>/.cursor/mcp.json."
+        "--target", default=argparse.SUPPRESS, help="Path to the mcp.json to inspect."
+    )
+    keys_status.add_argument(
+        "--workspace", action="store_true", default=argparse.SUPPRESS,
+        help="Inspect <cwd>/.cursor/mcp.json.",
     )
     keys_set = keys_sub.add_parser(
         "set",
         help="Set one provider's key (prompts hidden, or read from --stdin).",
     )
     keys_set.add_argument("provider", help="Provider slug, e.g. openai, anthropic, gemini.")
-    keys_set.add_argument("--target", help="Path to the mcp.json to write.")
     keys_set.add_argument(
-        "--workspace", action="store_true", help="Write to <cwd>/.cursor/mcp.json."
+        "--target", default=argparse.SUPPRESS, help="Path to the mcp.json to write."
+    )
+    keys_set.add_argument(
+        "--workspace", action="store_true", default=argparse.SUPPRESS,
+        help="Write to <cwd>/.cursor/mcp.json.",
     )
     keys_set.add_argument(
         "--stdin",

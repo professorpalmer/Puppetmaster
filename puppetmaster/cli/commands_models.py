@@ -165,8 +165,9 @@ def _strip_effort_extra_args(extra_args: list[Any]) -> list[Any]:
         arg = extra_args[i]
         nxt = extra_args[i + 1] if i + 1 < len(extra_args) else None
         if arg == "--effort":
-            # The level follows it. A flag at the end of the list has none.
-            i += 2 if nxt is not None else 1
+            # The level follows it. A flag at the end, or another flag, is no level.
+            has_level = isinstance(nxt, str) and not nxt.startswith("-")
+            i += 2 if has_level else 1
             continue
         if isinstance(arg, str) and arg.startswith("--effort="):
             i += 1
@@ -733,9 +734,13 @@ def _run_models_refresh(args, path: Path) -> int:
         elif report.get("action") == "unavailable":
             print(f"error: {report.get('error')}", file=sys.stderr)
             return 1
+        elif report.get("action") == "no_lists":
+            print("error: no live model list could be read; the registry is not changed",
+                  file=sys.stderr)
+            return 1
         else:
             print(f"Registry has every model the live lists name  ({path})")
-    return 1 if report.get("action") in ("unavailable", "no_registry") else 0
+    return 1 if report.get("action") in ("unavailable", "no_registry", "no_lists") else 0
 
 
 def _run_models_sync(args, path: Path) -> int:

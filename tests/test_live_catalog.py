@@ -542,6 +542,67 @@ class GateRepairTests(unittest.TestCase):
         self.assertEqual(names, ["claude-sonnet-5-6"])
 
 
+class ReleaseAuditTests(unittest.TestCase):
+    def test_refresh_with_no_list_read_is_an_error(self) -> None:
+        import contextlib
+        import io
+
+        from puppetmaster.cli import main
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "models.json"
+            save_registry([_opus55()], path)
+            failing = {"models.dev": lambda: (_ for _ in ()).throw(OSError("offline")),
+                       "codex": lambda: None}
+            report = refresh_registry_file(path, force=True, fetchers=failing,
+                                           now=NOW)
+            self.assertEqual(report["action"], "no_lists")
+            err = io.StringIO()
+            with patch("puppetmaster.live_catalog._default_fetchers", return_value=failing), \
+                    patch("puppetmaster.live_catalog.cache_path", return_value=Path(root) / "c.json"), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = main(["models", "refresh", "--registry-path", str(path)])
+        self.assertEqual(code, 1)
+        self.assertIn("no live model list", err.getvalue())
+
+    def test_a_successor_of_a_proven_row_drops_the_old_guess_key(self) -> None:
+        from puppetmaster.live_catalog import _successor, rank_is_guess
+
+        proven = _opus55(capability_score=95, score_provenance={
+            "source": "manual", "guessed_capability": 90})
+        succ = _successor(proven, None, "claude-opus-5-6", "claude-code/opus-5-6", TODAY)
+        self.assertNotIn("guessed_capability", succ.score_provenance)
+        self.assertFalse(rank_is_guess(replace(succ, capability_score=90)))
+        self.assertFalse(rank_is_guess(replace(proven, capability_score=90)))
+
+    def test_codex_sign_in_lane_reads_the_codex_list(self) -> None:
+        from puppetmaster.live_catalog import _lane_names, lane_vendor
+
+        catalog = LiveCatalog(codex=["gpt-6.2-sol"])
+        self.assertEqual(lane_vendor(("agentic", "openai-codex")), "openai")
+        self.assertEqual(_lane_names(("agentic", "openai-codex"), catalog), ["gpt-6.2-sol"])
+
+    def test_a_multiplier_that_is_not_finite_is_refused(self) -> None:
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _opus55(output_token_multiplier=value)
+
+    def test_effort_strip_keeps_a_flag_after_a_bare_effort(self) -> None:
+        from puppetmaster.cli.commands_models import _strip_effort_extra_args
+
+        self.assertEqual(_strip_effort_extra_args(["--effort", "--verbose"]), ["--verbose"])
+        self.assertEqual(_strip_effort_extra_args(["--effort", "high", "--x"]), ["--x"])
+
+    def test_keys_options_before_the_subcommand_are_kept(self) -> None:
+        from puppetmaster.cli._parser import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args(["keys", "--target", "/tmp/m.json", "set", "openai"])
+        self.assertEqual(args.target, "/tmp/m.json")
+        self.assertTrue(parser.parse_args(["keys", "--workspace", "status"]).workspace)
+        self.assertIsNone(parser.parse_args(["keys", "status"]).target)
+
+
 class LaunchKeyParseTests(unittest.TestCase):
     def test_a_top_level_launch_key_reaches_swarm_and_review(self) -> None:
         from puppetmaster.cli._parser import build_parser
