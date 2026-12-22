@@ -505,6 +505,18 @@ class FixAuditTests(unittest.TestCase):
         self.assertTrue(any(tag.startswith("effort:") for tag in updated[0].tags))
 
 
+class LaunchKeyParseTests(unittest.TestCase):
+    def test_a_top_level_launch_key_reaches_swarm_and_review(self) -> None:
+        from puppetmaster.cli._parser import build_parser
+
+        parser = build_parser()
+        for command in (["swarm", "goal"], ["review", "x"]):
+            with self.subTest(command=command[0]):
+                args = parser.parse_args(["--launch-key", "k1", *command])
+                self.assertEqual(args.launch_key, "k1")
+        self.assertIsNone(parser.parse_args(["swarm", "goal"]).launch_key)
+
+
 class RegistryFileTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

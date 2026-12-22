@@ -628,6 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--launch-key",
+        default=argparse.SUPPRESS,
         help="Optional caller-generated idempotency key for this asynchronous launch.",
     )
     run.add_argument(
@@ -1996,7 +1997,11 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         help="Legacy worker role names; use a generated config for structured assignments.",
     )
-    swarm.add_argument("--launch-key", help="Optional idempotency key for detached launch recovery.")
+    swarm.add_argument(
+        "--launch-key",
+        default=argparse.SUPPRESS,
+        help="Optional idempotency key for detached launch recovery.",
+    )
     swarm.add_argument("--model", help="Optional model pin (disables auto-route unless --auto-route).")
     swarm.add_argument(
         "--timeout-seconds",
@@ -2085,7 +2090,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Alias for --adapter; pass only one.",
     )
     review.add_argument(
-        "--launch-key", help="Optional idempotency key for detached launch recovery."
+        "--launch-key",
+        default=argparse.SUPPRESS,
+        help="Optional idempotency key for detached launch recovery.",
     )
     review.add_argument(
         "--model", help="Optional model pin (disables auto-route unless --auto-route)."
