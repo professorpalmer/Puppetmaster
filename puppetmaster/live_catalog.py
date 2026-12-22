@@ -131,6 +131,17 @@ def _price(value: object) -> Optional[float]:
     return _number(value)
 
 
+def _release(value: object) -> str:
+    """A release date as YYYY-MM-DD, so dates compare as text. A month only is day 1."""
+    text = str(value or "").strip()[:10]
+    if len(text) == 7:
+        text += "-01"
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return ""
+
+
 def _context(value: object) -> int:
     number = _number(value)
     return int(number) if number is not None and number >= 1 else 0
@@ -158,7 +169,7 @@ def reduce_models_dev(raw: object) -> dict[str, dict[str, dict]]:
                 "input": _price(cost.get("input")),
                 "output": _price(cost.get("output")),
                 "context": _context(limit.get("context")),
-                "release": str(entry.get("release_date") or ""),
+                "release": _release(entry.get("release_date")),
             }
         out[vendor] = kept
     return out
@@ -280,7 +291,7 @@ def _catalog_from_cache(cache: dict) -> LiveCatalog:
                     input_per_mtok_usd=_price(entry.get("input")),
                     output_per_mtok_usd=_price(entry.get("output")),
                     context_window=_context(entry.get("context")),
-                    release_date=str(entry.get("release") or ""),
+                    release_date=_release(entry.get("release")),
                 )
                 for name, entry in models.items()
                 if isinstance(entry, dict)
@@ -400,11 +411,8 @@ def _new_id(template: ModelSpec, name: str, taken: set[str]) -> str:
 
 
 def _days_since(release: str, today: date) -> Optional[int]:
-    text = str(release or "")[:10]
-    if len(text) == 7:  # a month only, such as "2026-12"
-        text += "-01"
     try:
-        days = (today - date.fromisoformat(text)).days
+        days = (today - date.fromisoformat(release)).days
     except (TypeError, ValueError):
         return None
     return days if days >= 0 else None

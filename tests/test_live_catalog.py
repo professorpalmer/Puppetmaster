@@ -341,6 +341,15 @@ class EdgeTests(unittest.TestCase):
             self.assertEqual(updated[0].score_provenance, {"source": source}, source)
 
 
+def load_catalog_vendors(models: dict) -> dict:
+    """Vendors as the cache gives them, read through the cache reader."""
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "cache.json"
+        path.write_text(json.dumps({"version": 1, "attempted_at": NOW, "sources": {
+            "models.dev": {"fetched_at": NOW, "data": {"anthropic": models}}}}), encoding="utf-8")
+        return load_catalog(now=NOW, fetch=False, path=path).vendors
+
+
 class FixAuditTests(unittest.TestCase):
     def test_a_new_family_needs_both_live_prices(self) -> None:
         catalog = _catalog(anthropic={
@@ -349,14 +358,26 @@ class FixAuditTests(unittest.TestCase):
         })
         self.assertEqual(plan_additions([_opus55()], catalog, today=TODAY), [])
 
-    def test_a_month_only_release_date_counts(self) -> None:
-        catalog = _catalog(anthropic={
-            "claude-opus-5-5": dict(output_per_mtok_usd=20.0, release_date="2026-09"),
-            "claude-sonnet-5-6": dict(input_per_mtok_usd=2.0, output_per_mtok_usd=10.0,
-                                      release_date="2026-12"),
+    def test_a_month_only_date_is_as_new_as_day_one(self) -> None:
+        catalog = LiveCatalog()
+        catalog.vendors = load_catalog_vendors({
+            "claude-opus-5-5": {"input": 4, "output": 20, "release": "2026-12-01"},
+            "claude-sonnet-5-6": {"input": 2, "output": 10, "release": "2026-12"},
         })
         names = [item.spec.adapter_model_name for item in plan_additions([_opus55()], catalog, today=TODAY)]
         self.assertEqual(names, ["claude-sonnet-5-6"])
+
+    def test_recommend_does_not_disable_for_a_disabled_successor(self) -> None:
+        from puppetmaster.pareto_recommend import apply_pareto_recommendations
+
+        snapshot = {"rows": [], "prior_generation": [
+            {"identities": ["gpt-5"], "successors": ["gpt-5.6-luna"], "reason": "old"}]}
+        gpt5 = _spec(id="cursor/gpt-5", adapter_model_name="gpt-5")
+        luna = _spec(id="cursor/gpt-5-6-luna", adapter_model_name="gpt-5.6-luna", enabled=False,
+                     disabled_reason="off", disabled_authority="user")
+        updated, _ = apply_pareto_recommendations(
+            [gpt5, luna], available_ids=["cursor/gpt-5", "cursor/gpt-5-6-luna"], snapshot=snapshot)
+        self.assertTrue(updated[0].enabled)
 
     def test_a_successor_of_a_retired_row_is_not_retired(self) -> None:
         retired = _opus55(retired=True, retirement_reason="broken build", retirement_authority="user",

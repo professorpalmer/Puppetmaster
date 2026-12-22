@@ -357,6 +357,8 @@ def apply_pareto_recommendations(
         return existing, {"action": "skip", "reason": "disabled"}
     data = snapshot if snapshot is not None else load_pareto_snapshot()
     lanes = _lane_available(existing, available_ids)
+    # A successor that the router cannot use must not disable its predecessor.
+    routable_lanes = _lane_available((spec for spec in existing if spec.is_routable), available_ids)
     workhorses_by_lane = {}
     for lane, available in lanes.items():
         horse = workhorse_row(data, available)
@@ -417,7 +419,8 @@ def apply_pareto_recommendations(
             stamped.append(spec.id)
         if disable_prior_generation and _can_auto_disable(spec):
             for rule in prior_generation_rules(data):
-                if tokens & rule["identities"] and (available & rule["successors"]):
+                successors = routable_lanes.get(lane) or set()
+                if tokens & rule["identities"] and (successors & rule["successors"]):
                     changes["enabled"] = False
                     changes["disabled_reason"] = rule["reason"]
                     changes["disabled_authority"] = "arena_pareto"
