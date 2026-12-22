@@ -1,0 +1,423 @@
+"""Live model discovery: family parse, registry additions, router order.
+
+No test reads the network or the real ``~/.puppetmaster``. Each source is a
+fake fetcher, and each registry is a file in a temporary directory.
+unittest only.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+_HERMETIC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _HERMETIC_DIR not in sys.path:
+    sys.path.insert(0, _HERMETIC_DIR)
+import hermetic_env  # noqa: F401
+
+from puppetmaster.live_catalog import (
+    DISCOVERY_ENV,
+    LiveCatalog,
+    LiveModel,
+    apply_discovery,
+    load_catalog,
+    parse_codex_models,
+    plan_additions,
+    reduce_models_dev,
+    refresh_registry_file,
+)
+from puppetmaster.model_family import parse_family
+from puppetmaster.model_registry import ModelSpec, load_registry, save_registry
+from puppetmaster.pareto_recommend import filter_prior_generation
+
+TODAY = date(2026, 12, 21)
+NOW = 1_800_000_000.0
+
+
+def _spec(**kwargs) -> ModelSpec:
+    defaults = dict(
+        capability_score=90,
+        input_per_mtok_usd=1.0,
+        output_per_mtok_usd=5.0,
+        tags=["tools"],
+        billing="plan",
+    )
+    defaults.update(kwargs)
+    defaults.setdefault("adapter", defaults["id"].split("/", 1)[0])
+    return ModelSpec(**defaults)
+
+
+def _opus55(**kwargs) -> ModelSpec:
+    values = dict(
+        id="claude-code/opus-5-5",
+        adapter_model_name="claude-opus-5-5",
+        capability_score=100,
+        input_per_mtok_usd=4.0,
+        output_per_mtok_usd=20.0,
+        payload_defaults={"extra_args": ["--effort", "medium"]},
+        role_scorecards={"implement": {"score": 0.9}},
+    )
+    values.update(kwargs)
+    return _spec(**values)
+
+
+def _catalog(**vendors) -> LiveCatalog:
+    catalog = LiveCatalog()
+    for vendor, models in vendors.items():
+        if vendor == "codex":
+            catalog.codex = list(models)
+            continue
+        catalog.vendors[vendor] = {
+            name: LiveModel(name=name, **fields) for name, fields in models.items()
+        }
+    return catalog
+
+
+ANTHROPIC = {
+    "claude-opus-5-5": dict(input_per_mtok_usd=4.0, output_per_mtok_usd=20.0,
+                            context_window=1_000_000, release_date="2026-09-22"),
+    "claude-opus-5-6": dict(input_per_mtok_usd=4.0, output_per_mtok_usd=20.0,
+                            context_window=1_000_000, release_date="2026-12-21"),
+    "claude-sonnet-5-6": dict(input_per_mtok_usd=2.0, output_per_mtok_usd=10.0,
+                              context_window=1_000_000, release_date="2026-12-21"),
+}
+
+
+OPUS_ONLY = {name: fields for name, fields in ANTHROPIC.items() if "opus" in name}
+
+
+class FamilyParseTests(unittest.TestCase):
+    def test_vendor_shapes(self) -> None:
+        cases = {
+            "claude-opus-5-6": ("anthropic", "claude-opus", (5, 6)),
+            "claude-opus-5": ("anthropic", "claude-opus", (5, 0)),
+            "claude-fable-5-2": ("anthropic", "claude-fable", (5, 2)),
+            "gpt-6.1-sol": ("openai", "gpt-sol", (6, 1)),
+            "gpt-6-luna": ("openai", "gpt-luna", (6, 0)),
+            "gpt-5.5": ("openai", "gpt", (5, 5)),
+            "gemini-4-neon": ("google", "gemini-neon", (4, 0)),
+            "gemini-3.8-flash": ("google", "gemini-flash", (3, 8)),
+            "gemini-helium": ("google", "gemini-helium", ()),
+        }
+        for name, (vendor, family, version) in cases.items():
+            parsed = parse_family(name)
+            self.assertIsNotNone(parsed, name)
+            self.assertEqual((parsed.vendor, parsed.family, parsed.version), (vendor, family, version), name)
+
+    def test_a_two_word_tier_is_its_own_family(self) -> None:
+        self.assertEqual(parse_family("gemini-3.5-flash-lite").family, "gemini-flash-lite")
+        self.assertFalse(parse_family("gemini-3.5-flash-lite").simple_tier)
+
+    def test_variants_and_snapshots_have_no_family(self) -> None:
+        for name in (
+            "claude-opus-5-5@default",
+            "claude-haiku-4-5-20251001",
+            "gemini-flash-latest",
+            "gemini-3.5-live-translate-preview",
+            "gpt-6.2-sol-healthcare",
+            "deepseek-v4-flash",
+            "",
+        ):
+            self.assertIsNone(parse_family(name), name)
+
+
+class SourceParseTests(unittest.TestCase):
+    def test_codex_list_keeps_only_picker_models(self) -> None:
+        text = json.dumps({"models": [
+            {"slug": "gpt-6.1-sol", "visibility": "list"},
+            {"slug": "gpt-reserve", "visibility": "hide"},
+            {"slug": "gpt-6-luna", "visibility": "list"},
+        ]})
+        self.assertEqual(parse_codex_models(text), ["gpt-6.1-sol", "gpt-6-luna"])
+
+    def test_models_dev_keeps_tool_models_of_known_families(self) -> None:
+        raw = {
+            "anthropic": {"models": {
+                "claude-opus-5-6": {"tool_call": True, "cost": {"input": 4, "output": 20},
+                                    "limit": {"context": 1000000}, "release_date": "2026-12-21"},
+                "claude-opus-5-6-20261221": {"tool_call": True, "cost": {"input": 4, "output": 20}},
+                "claude-embed": {"tool_call": False},
+            }},
+            "mistral": {"models": {"mistral-large": {"tool_call": True}}},
+        }
+        reduced = reduce_models_dev(raw)
+        self.assertEqual(list(reduced["anthropic"]), ["claude-opus-5-6"])
+        self.assertEqual(reduced["anthropic"]["claude-opus-5-6"]["output"], 20.0)
+        self.assertNotIn("mistral", reduced)
+
+
+class PlanAdditionTests(unittest.TestCase):
+    def test_successor_copies_the_predecessor_settings(self) -> None:
+        additions = plan_additions([_opus55()], _catalog(anthropic=OPUS_ONLY), today=TODAY)
+        self.assertEqual([item.spec.id for item in additions], ["claude-code/opus-5-6"])
+        spec = additions[0].spec
+        self.assertEqual(spec.adapter_model_name, "claude-opus-5-6")
+        self.assertEqual(spec.capability_score, 100)
+        self.assertEqual(spec.payload_defaults, {"extra_args": ["--effort", "medium"]})
+        self.assertEqual(spec.role_scorecards, {"implement": {"score": 0.9}})
+        self.assertEqual(spec.billing, "plan")
+        self.assertEqual(spec.context_window, 1_000_000)
+        self.assertIn("discovered", spec.tags)
+        self.assertEqual(spec.score_provenance["from"], "claude-code/opus-5-5")
+
+    def test_only_the_newest_version_of_a_family_comes_in(self) -> None:
+        models = dict(OPUS_ONLY)
+        models["claude-opus-5-7"] = dict(ANTHROPIC["claude-opus-5-6"])
+        additions = plan_additions([_opus55()], _catalog(anthropic=models), today=TODAY)
+        self.assertEqual([item.spec.adapter_model_name for item in additions], ["claude-opus-5-7"])
+
+    def test_disabled_template_gives_a_disabled_successor(self) -> None:
+        fable = _spec(
+            id="claude-code/fable-5-1", adapter_model_name="claude-fable-5-1",
+            capability_score=100, enabled=False, disabled_reason="owner switch",
+            disabled_authority="user",
+        )
+        catalog = _catalog(anthropic={"claude-fable-5-2": dict(
+            input_per_mtok_usd=8.0, output_per_mtok_usd=40.0, release_date="2026-11-09")})
+        additions = plan_additions([fable], catalog, today=TODAY)
+        self.assertEqual(len(additions), 1)
+        self.assertFalse(additions[0].spec.is_routable)
+
+    def test_a_present_or_older_version_adds_nothing(self) -> None:
+        opus56 = _opus55(id="claude-code/opus-5-6", adapter_model_name="claude-opus-5-6")
+        self.assertEqual(plan_additions([opus56], _catalog(anthropic=OPUS_ONLY), today=TODAY), [])
+
+    def test_existing_rows_do_not_change(self) -> None:
+        registry = [_opus55()]
+        merged, report = apply_discovery(registry, _catalog(anthropic=ANTHROPIC), today=TODAY)
+        self.assertEqual(merged[0], registry[0])
+        self.assertEqual(report["added"][0]["rule"], "successor")
+
+    def test_codex_lane_reads_the_codex_list_not_models_dev(self) -> None:
+        terra = _spec(id="codex/gpt-5-6-terra", adapter_model_name="gpt-5.6-terra", capability_score=98)
+        catalog = _catalog(
+            openai={"gpt-6.2-terra": dict(output_per_mtok_usd=5.0, release_date="2026-12-01")},
+            codex=["gpt-6.1-terra"],
+        )
+        additions = plan_additions([terra], catalog, today=TODAY)
+        self.assertEqual([item.spec.id for item in additions], ["codex/gpt-6-1-terra"])
+
+    def test_agentic_lane_uses_its_provider_vendor(self) -> None:
+        gemini = _spec(
+            id="agentic/gemini-3-7-flash", adapter="agentic", adapter_model_name="gemini-3.7-flash",
+            payload_defaults={"provider": "gemini"}, billing="api",
+        )
+        catalog = _catalog(google={"gemini-3.8-flash": dict(
+            output_per_mtok_usd=7.5, release_date="2026-09-02")})
+        additions = plan_additions([gemini], catalog, today=TODAY)
+        self.assertEqual(len(additions), 1)
+        self.assertEqual(additions[0].spec.payload_defaults, {"provider": "gemini"})
+
+
+class NewFamilyTests(unittest.TestCase):
+    GOOGLE = {
+        "gemini-3.7-flash": dict(output_per_mtok_usd=7.5, release_date="2026-08-13"),
+        "gemini-4-argon": dict(input_per_mtok_usd=4.0, output_per_mtok_usd=20.0,
+                               context_window=1_048_576, release_date="2026-10-13"),
+        "gemini-4-neon": dict(input_per_mtok_usd=3.0, output_per_mtok_usd=15.0,
+                              release_date="2026-11-18"),
+        "gemini-2-ultra": dict(output_per_mtok_usd=30.0, release_date="2026-01-05"),
+        "gemini-4-flash-lite": dict(output_per_mtok_usd=2.0, release_date="2026-12-01"),
+    }
+
+    def _registry(self) -> list[ModelSpec]:
+        return [
+            _opus55(),
+            _spec(id="claude-code/sonnet-5-5", adapter_model_name="claude-sonnet-5-5",
+                  capability_score=99, output_per_mtok_usd=10.0),
+            _spec(id="antigravity/gemini-3-7-flash", adapter_model_name="gemini-3.7-flash",
+                  capability_score=92, output_per_mtok_usd=2.0, tags=["tools", "antigravity"]),
+        ]
+
+    def _catalog(self) -> LiveCatalog:
+        anthropic = dict(ANTHROPIC)
+        anthropic["claude-sonnet-5-5"] = dict(output_per_mtok_usd=10.0, release_date="2026-09-28")
+        return _catalog(anthropic={k: v for k, v in anthropic.items() if k.endswith("5-5")},
+                        google=self.GOOGLE)
+
+    def test_new_family_rank_follows_its_price(self) -> None:
+        additions = {
+            item.spec.adapter_model_name: item
+            for item in plan_additions(self._registry(), self._catalog(), today=TODAY)
+        }
+        self.assertEqual(sorted(additions), ["gemini-4-argon", "gemini-4-neon"])
+        argon = additions["gemini-4-argon"].spec
+        self.assertEqual(argon.id, "antigravity/gemini-4-argon")
+        self.assertEqual(argon.capability_score, 99)  # priced like Opus 5.5
+        self.assertEqual(additions["gemini-4-neon"].spec.capability_score, 98)  # like Sonnet 5.5
+        self.assertEqual(argon.tags, sorted({"tools", "antigravity", "discovered", "new-family"}))
+        self.assertEqual(argon.output_per_mtok_usd, 20.0)
+        self.assertEqual(argon.score_provenance["settings_from"], "antigravity/gemini-3-7-flash")
+
+    def test_a_discovered_family_is_not_an_anchor(self) -> None:
+        registry = self._registry()
+        guessed = _spec(
+            id="antigravity/gemini-4-hydrogen", adapter_model_name="gemini-4-hydrogen",
+            capability_score=99, score_provenance={"source": "discovered_new_family"},
+        )
+        catalog = self._catalog()
+        catalog.vendors["google"]["gemini-4-hydrogen"] = LiveModel(
+            name="gemini-4-hydrogen", output_per_mtok_usd=1.0, release_date="2026-11-12")
+        catalog.vendors["google"]["gemini-helium"] = LiveModel(
+            name="gemini-helium", output_per_mtok_usd=1.0, release_date="2026-12-18")
+        additions = {
+            item.spec.adapter_model_name: item.spec
+            for item in plan_additions(registry + [guessed], catalog, today=TODAY)
+        }
+        # The cheapest proven model (Flash, 92) anchors it, not the 99 guess.
+        self.assertEqual(additions["gemini-helium"].capability_score, 91)
+
+
+class RegistryFileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.path = root / "models.json"
+        save_registry([_opus55()], self.path)
+        document = json.loads(self.path.read_text(encoding="utf-8"))
+        document["models"][0]["future_field"] = {"kept": True}
+        self.path.write_text(json.dumps(document), encoding="utf-8")
+        self.calls = {"models.dev": 0, "codex": 0}
+        env = {"PUPPETMASTER_APP_STATE_ROOT": str(root / "state"), DISCOVERY_ENV: "1",
+               "PUPPETMASTER_AUTODISCOVER": "1"}
+        patcher = patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _fetchers(self, fail: bool = False):
+        def models_dev():
+            self.calls["models.dev"] += 1
+            if fail:
+                raise OSError("offline")
+            return {"anthropic": {name: {"input": f.get("input_per_mtok_usd"),
+                                         "output": f.get("output_per_mtok_usd"),
+                                         "context": f.get("context_window", 0),
+                                         "release": f.get("release_date", "")}
+                                  for name, f in ANTHROPIC.items()}}
+
+        def codex():
+            self.calls["codex"] += 1
+            return None
+
+        return {"models.dev": models_dev, "codex": codex}
+
+    def test_refresh_appends_and_keeps_unknown_fields(self) -> None:
+        report = refresh_registry_file(self.path, fetchers=self._fetchers(), now=NOW)
+        self.assertEqual(report["action"], "added")
+        rows = json.loads(self.path.read_text(encoding="utf-8"))["models"]
+        self.assertEqual(rows[0]["future_field"], {"kept": True})
+        self.assertEqual([row["id"] for row in rows],
+                         ["claude-code/opus-5-5", "claude-code/opus-5-6", "claude-code/sonnet-5-6"])
+        self.assertIn("claude-code/opus-5-6", {spec.id for spec in load_registry(self.path)})
+        again = refresh_registry_file(self.path, fetchers=self._fetchers(), now=NOW + 60)
+        self.assertEqual(again["action"], "current")
+        self.assertEqual(self.calls["models.dev"], 1)  # cache, not a second read
+
+    def test_dry_run_writes_nothing(self) -> None:
+        before = self.path.read_bytes()
+        report = refresh_registry_file(self.path, apply=False, fetchers=self._fetchers(), now=NOW)
+        self.assertEqual(report["action"], "planned")
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_off_switch(self) -> None:
+        before = self.path.read_bytes()
+        with patch.dict(os.environ, {DISCOVERY_ENV: "0"}):
+            report = refresh_registry_file(self.path, fetchers=self._fetchers(), now=NOW)
+        self.assertEqual(report["action"], "off")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.calls["models.dev"], 0)
+
+    def test_failed_source_keeps_old_data_and_waits_to_retry(self) -> None:
+        load_catalog(now=NOW, fetchers=self._fetchers())
+        stale = NOW + 7 * 3600
+        catalog = load_catalog(now=stale, fetchers=self._fetchers(fail=True))
+        self.assertIn("claude-opus-5-6", catalog.vendors["anthropic"])
+        self.assertIn("models.dev", catalog.errors)
+        load_catalog(now=stale + 60, fetchers=self._fetchers(fail=True))
+        self.assertEqual(self.calls["models.dev"], 2)  # no retry within the hour
+        load_catalog(now=stale + 60, force=True, fetchers=self._fetchers())
+        self.assertEqual(self.calls["models.dev"], 3)
+
+    def test_cli_refresh_dry_run(self) -> None:
+        from puppetmaster.cli._dispatch import main
+
+        out = io.StringIO()
+        with patch("puppetmaster.live_catalog._default_fetchers", return_value=self._fetchers()), \
+                redirect_stdout(out):
+            code = main(["models", "refresh", "--registry-path", str(self.path), "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("claude-code/opus-5-6", out.getvalue())
+
+
+class NewerVersionRouteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.old = _opus55()
+        self.new = _opus55(id="claude-code/opus-5-6", adapter_model_name="claude-opus-5-6")
+
+    def test_newer_version_skips_the_older_one(self) -> None:
+        kept, rejected = filter_prior_generation([self.old, self.new])
+        self.assertEqual([spec.id for spec in kept], [self.new.id])
+        self.assertIn("newer version claude-opus-5-6", rejected[0][1])
+
+    def test_route_picks_the_newer_version_on_a_tie(self) -> None:
+        from puppetmaster.router import TaskSignals, route_task
+
+        decision = route_task(
+            TaskSignals(instruction="refactor the auth module", role="implement"),
+            [self.old, self.new],
+            policy="quality",
+        )
+        self.assertEqual(decision.model.id, self.new.id)
+
+    def test_newer_version_keeps_the_tie_place_of_the_version_it_replaces(self) -> None:
+        # Registry order decides ties between families. A discovered row is
+        # appended to the file, so without the move another family that sat
+        # between the two Opus rows (here Fable) won the tie.
+        from puppetmaster.router import TaskSignals, route_task
+
+        fable = _spec(id="claude-code/fable-5", adapter_model_name="claude-fable-5",
+                      capability_score=100, input_per_mtok_usd=4.0, output_per_mtok_usd=20.0)
+        kept, _ = filter_prior_generation([self.old, fable, self.new])
+        self.assertEqual([spec.id for spec in kept], [self.new.id, fable.id])
+        decision = route_task(
+            TaskSignals(instruction="refactor the auth module", role="implement"),
+            [self.old, fable, self.new],
+            policy="quality",
+        )
+        self.assertEqual(decision.model.id, self.new.id)
+
+    def test_older_version_stays_when_the_newer_one_is_not_a_candidate(self) -> None:
+        # An allowlist or a fallback that removed opus-5-6 must not empty the set.
+        kept, _ = filter_prior_generation([self.old], presence=[self.old, self.new])
+        self.assertEqual([spec.id for spec in kept], [self.old.id])
+
+    def test_a_lower_scored_newer_version_does_not_win(self) -> None:
+        weak = _opus55(id="claude-code/opus-5-6", adapter_model_name="claude-opus-5-6",
+                       capability_score=0)
+        kept, _ = filter_prior_generation([self.old, weak])
+        self.assertEqual({spec.id for spec in kept}, {self.old.id, weak.id})
+
+    def test_other_lanes_and_families_are_not_touched(self) -> None:
+        cursor_old = _spec(id="cursor/claude-opus-5-5", adapter_model_name="claude-opus-5-5",
+                           capability_score=100)
+        sonnet = _spec(id="claude-code/sonnet-5-5", adapter_model_name="claude-sonnet-5-5",
+                       capability_score=99)
+        kept, _ = filter_prior_generation([cursor_old, sonnet, self.new])
+        self.assertEqual({spec.id for spec in kept}, {cursor_old.id, sonnet.id, self.new.id})
+
+    def test_generation_filter_switch_turns_it_off(self) -> None:
+        with patch.dict(os.environ, {"PUPPETMASTER_GENERATION_FILTER": "0"}):
+            kept, _ = filter_prior_generation([self.old, self.new])
+        self.assertEqual(len(kept), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

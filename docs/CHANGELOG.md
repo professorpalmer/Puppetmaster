@@ -1,3 +1,14 @@
+## v1.57.0 — 2026-12-21
+
+**New Anthropic, OpenAI and Google models join the registry by themselves, and the router uses the newest version.**
+
+- Live model discovery (`puppetmaster/live_catalog.py`, `puppetmaster/model_family.py`). Before an auto-routed job, Puppetmaster reads models.dev (`https://models.dev/api.json`, public, no key) and `codex debug models` at most once each 6 hours, and adds what is new to the registry. A failed read keeps the last good list and waits one hour before it tries again. Before, each new model needed a hand edit or a new release of the curated lists.
+- A new version of a family that a lane already has (`claude-opus-5-6` after `claude-opus-5-5`, `gemini-3.8-flash` after `gemini-3.7-flash`, `gpt-6.1-terra` after `gpt-5.6-terra`) copies the newest row of that family: capability, tags, billing, effort and other `payload_defaults`, enabled state and role cards. A disabled template gives a disabled row, so an owner switch (Fable) stays off.
+- A new family that a lane does not have yet (Gemini 4 Argon, Neon, Carbon, Hydrogen, Helium) comes in when it has a one-word tier, a live price and a recent release date. Its rank is one point below the strongest proven model of any lane that does not cost more, so a proven model wins a tie until there is evidence.
+- The router skips an older version when a newer version of the same family is also eligible on the same lane and has the same or a higher capability. Before, `claude-opus-5-6` at capability 100 lost the tie to `claude-opus-5-5` because the router keeps the first entry. This also changes rows that are already in a registry: for example `claude-code/opus-5` now gives way to `claude-code/opus-5-5`, and `claude-code/haiku-4-5` to `claude-code/haiku-5-5`. An allowlist, a cost cap or a fallback that removes the newer version keeps the older one. Marionette stamps an allowlist from its Models toggles, so a discovered row routes there only after the user turns it on.
+- `puppetmaster models refresh [--dry-run] [--json]` reads the lists now. `PUPPETMASTER_MODEL_DISCOVERY=0` (or `PUPPETMASTER_AUTODISCOVER=0`) turns discovery off. `PUPPETMASTER_GENERATION_FILTER=0` turns the newer-version rule off.
+- Discovery never changes or removes a row that is in the registry. New rows go to the end of the file under the registry lock, with the tag `discovered` and a note that names the source row.
+
 ## v1.56.3 — 2026-12-20
 
 **A steer reaches the task it is for, also when a native Codex steer is refused, unanswered, or sent to many tasks.**

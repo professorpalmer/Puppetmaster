@@ -2225,6 +2225,11 @@ class Orchestrator:
             if registry_cache is None or registry_path != requested_registry_path:
                 registry_path = requested_registry_path
                 registry_reconciliation = None
+                from puppetmaster.live_catalog import refresh_registry_file
+
+                discovery_report = refresh_registry_file(registry_path)
+                if discovery_report.get("added"):
+                    self.store.emit(job.id, "router.models_discovered", discovery_report)
                 registry_cache = load_registry(registry_path)
                 from puppetmaster.static_catalog import reconcile_agentic_catalog
 

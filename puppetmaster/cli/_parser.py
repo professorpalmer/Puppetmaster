@@ -2699,6 +2699,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     models_sync.add_argument("--json", action="store_true", help="Emit JSON.")
+    models_refresh = models_sub.add_parser(
+        "refresh",
+        help=(
+            "Read the live model lists now (models.dev and `codex debug models`) "
+            "and add the new versions and new families to the registry. Job "
+            "routing does this by itself every 6 hours."
+        ),
+    )
+    models_refresh.add_argument("--registry-path", help="Override the registry path.")
+    models_refresh.add_argument(
+        "--dry-run", action="store_true", help="Show the additions. Do not write them."
+    )
+    models_refresh.add_argument("--json", action="store_true", help="Emit JSON.")
     models_list = models_sub.add_parser(
         "list",
         help="Print the model registry.",

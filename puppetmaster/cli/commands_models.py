@@ -648,6 +648,9 @@ def _run_models_subcommand(args) -> int:
     if args.models_command == "sync":
         return _run_models_sync(args, path)
 
+    if args.models_command == "refresh":
+        return _run_models_refresh(args, path)
+
     if args.models_command == "list":
         try:
             specs = load_registry(path)
@@ -702,6 +705,37 @@ def _run_models_subcommand(args) -> int:
         return _run_models_import_observations(args)
 
     raise SystemExit(f"unknown models subcommand: {args.models_command}")
+
+
+def _run_models_refresh(args, path: Path) -> int:
+    """Read the live model lists now and add what is new to the registry."""
+    from puppetmaster.live_catalog import refresh_registry_file
+
+    report = refresh_registry_file(path, apply=not args.dry_run, force=True)
+    if args.json:
+        print(json.dumps({"path": str(path), **report}, indent=2))
+    else:
+        for source, error in sorted((report.get("errors") or {}).items()):
+            print(f"warning: {source}: {error}", file=sys.stderr)
+        added = report.get("added") or []
+        verb = "Would add" if args.dry_run else "Added"
+        if added:
+            print(f"{verb} {len(added)} model(s)  ({path})")
+            for row in added:
+                state = "" if row["enabled"] else "  [disabled, like its template]"
+                print(
+                    f"  {row['id']:<32} {row['rule']:<10} from {row['from']}"
+                    f"  cap {row['capability']}{state}"
+                )
+        elif report.get("action") == "no_registry":
+            print(f"error: no model registry at {path}; run `puppetmaster models init`", file=sys.stderr)
+            return 1
+        elif report.get("action") == "unavailable":
+            print(f"error: {report.get('error')}", file=sys.stderr)
+            return 1
+        else:
+            print(f"Registry has every model the live lists name  ({path})")
+    return 1 if report.get("action") in ("unavailable", "no_registry") else 0
 
 
 def _run_models_sync(args, path: Path) -> int:

@@ -21,6 +21,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from puppetmaster.model_family import parse_family
 from puppetmaster.model_registry import ModelSpec, normalize_model_token
 
 PARETO_RECOMMEND_ENV = "PUPPETMASTER_PARETO_RECOMMEND"
@@ -216,9 +217,10 @@ def filter_prior_generation(
     """
     if not generation_filter_enabled() or not candidates:
         return list(candidates), []
+    candidates, family_rejected = _drop_older_versions(candidates)
     rules = prior_generation_rules(snapshot)
     if not rules:
-        return list(candidates), []
+        return list(candidates), family_rejected
     inventory = [
         spec
         for spec in (presence if presence is not None else candidates)
@@ -264,7 +266,60 @@ def filter_prior_generation(
             still_rejected.append((spec, reason))
         else:
             kept.append(spec)
-    return kept, still_rejected
+    return kept, family_rejected + still_rejected
+
+
+def _drop_older_versions(
+    candidates: list[ModelSpec],
+) -> tuple[list[ModelSpec], list[tuple[ModelSpec, str]]]:
+    """Skip a row when a newer version of its family is also a candidate.
+
+    Only the candidates count, not the whole registry: when an allowlist, a
+    cost cap or a fallback removes the newer version, the older one stays.
+    The newer row must be on the same lane and must not have a lower
+    capability, so an owner who scored a new model lower keeps the old one.
+    """
+    versions: dict[tuple[tuple[str, str], str], list[tuple[tuple[int, ...], ModelSpec]]] = {}
+    keyed: dict[str, tuple[tuple[tuple[str, str], str], tuple[int, ...]]] = {}
+    for spec in candidates:
+        family = parse_family(spec.adapter_model_name)
+        if family is None or not family.version:
+            continue
+        key = (spec_lane(spec), family.family)
+        keyed[spec.id] = (key, family.version)
+        if spec.is_routable:
+            versions.setdefault(key, []).append((family.version, spec))
+    replacement: dict[str, ModelSpec] = {}
+    for spec in candidates:
+        if spec.id not in keyed:
+            continue
+        key, version = keyed[spec.id]
+        newer = max(
+            (
+                item
+                for item in versions.get(key, ())
+                if item[0] > version and item[1].capability_score >= spec.capability_score
+            ),
+            key=lambda item: item[0],
+            default=None,
+        )
+        if newer is not None:
+            replacement[spec.id] = newer[1]
+    # The newest version takes the list place of the first version it
+    # replaces. The router keeps the first entry on a tie, so the order of
+    # the registry still decides ties between families.
+    kept: list[ModelSpec] = []
+    placed: set[str] = set()
+    rejected: list[tuple[ModelSpec, str]] = []
+    for spec in candidates:
+        newer = replacement.get(spec.id)
+        if newer is not None:
+            rejected.append((spec, f"newer version {newer.adapter_model_name} is eligible"))
+        chosen = newer or spec
+        if chosen.id not in placed:
+            placed.add(chosen.id)
+            kept.append(chosen)
+    return kept, rejected
 
 
 def _can_overwrite_score(spec: ModelSpec) -> bool:

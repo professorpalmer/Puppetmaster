@@ -243,6 +243,54 @@ python -m puppetmaster models set claude-code/haiku-5-5 enabled=true disabled_re
 - A write changes the registry digest. A task with a model pin that was
   queued before the write fails at dispatch. Start it again.
 
+## New models join by themselves
+
+When Anthropic, OpenAI or Google ship a model, you do not add it by hand.
+Before an auto-routed job, Puppetmaster reads two live lists at most once
+each 6 hours:
+
+- models.dev (`https://models.dev/api.json`): names, prices, context sizes
+  and release dates of Anthropic, OpenAI and Google models.
+- `codex debug models`: the models that your Codex sign-in lists.
+
+A lane is one adapter (`claude-code`, `codex`, `antigravity`), or one
+`agentic` / `hermes` provider (`anthropic`, `openai`, `openai-api`,
+`gemini`). Each lane reads the list of its own vendor. Two rules add a row:
+
+- **New version of a family.** `claude-opus-5-6` after `claude-opus-5-5`,
+  `gemini-3.8-flash` after `gemini-3.7-flash`, `gpt-6.1-terra` after
+  `gpt-5.6-terra`. The new row copies the newest row of that family:
+  capability, tags, billing, effort and other `payload_defaults`, enabled
+  state and role cards. It gets the live price and context. Only the
+  newest version of each family comes in.
+- **New family.** A family that the lane does not have yet, for example
+  `gemini-4-neon` or `gemini-4-argon`. It must have a one-word tier, a
+  live price, and a release date in the last year that is not older than
+  the newest model of the lane. Its settings come from the strongest row
+  of the lane. Its capability is one point below the strongest proven
+  model of any lane that does not cost more. Set a real score with
+  `puppetmaster models set` when you have evidence.
+
+The router then skips an older version when a newer version of the same
+family is also eligible on the same lane and has the same or a higher
+capability. An allowlist, a cost cap or a fallback that removes the newer
+version keeps the older one. A pin still runs the exact model you named.
+
+- Discovery never changes or removes a row that is in your registry. New
+  rows go to the end of the file with the tag `discovered`.
+- A disabled template gives a disabled new row. Your on and off choices
+  carry over to the next version.
+- A failed read keeps the last good list and waits one hour before it
+  tries again. The job does not wait for a failed source.
+- `PUPPETMASTER_MODEL_DISCOVERY=0` (or `PUPPETMASTER_AUTODISCOVER=0`)
+  turns discovery off. `PUPPETMASTER_GENERATION_FILTER=0` turns the
+  newer-version rule off.
+
+```bash
+python -m puppetmaster models refresh --dry-run   # read the lists now and show the additions
+python -m puppetmaster models refresh             # read the lists now and add them
+```
+
 ## Quick start
 
 ```bash
