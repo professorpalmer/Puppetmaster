@@ -616,7 +616,8 @@ class ReleaseAuditTests(unittest.TestCase):
         for change in ({"capability_score": True}, {"context_window": 1.5},
                        {"input_per_mtok_usd": True}, {"input_per_mtok_usd": 10**400},
                        {"output_token_multiplier": 10**400}, {"tags": "tools"}, {"notes": None},
-                       {"enabled": False, "disabled_reason": " ", "disabled_authority": "user"}):
+                       {"enabled": False, "disabled_reason": " ", "disabled_authority": "user"},
+                       {"enabled": False, "disabled_reason": " ", "disabled_authority": " "}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 _opus55(**change)
 

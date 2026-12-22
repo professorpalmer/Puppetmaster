@@ -153,6 +153,8 @@ class ModelSpec:
         ):
             if not isinstance(value, str):
                 raise ValueError(f"{field_name} for {self.id} must be a string")
+            if value and not value.strip():
+                raise ValueError(f"{field_name} for {self.id} must not be blank")
         if bool(self.disabled_reason.strip()) != bool(self.disabled_authority.strip()):
             missing = "authority" if self.disabled_reason.strip() else "reason"
             raise ValueError(f"disabled {missing} for {self.id} must be non-empty")
