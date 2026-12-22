@@ -527,6 +527,13 @@ class LaunchKeyParseTests(unittest.TestCase):
             with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     parser.parse_args([command, "--timeout-seconds", "0", "goal"])
+        for argv in (["prewalk", "--verify-timeout-seconds", "0", "goal"],
+                     ["repair-codegraph", "--rebuild-timeout-seconds", "0"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(argv)
+                parser.parse_args([*argv[:-2 if argv[0] == "prewalk" else -1], "5",
+                                   *(["goal"] if argv[0] == "prewalk" else [])])
 
 
 class RegistryFileTests(unittest.TestCase):

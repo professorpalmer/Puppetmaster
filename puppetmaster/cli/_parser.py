@@ -1911,7 +1911,7 @@ def build_parser() -> argparse.ArgumentParser:
     prewalk.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     prewalk.add_argument(
         "--verify-timeout-seconds",
-        type=int,
+        type=_positive_seconds,
         default=None,
         help="Verify-stage timeout (default: --timeout-seconds or 600).",
     )
@@ -2468,7 +2468,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     repair.add_argument(
         "--rebuild-timeout-seconds",
-        type=int,
+        type=_positive_seconds,
         default=180,
         help="Hard timeout for the rebuild step (default: 180).",
     )
