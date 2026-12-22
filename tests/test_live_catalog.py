@@ -610,6 +610,14 @@ class ReleaseAuditTests(unittest.TestCase):
         from puppetmaster.live_catalog import _report
 
         self.assertFalse(_report([], LiveCatalog(vendors={"anthropic": {}}))["lists_read"])
+        self.assertFalse(_report([], LiveCatalog(codex=[]))["lists_read"])
+
+    def test_spec_fields_have_their_types(self) -> None:
+        for change in ({"capability_score": True}, {"context_window": 1.5},
+                       {"input_per_mtok_usd": True}, {"tags": "tools"}, {"notes": None},
+                       {"enabled": False, "disabled_reason": " ", "disabled_authority": "user"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                _opus55(**change)
 
     def test_keys_options_before_the_subcommand_are_kept(self) -> None:
         from puppetmaster.cli._parser import build_parser
