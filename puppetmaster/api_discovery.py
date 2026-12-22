@@ -23,6 +23,7 @@ import json
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import replace
 from typing import Callable, Mapping, Optional
@@ -37,6 +38,7 @@ HttpGetter = Callable[[str, Mapping[str, str]], "tuple[int, str]"]
 _DEFAULT_DISCOVERED_CAPABILITY = 60
 
 _ANTHROPIC_VERSION = "2023-06-01"
+_ANTHROPIC_MAX_PAGES = 50
 
 
 class ApiDiscoveryError(RuntimeError):
@@ -94,11 +96,26 @@ def fetch_anthropic_models(
 
     base = anthropic_driver_base_url(env.get("ANTHROPIC_BASE_URL") or "")
     get = getter or _default_getter
-    status, body = get(
-        f"{base}/models",
-        {"x-api-key": api_key, "anthropic-version": _ANTHROPIC_VERSION},
-    )
-    return _parse_models_response("anthropic", status, body)
+    headers = {"x-api-key": api_key, "anthropic-version": _ANTHROPIC_VERSION}
+    out: list[dict] = []
+    after = ""
+    # The list is paged (default 20 per page): follow has_more / last_id.
+    for _ in range(_ANTHROPIC_MAX_PAGES):
+        query = f"?limit=1000&after_id={urllib.parse.quote(after)}" if after else "?limit=1000"
+        status, body = get(f"{base}/models{query}", headers)
+        page = _parse_models_response("anthropic", status, body)
+        out.extend(page)
+        try:
+            payload = json.loads(body or "{}")
+        except json.JSONDecodeError:
+            break
+        last = payload.get("last_id") if isinstance(payload, dict) else None
+        if not (isinstance(payload, dict) and payload.get("has_more") is True and last and page):
+            break
+        if str(last) == after:
+            break
+        after = str(last)
+    return out
 
 
 def _parse_models_response(platform: str, status: int, body: str) -> list[dict]:

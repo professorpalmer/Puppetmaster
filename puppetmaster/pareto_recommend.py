@@ -408,7 +408,6 @@ def apply_pareto_recommendations(
                 and matched_row.get("recommended_capability") is not None
             ):
                 changes["capability_score"] = int(matched_row["recommended_capability"])
-            if _can_overwrite_score(spec):
                 changes["score_provenance"] = {
                     "source": "arena_pareto",
                     "bundle_id": data.get("bundle_id"),

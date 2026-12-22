@@ -36,7 +36,20 @@ class AnthropicBaseUrlTests(unittest.TestCase):
 
             with self.subTest(value=value):
                 fetch_anthropic_models(env={"ANTHROPIC_API_KEY": "x", "ANTHROPIC_BASE_URL": value}, getter=get)
-                self.assertEqual(asked, [f"{want}/models"])
+                self.assertEqual(asked, [f"{want}/models?limit=1000"])
+
+    def test_model_list_reads_every_page(self) -> None:
+        pages = {
+            "?limit=1000": {"data": [{"id": "claude-a"}], "has_more": True, "last_id": "claude-a"},
+            "?limit=1000&after_id=claude-a": {"data": [{"id": "claude-b"}], "has_more": False,
+                                               "last_id": "claude-b"},
+        }
+
+        def get(url, headers):
+            return 200, json.dumps(pages[url.split("/models", 1)[1]])
+
+        models = fetch_anthropic_models(env={"ANTHROPIC_API_KEY": "x"}, getter=get)
+        self.assertEqual([m["id"] for m in models], ["claude-a", "claude-b"])
 
 
 if __name__ == "__main__":
