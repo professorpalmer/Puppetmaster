@@ -90,7 +90,9 @@ def fetch_anthropic_models(
             "ANTHROPIC_API_KEY is not set — cannot enumerate Anthropic models. "
             "(Claude Code itself may still run via OAuth; this is for discovery only.)"
         )
-    base = env.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1").rstrip("/")
+    from puppetmaster.providers import anthropic_driver_base_url
+
+    base = anthropic_driver_base_url(env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com")
     get = getter or _default_getter
     status, body = get(
         f"{base}/models",

@@ -1,0 +1,44 @@
+from __future__ import annotations
+
+import json
+import unittest
+
+from puppetmaster import providers
+from puppetmaster.api_discovery import fetch_anthropic_models
+
+
+class AnthropicBaseUrlTests(unittest.TestCase):
+    """``ANTHROPIC_BASE_URL`` has no ``/v1`` in the Anthropic SDK and Claude Code."""
+
+    CASES = {
+        "https://api.anthropic.com": "https://api.anthropic.com/v1",
+        "https://api.anthropic.com/": "https://api.anthropic.com/v1",
+        "https://api.anthropic.com/v1": "https://api.anthropic.com/v1",
+        "https://proxy.test/anthropic/v1/": "https://proxy.test/anthropic/v1",
+        "  ": "https://api.anthropic.com/v1",
+    }
+
+    def test_worker_base_url_always_has_v1(self) -> None:
+        desc = providers.get_provider("anthropic")
+        assert desc is not None
+        for value, want in self.CASES.items():
+            with self.subTest(value=value):
+                self.assertEqual(providers.resolve_base_url(desc, {"ANTHROPIC_BASE_URL": value}), want)
+
+    def test_model_list_asks_the_v1_endpoint(self) -> None:
+        for value, want in self.CASES.items():
+            if not value.strip():
+                continue
+            asked = []
+
+            def get(url, headers):
+                asked.append(url)
+                return 200, json.dumps({"data": []})
+
+            with self.subTest(value=value):
+                fetch_anthropic_models(env={"ANTHROPIC_API_KEY": "x", "ANTHROPIC_BASE_URL": value}, getter=get)
+                self.assertEqual(asked, [f"{want}/models"])
+
+
+if __name__ == "__main__":
+    unittest.main()
