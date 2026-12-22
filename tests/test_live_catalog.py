@@ -593,6 +593,24 @@ class ReleaseAuditTests(unittest.TestCase):
         self.assertEqual(_strip_effort_extra_args(["--effort", "--verbose"]), ["--verbose"])
         self.assertEqual(_strip_effort_extra_args(["--effort", "high", "--x"]), ["--x"])
 
+    def test_a_price_that_is_not_finite_or_a_negative_window_is_refused(self) -> None:
+        for change in ({"input_per_mtok_usd": float("nan")}, {"output_per_mtok_usd": float("inf")},
+                       {"context_window": -1}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                _opus55(**change)
+
+    def test_the_agy_nickname_is_a_reviewer_platform(self) -> None:
+        from puppetmaster.cli._parser import build_parser
+
+        parser = build_parser()
+        self.assertEqual(parser.parse_args(["platform", "reviewer", "agy"]).reviewer_adapter, "antigravity")
+        self.assertEqual(parser.parse_args(["review", "x", "--adapter", "agy"]).adapter, "antigravity")
+
+    def test_empty_vendor_lists_are_no_lists(self) -> None:
+        from puppetmaster.live_catalog import _report
+
+        self.assertFalse(_report([], LiveCatalog(vendors={"anthropic": {}}))["lists_read"])
+
     def test_keys_options_before_the_subcommand_are_kept(self) -> None:
         from puppetmaster.cli._parser import build_parser
 

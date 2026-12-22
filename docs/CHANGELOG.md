@@ -14,7 +14,7 @@
 - CLI (older than this release, found by the release audit): each timeout option that kills a worker refuses 0 or less (`claude`, `cursor`, `codex`, `openai`, `hermes`, `antigravity`, `agentic`, `edit`, `prewalk`, `browser`, `prewalk --verify-timeout-seconds`, `repair-codegraph --rebuild-timeout-seconds`); before, 0 killed each worker at start. A `--launch-key` after `run`, `swarm` or `review` no longer hides one before the subcommand.
 - Routing (older than this release, found by the release audit): when no adapter is healthy and the registry is kept as it is, the routing artifact no longer lists the chosen model, or any kept row, as rejected.
 - `models refresh` exits 1 with "no live model list could be read" when every source fails; before, it said the registry was current. The `agentic` and `hermes` lane with provider `openai-codex` (Codex sign-in) reads the Codex list.
-- Older than this release, found by the release audit: `keys --target` and `keys --workspace` before `status` or `set` are kept; a registry row refuses an `output_token_multiplier` that is not finite (`nan`, `inf`); an effort change keeps a flag that follows a bare `--effort`.
+- Older than this release, found by the release audit: `keys --target` and `keys --workspace` before `status` or `set` are kept; a registry row refuses a price or an `output_token_multiplier` that is not finite (`nan`, `inf`) and a negative `context_window`; `platform reviewer` and `review --adapter` take the nickname `agy`; an effort change keeps a flag that follows a bare `--effort`.
 - Tests: `hermetic_env` replaces the live discovery readers, so a test that clears `os.environ` does not read models.dev or run `codex`.
 
 ## v1.56.3 — 2026-12-20

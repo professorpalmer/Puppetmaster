@@ -155,8 +155,11 @@ class ModelSpec:
             raise ValueError(
                 f"capability_score for {self.id} must be 0..100, got {self.capability_score}"
             )
-        if self.input_per_mtok_usd < 0 or self.output_per_mtok_usd < 0:
-            raise ValueError(f"per-token cost for {self.id} must be non-negative")
+        for price in (self.input_per_mtok_usd, self.output_per_mtok_usd):
+            if not math.isfinite(price) or price < 0:
+                raise ValueError(f"per-token cost for {self.id} must be finite and non-negative")
+        if self.context_window < 0:
+            raise ValueError(f"context_window for {self.id} must not be negative")
         if not math.isfinite(self.output_token_multiplier) or self.output_token_multiplier <= 0:
             raise ValueError(
                 f"output_token_multiplier for {self.id} must be greater than 0"

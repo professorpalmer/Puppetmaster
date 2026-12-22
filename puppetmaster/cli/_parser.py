@@ -2081,11 +2081,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     review.add_argument(
         "--adapter",
+        type=_platform_lock.canonicalize_adapter,  # the nickname agy is antigravity
         choices=list(_platform_lock.KNOWN_ADAPTERS),
         help="Explicit reviewer platform; overrides the configured default.",
     )
     review.add_argument(
         "--platform",
+        type=_platform_lock.canonicalize_adapter,  # the nickname agy is antigravity
         choices=list(_platform_lock.KNOWN_ADAPTERS),
         help="Alias for --adapter; pass only one.",
     )
@@ -3039,6 +3041,7 @@ def build_parser() -> argparse.ArgumentParser:
     platform_reviewer.add_argument(
         "reviewer_adapter",
         nargs="?",
+        type=_platform_lock.canonicalize_adapter,  # the nickname agy is antigravity
         choices=list(_platform_lock.KNOWN_ADAPTERS),
         help="Reviewer platform to persist. Omit to show the current setting.",
     )

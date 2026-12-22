@@ -682,7 +682,7 @@ def _report(additions: list[Addition], catalog: LiveCatalog) -> dict:
         ],
         "errors": dict(catalog.errors),
         "fetched": catalog.fetched,
-        "lists_read": bool(catalog.vendors) or catalog.codex is not None,
+        "lists_read": any(catalog.vendors.values()) or catalog.codex is not None,
     }
 
 
