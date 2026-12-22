@@ -516,6 +516,18 @@ class LaunchKeyParseTests(unittest.TestCase):
                 self.assertEqual(args.launch_key, "k1")
         self.assertIsNone(parser.parse_args(["swarm", "goal"]).launch_key)
 
+    def test_adapter_commands_refuse_a_timeout_of_zero(self) -> None:
+        import contextlib
+        import io
+
+        from puppetmaster.cli._parser import build_parser
+
+        parser = build_parser()
+        for command in ("claude", "codex", "agentic", "edit", "browser"):
+            with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args([command, "--timeout-seconds", "0", "goal"])
+
 
 class RegistryFileTests(unittest.TestCase):
     def setUp(self) -> None:

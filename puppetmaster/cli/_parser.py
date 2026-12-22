@@ -1378,7 +1378,7 @@ def build_parser() -> argparse.ArgumentParser:
     cursor.add_argument("prompt", help="Prompt for the Cursor worker.")
     cursor.add_argument("--cwd", default=str(Path.cwd()), help="Workspace for the Cursor SDK agent.")
     cursor.add_argument("--model", default="default")
-    cursor.add_argument("--timeout-seconds", type=int, default=600)
+    cursor.add_argument("--timeout-seconds", type=_positive_seconds, default=600)
     cursor.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1447,7 +1447,7 @@ def build_parser() -> argparse.ArgumentParser:
         "Claude Code >= 2.1.204).",
     )
     claude.add_argument("--executable", help="Claude Code executable or command.")
-    claude.add_argument("--timeout-seconds", type=int, default=900)
+    claude.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     claude.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1523,7 +1523,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["none", "low", "medium", "high", "xhigh", "max"],
         help="Reasoning effort level for GPT-5+ models.",
     )
-    openai.add_argument("--timeout-seconds", type=int, default=300)
+    openai.add_argument("--timeout-seconds", type=_positive_seconds, default=300)
     openai.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1576,7 +1576,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable Codex's sandbox AND approval prompts. Only safe when the surrounding environment is externally sandboxed.",
     )
     codex.add_argument("--executable", help="Override the codex executable / command.")
-    codex.add_argument("--timeout-seconds", type=int, default=900)
+    codex.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     codex.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1643,7 +1643,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override the comma-separated Hermes toolsets. Defaults exclude memory/session_search for worker isolation.",
     )
     hermes.add_argument("--executable", help="Override the hermes executable / command.")
-    hermes.add_argument("--timeout-seconds", type=int, default=900)
+    hermes.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     hermes.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1708,7 +1708,7 @@ def build_parser() -> argparse.ArgumentParser:
     antigravity.add_argument(
         "--executable", help="Override the agy executable / command."
     )
-    antigravity.add_argument("--timeout-seconds", type=int, default=600)
+    antigravity.add_argument("--timeout-seconds", type=_positive_seconds, default=600)
     antigravity.add_argument(
         "--worker-mode",
         choices=["subprocess", "inline", "daemon"],
@@ -1763,7 +1763,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="Cap on tool-use iterations (default 12).",
     )
-    agentic.add_argument("--timeout-seconds", type=int, default=900)
+    agentic.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     agentic.add_argument(
         "--temperature",
         type=float,
@@ -1830,7 +1830,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         help="Inference provider (Hermes or agentic adapter only; routes credentials).",
     )
-    edit.add_argument("--timeout-seconds", type=int, default=300)
+    edit.add_argument("--timeout-seconds", type=_positive_seconds, default=300)
     edit.add_argument(
         "--routing-policy",
         default="cheap",
@@ -1908,7 +1908,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify-model",
         help="Pin the verify model (overrides balanced auto-routing).",
     )
-    prewalk.add_argument("--timeout-seconds", type=int, default=900)
+    prewalk.add_argument("--timeout-seconds", type=_positive_seconds, default=900)
     prewalk.add_argument(
         "--verify-timeout-seconds",
         type=int,
@@ -2183,7 +2183,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     browser.add_argument(
         "--timeout-seconds",
-        type=int,
+        type=_positive_seconds,
         default=1200,
         help="Per-worker timeout (default 1200; live browser flows are slow).",
     )
