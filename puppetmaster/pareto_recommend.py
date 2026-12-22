@@ -392,7 +392,7 @@ def apply_pareto_recommendations(
             if matched_row.get("pareto_optimal") and "pareto-frontier" not in tags:
                 tags.append("pareto-frontier")
             horse = workhorses_by_lane.get(lane)
-            if horse and tokens & _row_tokens(horse):
+            if horse and spec.is_routable and tokens & _row_tokens(horse):
                 if "pareto-workhorse" not in tags:
                     tags.append("pareto-workhorse")
                 workhorse_ids.append(spec.id)

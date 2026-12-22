@@ -396,6 +396,21 @@ class FixAuditTests(unittest.TestCase):
         self.assertNotIn("pareto-workhorse", updated[0].tags)
         self.assertIn("pareto-workhorse", updated[1].tags)
 
+    def test_a_disabled_twin_of_the_workhorse_is_not_a_workhorse(self) -> None:
+        from puppetmaster.pareto_recommend import apply_pareto_recommendations
+
+        snapshot = {"rows": [{"identities": ["gpt-5.6-sol"], "cost_per_task_usd": 0.5,
+                              "net_improvement_pct": 5, "pareto_optimal": True}],
+                    "prior_generation": []}
+        sol = _spec(id="cursor/gpt-5-6-sol", adapter_model_name="gpt-5.6-sol")
+        twin = _spec(id="cursor/gpt-5-6-sol-high", adapter_model_name="gpt-5.6-sol", enabled=False,
+                     disabled_reason="off", disabled_authority="user",
+                     payload_defaults={"reasoning_effort": "high"})
+        updated, report = apply_pareto_recommendations(
+            [sol, twin], available_ids=[sol.id, twin.id], snapshot=snapshot)
+        self.assertIn("pareto-workhorse", updated[0].tags)
+        self.assertNotIn("pareto-workhorse", updated[1].tags)
+
     def test_release_dates_with_extra_text_and_other_vendor_names_are_dropped(self) -> None:
         reduced = reduce_models_dev({"openai": {"models": {
             "gpt-6.2-sol": {"tool_call": True, "release_date": "2026-12-1567"},
