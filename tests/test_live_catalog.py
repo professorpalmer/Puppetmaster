@@ -505,6 +505,43 @@ class FixAuditTests(unittest.TestCase):
         self.assertTrue(any(tag.startswith("effort:") for tag in updated[0].tags))
 
 
+class GateRepairTests(unittest.TestCase):
+    def test_a_successor_of_an_older_guessed_row_stays_a_guess(self) -> None:
+        from puppetmaster.live_catalog import _price_anchors, _successor, rank_is_guess
+
+        guess = _spec(id="agentic/gemini-4-neon", adapter="agentic", adapter_model_name="gemini-4-neon",
+                      capability_score=50, score_provenance={"source": "discovered_new_family"})
+        succ = _successor(guess, None, "gemini-4.1-neon", "agentic/gemini-4-1-neon", TODAY)
+        self.assertTrue(rank_is_guess(succ))
+        self.assertEqual(succ.score_provenance["source"], "discovered_new_family")
+        catalog = LiveCatalog(vendors={"google": {
+            "gemini-4.1-neon": LiveModel(name="gemini-4.1-neon", output_per_mtok_usd=2.0)}})
+        self.assertEqual(_price_anchors([succ], catalog), [])
+
+    def test_a_new_family_with_no_input_price_keeps_the_settings_price(self) -> None:
+        from puppetmaster.live_catalog import _new_family
+
+        settings = _opus55(input_per_mtok_usd=1.0)
+        live = LiveModel(name="claude-sonnet-5-6", input_per_mtok_usd=None, output_per_mtok_usd=10.0,
+                         release_date="2026-12-01")
+        row = _new_family(settings, settings, live, "claude-sonnet-5-6", "claude-code/sonnet-5-6", TODAY)
+        self.assertEqual(row.input_per_mtok_usd, 1.0)
+
+    def test_source_age_reads_bad_sources_as_never_read(self) -> None:
+        from puppetmaster.live_catalog import _source_age
+
+        self.assertEqual(_source_age({"version": 1, "sources": ["bad"]}, "codex", 1000.0), float("inf"))
+
+    def test_plan_additions_reads_a_month_only_date_as_day_one(self) -> None:
+        catalog = LiveCatalog()
+        catalog.vendors["anthropic"] = {
+            "claude-opus-5-5": LiveModel("claude-opus-5-5", 4.0, 20.0, 1000, "2026-12-01"),
+            "claude-sonnet-5-6": LiveModel("claude-sonnet-5-6", 2.0, 10.0, 1000, "2026-12"),
+        }
+        names = [a.spec.adapter_model_name for a in plan_additions([_opus55()], catalog, today=TODAY)]
+        self.assertEqual(names, ["claude-sonnet-5-6"])
+
+
 class LaunchKeyParseTests(unittest.TestCase):
     def test_a_top_level_launch_key_reaches_swarm_and_review(self) -> None:
         from puppetmaster.cli._parser import build_parser

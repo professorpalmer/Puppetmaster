@@ -267,7 +267,8 @@ def _age(stamp: object, now: float) -> float:
 
 
 def _source_age(cache: dict, source: str, now: float) -> float:
-    entry = (cache.get("sources") or {}).get(source)
+    sources = cache.get("sources")
+    entry = sources.get(source) if isinstance(sources, dict) else None
     return _age(entry.get("fetched_at"), now) if isinstance(entry, dict) else float("inf")
 
 
@@ -416,7 +417,7 @@ def _new_id(template: ModelSpec, name: str, taken: set[str]) -> str:
 
 def _days_since(release: str, today: date) -> Optional[int]:
     try:
-        days = (today - date.fromisoformat(release)).days
+        days = (today - date.fromisoformat(_release(release))).days
     except (TypeError, ValueError):
         return None
     return days if days >= 0 else None
@@ -435,7 +436,11 @@ def rank_is_guess(spec: ModelSpec) -> bool:
     ``models set`` does not touch ``score_provenance``, so a score that the
     owner sets ends the guess by itself.
     """
-    guessed = (spec.score_provenance or {}).get("guessed_capability")
+    provenance = spec.score_provenance or {}
+    if "guessed_capability" not in provenance:
+        # A row from before guessed_capability: its source says it is a guess.
+        return provenance.get("source") == "discovered_new_family"
+    guessed = provenance.get("guessed_capability")
     return isinstance(guessed, int) and not isinstance(guessed, bool) and guessed == spec.capability_score
 
 
@@ -448,8 +453,11 @@ def _successor(
         for key, value in (template.score_provenance or {}).items()
         if key not in ("ranked_below", "settings_from", "priced_like")
     }
-    # A guessed rank stays a guess: ``guessed_capability`` is copied as is.
     provenance.update({"source": "discovered_successor", "from": template.id})
+    if rank_is_guess(template):
+        # The rank is still the guess for the new family: the source says so.
+        provenance.update({"source": "discovered_new_family",
+                           "guessed_capability": template.capability_score})
     return replace(
         template,
         id=new_id,
@@ -498,7 +506,11 @@ def _new_family(
         id=new_id,
         adapter_model_name=name,
         capability_score=max(0, anchor.capability_score - 1),
-        input_per_mtok_usd=float(live.input_per_mtok_usd or 0.0),
+        input_per_mtok_usd=(
+            settings.input_per_mtok_usd
+            if live.input_per_mtok_usd is None
+            else float(live.input_per_mtok_usd)
+        ),
         output_per_mtok_usd=float(live.output_per_mtok_usd or 0.0),
         context_window=live.context_window or settings.context_window,
         tags=tags,
@@ -614,9 +626,10 @@ def plan_additions(
         # A new family must be newer than every model the lane runs now, so
         # an old line that the owner never added does not come in.
         known_releases = [
-            prices[spec.adapter_model_name].release_date
+            _release(prices[spec.adapter_model_name].release_date)
             for spec in rows + lane_added
-            if spec.adapter_model_name in prices and prices[spec.adapter_model_name].release_date
+            if spec.adapter_model_name in prices
+            and _release(prices[spec.adapter_model_name].release_date)
         ]
         newest_release = max(known_releases) if known_releases else ""
         lane_rows = [spec for spec in rows if spec.is_routable and not rank_is_guess(spec)]
@@ -637,7 +650,7 @@ def plan_additions(
             age = _days_since(live.release_date, day)
             if age is None or age > NEW_FAMILY_MAX_AGE_DAYS:
                 continue
-            if newest_release and live.release_date < newest_release:
+            if newest_release and _release(live.release_date) < newest_release:
                 continue
             anchor = _anchor_for(anchors, live.output_per_mtok_usd)
             if anchor is None:
