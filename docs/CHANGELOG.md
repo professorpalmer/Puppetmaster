@@ -12,6 +12,7 @@
 - `models recommend` (older than this release, found by the release audit): `--stamp-scores` overwrites a capability only when its provenance is empty or `arena_pareto`, as its help says (before, it also overwrote `manual` and `community_baseline` scores); a protected score keeps its provenance; the `pareto` tags stay when effort is stamped, and the stamp keeps the other CLI flags in `extra_args`; provenance is stamped only with the score; with `--available`, only the rows that the list names get tags, a disabled or retired model is not the workhorse and does not disable its predecessor, and a row that is already disabled keeps its reason.
 - The Anthropic model list follows `has_more` and `last_id` (it read only the first page of 20 models).
 - CLI (older than this release, found by the release audit): each timeout option that kills a worker refuses 0 or less (`claude`, `cursor`, `codex`, `openai`, `hermes`, `antigravity`, `agentic`, `edit`, `prewalk`, `browser`, `prewalk --verify-timeout-seconds`, `repair-codegraph --rebuild-timeout-seconds`); before, 0 killed each worker at start. A `--launch-key` after `run`, `swarm` or `review` no longer hides one before the subcommand.
+- Routing (older than this release, found by the release audit): when no adapter is healthy and the registry is kept as it is, the routing artifact no longer lists the chosen model, or any kept row, as rejected.
 - Tests: `hermetic_env` replaces the live discovery readers, so a test that clears `os.environ` does not read models.dev or run `codex`.
 
 ## v1.56.3 — 2026-12-20

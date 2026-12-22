@@ -2399,7 +2399,15 @@ class Orchestrator:
                                      ("registry_billing", "billing_source", "billing_evidence")})
             if registry_reconciliation and registry_reconciliation.dropped:
                 artifact_payload["rejected"] = list(artifact_payload.get("rejected") or [])
+                # When no adapter is healthy, reconcile keeps every row (fail
+                # open): a kept row was not rejected, the chosen one least of all.
+                kept = {kept_spec.id for kept_spec in registry_reconciliation.specs}
+                listed = {str(item.get("id")) for item in artifact_payload["rejected"]
+                          if isinstance(item, dict)}
                 for entry in registry_reconciliation.dropped:
+                    if entry["model_id"] in kept or entry["model_id"] in listed:
+                        continue
+                    listed.add(entry["model_id"])
                     artifact_payload["rejected"].append(
                         {"id": entry["model_id"], "reason": entry["reason"]}
                     )
