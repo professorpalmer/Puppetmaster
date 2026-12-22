@@ -379,6 +379,31 @@ class FixAuditTests(unittest.TestCase):
             [gpt5, luna], available_ids=["cursor/gpt-5", "cursor/gpt-5-6-luna"], snapshot=snapshot)
         self.assertTrue(updated[0].enabled)
 
+    def test_recommend_workhorse_is_a_routable_model(self) -> None:
+        from puppetmaster.pareto_recommend import apply_pareto_recommendations
+
+        snapshot = {"rows": [
+            {"identities": ["gpt-5.6-luna"], "cost_per_task_usd": 0.1, "net_improvement_pct": 5,
+             "pareto_optimal": True},
+            {"identities": ["gpt-5.6-sol"], "cost_per_task_usd": 0.5, "net_improvement_pct": 5,
+             "pareto_optimal": True},
+        ], "prior_generation": []}
+        luna = _spec(id="cursor/gpt-5-6-luna", adapter_model_name="gpt-5.6-luna", enabled=False,
+                     disabled_reason="off", disabled_authority="user")
+        sol = _spec(id="cursor/gpt-5-6-sol", adapter_model_name="gpt-5.6-sol")
+        updated, report = apply_pareto_recommendations(
+            [luna, sol], available_ids=[luna.id, sol.id], snapshot=snapshot)
+        self.assertNotIn("pareto-workhorse", updated[0].tags)
+        self.assertIn("pareto-workhorse", updated[1].tags)
+
+    def test_release_dates_with_extra_text_and_other_vendor_names_are_dropped(self) -> None:
+        reduced = reduce_models_dev({"openai": {"models": {
+            "gpt-6.2-sol": {"tool_call": True, "release_date": "2026-12-1567"},
+            "claude-opus-5-6": {"tool_call": True},
+        }}})
+        self.assertEqual(list(reduced["openai"]), ["gpt-6.2-sol"])
+        self.assertEqual(reduced["openai"]["gpt-6.2-sol"]["release"], "")
+
     def test_a_successor_of_a_retired_row_is_not_retired(self) -> None:
         retired = _opus55(retired=True, retirement_reason="broken build", retirement_authority="user",
                           enabled=False, disabled_reason="retired", disabled_authority="user")

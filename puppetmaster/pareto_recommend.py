@@ -357,10 +357,11 @@ def apply_pareto_recommendations(
         return existing, {"action": "skip", "reason": "disabled"}
     data = snapshot if snapshot is not None else load_pareto_snapshot()
     lanes = _lane_available(existing, available_ids)
-    # A successor that the router cannot use must not disable its predecessor.
+    # A model that the router cannot use is not a workhorse, and it must not
+    # disable its predecessor as a successor.
     routable_lanes = _lane_available((spec for spec in existing if spec.is_routable), available_ids)
     workhorses_by_lane = {}
-    for lane, available in lanes.items():
+    for lane, available in routable_lanes.items():
         horse = workhorse_row(data, available)
         if horse:
             workhorses_by_lane[lane] = horse

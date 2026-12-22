@@ -58,6 +58,7 @@ DISCOVERED_TAG = "discovered"
 _MAX_BODY_BYTES = 64 * 1024 * 1024
 _CACHE_VERSION = 1
 _VENDORS = ("anthropic", "openai", "google")
+_RELEASE_DATE = re.compile(r"^\d{4}-\d{2}(?:-\d{2})?$")
 _OFF = ("0", "false", "no", "off")
 
 # Single-provider adapters and the vendor whose names they run.
@@ -133,7 +134,9 @@ def _price(value: object) -> Optional[float]:
 
 def _release(value: object) -> str:
     """A release date as YYYY-MM-DD, so dates compare as text. A month only is day 1."""
-    text = str(value or "").strip()[:10]
+    text = str(value or "").strip()
+    if not _RELEASE_DATE.match(text):
+        return ""
     if len(text) == 7:
         text += "-01"
     try:
@@ -161,7 +164,8 @@ def reduce_models_dev(raw: object) -> dict[str, dict[str, dict]]:
         for name, entry in models.items():
             if not isinstance(entry, dict) or entry.get("tool_call") is not True:
                 continue
-            if parse_family(str(name)) is None:
+            family = parse_family(str(name))
+            if family is None or family.vendor != vendor:
                 continue
             cost = entry.get("cost") if isinstance(entry.get("cost"), dict) else {}
             limit = entry.get("limit") if isinstance(entry.get("limit"), dict) else {}
