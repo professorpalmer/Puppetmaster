@@ -417,6 +417,28 @@ class FixAuditTests(unittest.TestCase):
             [spec], available_ids=iter([spec.id]), snapshot=snapshot)
         self.assertIn("pareto-workhorse", updated[0].tags)
 
+    def test_recommend_effort_stamp_keeps_other_cli_flags(self) -> None:
+        from puppetmaster.pareto_recommend import apply_pareto_recommendations
+
+        snapshot = {"rows": [{"identities": ["claude-opus-5-5"], "effort": "high",
+                              "pareto_optimal": True}], "prior_generation": []}
+        spec = _opus55(payload_defaults={"extra_args": ["--foo", "--effort", "medium"]})
+        updated, _ = apply_pareto_recommendations([spec], available_ids=[spec.id], snapshot=snapshot)
+        self.assertEqual(updated[0].payload_defaults["extra_args"], ["--foo", "--effort", "high"])
+
+    def test_recommend_keeps_the_reason_of_an_already_disabled_row(self) -> None:
+        from puppetmaster.pareto_recommend import apply_pareto_recommendations
+
+        snapshot = {"rows": [], "prior_generation": [
+            {"identities": ["gpt-5"], "successors": ["gpt-5.6-luna"], "reason": "old"}]}
+        gpt5 = _spec(id="cursor/gpt-5", adapter_model_name="gpt-5", enabled=False,
+                     disabled_reason="synced off", disabled_authority="models_sync")
+        luna = _spec(id="cursor/gpt-5-6-luna", adapter_model_name="gpt-5.6-luna")
+        updated, report = apply_pareto_recommendations(
+            [gpt5, luna], available_ids=[gpt5.id, luna.id], snapshot=snapshot)
+        self.assertEqual(updated[0].disabled_authority, "models_sync")
+        self.assertNotIn(gpt5.id, report.get("disabled") or [])
+
     def test_a_twin_not_in_the_allowlist_gets_no_pareto_tags(self) -> None:
         from puppetmaster.pareto_recommend import apply_pareto_recommendations
 

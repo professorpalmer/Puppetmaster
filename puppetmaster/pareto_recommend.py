@@ -147,7 +147,10 @@ def _effort_for_adapter(adapter: str, arena_effort: str) -> str:
 
 
 def _stamp_effort(spec: ModelSpec, arena_effort: str) -> dict:
-    from puppetmaster.cli.commands_models import model_payload_defaults_for_effort
+    from puppetmaster.cli.commands_models import (
+        _strip_effort_extra_args,
+        model_payload_defaults_for_effort,
+    )
     from puppetmaster.cli.guidance import _EFFORT_TOKEN_MULTIPLIERS
 
     mapped = _effort_for_adapter(spec.adapter, arena_effort)
@@ -158,7 +161,11 @@ def _stamp_effort(spec: ModelSpec, arena_effort: str) -> dict:
     except ValueError:
         return {}
     payload = dict(spec.payload_defaults or {})
+    old_extra_args = payload.get("extra_args")
     payload.update(defaults)
+    if "extra_args" in defaults and isinstance(old_extra_args, list):
+        # Keep the user's other CLI flags; replace only the old effort flags.
+        payload["extra_args"] = _strip_effort_extra_args(old_extra_args) + defaults["extra_args"]
     multiplier = float(_EFFORT_TOKEN_MULTIPLIERS.get(mapped, spec.output_token_multiplier))
     tags = [tag for tag in spec.tags if not str(tag).startswith("effort:")]
     tags.append("effort:" + mapped)
@@ -420,7 +427,7 @@ def apply_pareto_recommendations(
                     "notes": data.get("workhorse_rule"),
                 }
             stamped.append(spec.id)
-        if disable_prior_generation and _can_auto_disable(spec):
+        if disable_prior_generation and spec.enabled and _can_auto_disable(spec):
             for rule in prior_generation_rules(data):
                 successors = routable_lanes.get(lane) or set()
                 if tokens & rule["identities"] and (successors & rule["successors"]):
