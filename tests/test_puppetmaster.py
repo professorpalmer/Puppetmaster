@@ -10411,13 +10411,14 @@ class ModelRouterTests(unittest.TestCase):
         rejected_ids = {spec.id for spec, _ in decision.rejected}
         self.assertIn("cursor/composer-2-5", rejected_ids)
         self.assertIn("cursor/gpt-5-6-luna", rejected_ids)
-        # And under quality policy, the plan-billed tip ceiling (cap 100)
-        # wins. Opus 5 shares the ceiling with Fable and is listed first, so
-        # it beats claude-code peers, opus-4-8 (99), and GPT-5.6 tiers.
+        # And under quality policy the ceiling (cap 100) wins. Opus shares
+        # the ceiling with Fable and is listed first, and Opus 5.5 takes the
+        # place of Opus 5 (newer version of the same family on the same
+        # lane), so it beats Fable, opus-4-8 (99), and GPT-5.6 tiers.
         quality_decision = route_task(
             signal, starter_registry(), policy="quality"
         )
-        self.assertEqual(quality_decision.model.id, "cursor/claude-opus-5")
+        self.assertEqual(quality_decision.model.adapter_model_name, "claude-opus-5-5")
 
     def test_starter_registry_encodes_four_tiers(self) -> None:
         from puppetmaster.model_registry import starter_registry
