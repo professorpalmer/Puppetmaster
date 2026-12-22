@@ -356,6 +356,8 @@ def apply_pareto_recommendations(
     if not pareto_recommend_enabled():
         return existing, {"action": "skip", "reason": "disabled"}
     data = snapshot if snapshot is not None else load_pareto_snapshot()
+    if available_ids is not None:
+        available_ids = list(available_ids)  # read more than once below
     lanes = _lane_available(existing, available_ids)
     # A model that the router cannot use is not a workhorse, and it must not
     # disable its predecessor as a successor.

@@ -406,6 +406,17 @@ class FixAuditTests(unittest.TestCase):
             [spec], available_ids=[spec.id], snapshot=snapshot, overwrite_scores=False)
         self.assertEqual(updated[0].score_provenance, spec.score_provenance)
 
+    def test_recommend_reads_an_iterator_allowlist_once(self) -> None:
+        from puppetmaster.pareto_recommend import apply_pareto_recommendations
+
+        snapshot = {"rows": [{"identities": ["gpt-5.6-sol"], "cost_per_task_usd": 0.5,
+                              "net_improvement_pct": 5, "pareto_optimal": True}],
+                    "prior_generation": []}
+        spec = _spec(id="cursor/gpt-5-6-sol", adapter_model_name="gpt-5.6-sol")
+        updated, _ = apply_pareto_recommendations(
+            [spec], available_ids=iter([spec.id]), snapshot=snapshot)
+        self.assertIn("pareto-workhorse", updated[0].tags)
+
     def test_a_twin_not_in_the_allowlist_gets_no_pareto_tags(self) -> None:
         from puppetmaster.pareto_recommend import apply_pareto_recommendations
 
