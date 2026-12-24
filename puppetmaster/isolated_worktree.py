@@ -68,10 +68,12 @@ def _exclude_links(top: Path, linked: list[str]) -> None:
     exclude.parent.mkdir(parents=True, exist_ok=True)
     # The path is a name here, not a pattern.
     rules = ["/" + re.sub(r"([\\*?\[])", r"\\\1", path) for path in linked]
-    present = set(exclude.read_text(encoding="utf-8").splitlines()) if exclude.exists() else set()
+    text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    present = set(text.splitlines())
     missing = [rule for rule in rules if rule not in present]
     if missing:
         with exclude.open("a", encoding="utf-8") as handle:
+            handle.write("\n" if text and not text.endswith("\n") else "")
             handle.write("".join(f"{line}\n" for line in missing))
 
 

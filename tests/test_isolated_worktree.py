@@ -105,6 +105,15 @@ class IsolatedWorktreeTest(unittest.TestCase):
         self.assertIn("a[1]/node_modules", made["linked"])
         self.assertEqual(_git(Path(made["worktree"]), "status", "--porcelain"), "")
 
+    def test_a_rule_of_the_user_with_no_newline_after_it_stays_whole(self) -> None:
+        exclude = self.repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("# mine\n*.log")
+        create_isolated_worktree(str(self.repo), self.state)
+        create_isolated_worktree(str(self.repo), self.state)
+        self.assertEqual(sorted(exclude.read_text().splitlines()),
+                         ["# mine", "*.log", "/.venv", "/webapp/node_modules"])
+
     def test_refuses_outside_a_git_checkout(self) -> None:
         with self.assertRaises(ValueError):
             create_isolated_worktree(self._tmp.name, self.state)
