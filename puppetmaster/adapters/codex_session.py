@@ -101,6 +101,7 @@ def run_codex_session(
     ``on_spawn`` receives the launched argv, env and pid.
     """
     from puppetmaster.models import new_id
+    from puppetmaster.owned_command import CommandRecord
     from puppetmaster.win_process import cleanup_owned_process, close_owned_process, popen_owned
 
     command = [command_prefix] if isinstance(command_prefix, str) else list(command_prefix)
@@ -114,9 +115,11 @@ def run_codex_session(
     child_env["PUPPETMASTER_AUTO_INVOKE_DISABLED"] = "1"
     owner = new_id("process")
     child_env["PUPPETMASTER_PROCESS_OWNER"] = owner
+    record = CommandRecord()
     proc = popen_owned(command, cwd=str(Path(cwd).resolve()), env=child_env, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
         bufsize=1, start_new_session=True)
+    record.write(proc)
     if on_spawn:
         on_spawn(list(command), child_env, proc.pid)
     inbox: "queue.Queue[Tuple[str, Optional[str]]]" = queue.Queue()
@@ -251,6 +254,7 @@ def run_codex_session(
         # The group and owner nonce also reach the shell commands the turn started.
         cleanup_owned_process(proc, owner, time.monotonic() + 3)
         close_owned_process(proc)
+        record.remove()
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try: stream.close()

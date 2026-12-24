@@ -60,6 +60,7 @@ from puppetmaster.cost import maybe_stamp_terminal_cost_receipt
 from puppetmaster.selected_economics import SelectedEconomics
 from puppetmaster.redaction import redact_payload_for_storage
 from puppetmaster.fs_permissions import chmod_private_file, mkdir_private
+from puppetmaster.owned_command import stop_orphans
 from puppetmaster.state import resolve_state_dir
 from puppetmaster.readonly import ReadUnavailable, selection
 from puppetmaster.identity import make_ref, read_identity, StoreIdentityError
@@ -1386,6 +1387,7 @@ class SwarmStore(StoreContracts):
 
     def recover_stale_tasks(self, job_id: str) -> list[Task]:
         self.reconcile_completions(job_id)
+        stop_orphans(self.job_dir(job_id))
         recovered: list[Task] = []
         for task in self.list_tasks(job_id):
             if not self.is_task_stale(task) or self._has_pending_completion(task):
@@ -1992,32 +1994,70 @@ class SwarmStore(StoreContracts):
             )
         return artifacts
 
+    def recoverable_failures(
+        self,
+        job_id: str,
+        *,
+        artifacts: Optional[list[Artifact]] = None,
+        tasks: Optional[list[Task]] = None,
+    ) -> dict[str, str]:
+        """Map task_id -> failure class, for each task whose *latest* failure is recoverable.
+
+        A failure from an attempt before the task's last auto-fallback re-queue
+        does not explain the current status, so only failures after the
+        matching ``router-fallback`` ROUTING artifact count.
+        """
+        from puppetmaster.workers import RECOVERABLE_FAILURES
+
+        if artifacts is None:
+            artifacts = self.list_artifacts(job_id)
+        if tasks is None:
+            tasks = self.list_tasks(job_id)
+        current_attempt = {
+            task.id: int((task.payload or {}).get("fallback_attempts", 0) or 0) for task in tasks
+        }
+        attempt_start: dict[str, tuple[str, int]] = {}
+        for index, artifact in enumerate(artifacts):
+            if artifact.created_by != "router-fallback":
+                continue
+            attempt = current_attempt.get(artifact.task_id, 0)
+            if attempt and (artifact.payload or {}).get("fallback_attempt") == attempt:
+                attempt_start[artifact.task_id] = (artifact.created_at, index)
+        latest: dict[str, tuple[str, int, str]] = {}
+        for index, artifact in enumerate(artifacts):
+            if current_attempt.get(artifact.task_id, 0):
+                start = attempt_start.get(artifact.task_id)
+                # No re-queue marker for the current attempt: no failure can
+                # be placed in it, so none is recoverable.
+                if start is None or (artifact.created_at, index) <= start:
+                    continue
+            failure = (artifact.payload or {}).get("failure")
+            # A RISK artifact (agentic auth_failed:401) that explains a failure
+            # must not hide its recoverable class.
+            if not failure or (artifact.type == ArtifactType.RISK and failure not in RECOVERABLE_FAILURES):
+                continue
+            candidate = (artifact.created_at, index, str(failure))
+            latest[artifact.task_id] = max(candidate, latest.get(artifact.task_id, candidate))
+        return {
+            task_id: failure
+            for task_id, (_created_at, _index, failure) in latest.items()
+            if failure in RECOVERABLE_FAILURES
+        }
+
     def _recoverable_failed_task_ids(
         self,
         job_id: str,
         *,
         artifacts: Optional[list[Artifact]] = None,
     ) -> set[str]:
-        from puppetmaster.workers import RECOVERABLE_FAILURES
-
-        if artifacts is None:
-            artifacts = self.list_artifacts(job_id)
-        latest_at: dict[str, str] = {}
-        recoverable: set[str] = set()
-        for artifact in artifacts:
-            failure = (artifact.payload or {}).get("failure")
-            if failure not in RECOVERABLE_FAILURES:
-                continue
-            task_id = artifact.task_id
-            if task_id not in latest_at or artifact.created_at >= latest_at[task_id]:
-                latest_at[task_id] = artifact.created_at
-                recoverable.add(task_id)
+        tasks = self.list_tasks(job_id)
+        recoverable = set(self.recoverable_failures(job_id, artifacts=artifacts, tasks=tasks))
         # An explicit edge owns the failure until its atomic policy transition
         # has run. Do not cascade descendants or let legacy provider fallback
         # race that transition.
         from puppetmaster.failure_policy import task_failure_policy
 
-        for task in self.list_tasks(job_id):
+        for task in tasks:
             if task.status != TaskStatus.FAILED or task_failure_policy(task.payload) is None:
                 continue
             # Pending explicit edges keep the coordinator alive long enough to
@@ -2027,15 +2067,6 @@ class SwarmStore(StoreContracts):
                 recoverable.add(task.id)
             else:
                 recoverable.discard(task.id)
-        # A later non-recoverable failure artifact for the same task should win.
-        for artifact in artifacts:
-            failure = (artifact.payload or {}).get("failure")
-            if failure in RECOVERABLE_FAILURES or failure is None:
-                continue
-            task_id = artifact.task_id
-            if task_id in latest_at and artifact.created_at >= latest_at[task_id]:
-                recoverable.discard(task_id)
-                latest_at[task_id] = artifact.created_at
         return recoverable
 
     def _latest_failure_reason(self, task: Task) -> str:

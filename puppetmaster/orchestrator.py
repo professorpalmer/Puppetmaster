@@ -13,6 +13,7 @@ from typing import Callable, Optional
 from puppetmaster.budget import BudgetPolicy, rebill_allowance, stamp_payload_budget_allowance
 from puppetmaster.child_python import module_argv
 from puppetmaster.hermes_spawn_tree import emit_spawn_tree
+from puppetmaster.failure_policy import failure_policy_pending
 from puppetmaster.liveness import record_orchestrator_heartbeat
 from puppetmaster.models import (
     Artifact,
@@ -24,6 +25,7 @@ from puppetmaster.models import (
     TaskStatus,
     now_iso,
 )
+from puppetmaster.owned_command import stop_orphans
 from puppetmaster.stitcher import Stitcher
 from puppetmaster.state import bind_state_dir
 from puppetmaster.store import SwarmStore
@@ -31,7 +33,6 @@ from puppetmaster.swarm_reasoning import NO_EFFORT_ADAPTERS, apply_swarm_reasoni
 from puppetmaster.worker_fence import stamp_worker_env
 from puppetmaster.worker_runtime import WorkerRuntime
 from puppetmaster.workers import (
-    RECOVERABLE_FAILURES,
     SAME_ADAPTER_MODEL_REROUTE,
     WorkerSpec,
     specs_for_roles,
@@ -567,15 +568,7 @@ class Orchestrator:
         # Explicit failure edges are coordinator-owned. Apply them before
         # fallback/review so retry/continue cannot be multiplied by those
         # older recovery mechanisms, and let retry generations run.
-        for _ in range(11):
-            changed = self.store.apply_pending_failure_policies(job.id)
-            self.store.refresh_blocked_tasks(job.id)
-            retryable = [t for t in changed if t.status == TaskStatus.QUEUED]
-            if not retryable:
-                break
-            self._run_workers_and_successors(
-                job, retryable, lease_seconds=lease_seconds, worker_mode=worker_mode
-            )
+        self._settle_failure_policies(job, lease_seconds=lease_seconds, worker_mode=worker_mode)
         if swarm_mode(specs) == "analysis":
             self._enforce_analysis_no_worker_diff(job, tasks)
         rerouted = self._auto_fallback(job, lease_seconds=lease_seconds, worker_mode=worker_mode)
@@ -586,6 +579,8 @@ class Orchestrator:
         rerouted += self._auto_review_escalate(
             job, lease_seconds=lease_seconds, worker_mode=worker_mode
         )
+        # A rerouted task can fail too. Its retries are counted for the whole job.
+        self._settle_failure_policies(job, lease_seconds=lease_seconds, worker_mode=worker_mode)
         artifacts = self.store.list_artifacts(job.id)
 
         self.store.update_job_status(job.id, JobStatus.STITCHING)
@@ -605,6 +600,31 @@ class Orchestrator:
             mode=swarm_mode(specs),
             acting=swarm_is_acting(specs),
         )
+
+    def _settle_failure_policies(self, job: Job, *, lease_seconds: int, worker_mode: str) -> None:
+        """Apply each ``on_fail`` edge, and run the tasks that it opens.
+
+        A retry opens the task again, and a ``continue`` opens the tasks behind
+        it. The job fails here when a task has no retry left.
+        """
+        while True:
+            tasks = self.store.list_tasks(job.id)
+            pending = any(failure_policy_pending(task) for task in tasks)
+            self.store.apply_pending_failure_policies(job.id)
+            self.store.refresh_blocked_tasks(job.id)
+            if not pending:
+                return
+            tasks = self.store.list_tasks(job.id)
+            allowed = {task.id for task in tasks}
+            queued = [task for task in tasks if task.status == TaskStatus.QUEUED]
+            if queued:
+                self._run_workers_and_successors(
+                    job, queued, lease_seconds=lease_seconds, allowed_task_ids=allowed, worker_mode=worker_mode
+                )
+            elif any(failure_policy_pending(task) for task in tasks):
+                time.sleep(0.1)  # Another process holds the lock of the task.
+            elif self._should_fail_closed(job, allowed):
+                raise self._incomplete_tasks_error(job, allowed)
 
     def _announce_mode(self, job: Job, specs: list[WorkerSpec]) -> str:
         """Emit a one-line banner classifying the swarm as edit vs analysis so a
@@ -1681,52 +1701,8 @@ class Orchestrator:
         job: Job,
         artifacts: Optional[list[Artifact]] = None,
     ) -> dict[str, str]:
-        """Map task_id -> recoverable failure class from the task's *latest*
-        failed artifact.
-
-        Keeping the first artifact seen meant a stale failure reason could win
-        after a retry produced a newer one; compare created_at so the most
-        recent recoverable failure per task is the one reported.
-
-        A failure from an attempt before the task's last auto-fallback re-queue
-        does not explain the current status, so only failures after the
-        matching ``router-fallback`` ROUTING artifact count."""
-        latest: dict[str, tuple[str, int, object]] = {}
-        if artifacts is None:
-            artifacts = self.store.list_artifacts(job.id)
-        current_attempt = {
-            task.id: int((task.payload or {}).get("fallback_attempts", 0) or 0)
-            for task in self.store.list_tasks(job.id)
-        }
-        attempt_start: dict[str, tuple[str, int]] = {}
-        for index, artifact in enumerate(artifacts):
-            if artifact.created_by != "router-fallback":
-                continue
-            attempt = current_attempt.get(artifact.task_id, 0)
-            if attempt and (artifact.payload or {}).get("fallback_attempt") == attempt:
-                attempt_start[artifact.task_id] = (artifact.created_at, index)
-        for index, artifact in enumerate(artifacts):
-            if current_attempt.get(artifact.task_id, 0):
-                start = attempt_start.get(artifact.task_id)
-                # No re-queue marker for the current attempt: no failure can
-                # be placed in it, so none is recoverable.
-                if start is None or (artifact.created_at, index) <= start:
-                    continue
-            failure = (artifact.payload or {}).get("failure")
-            # A RISK artifact (agentic auth_failed:401) explains the failure; it
-            # must not hide the attempt's recoverable class.
-            if not failure or artifact.type == ArtifactType.RISK:
-                continue
-            task_id = artifact.task_id
-            candidate = (artifact.created_at, index, failure)
-            previous = latest.get(task_id)
-            if previous is None or candidate[:2] > previous[:2]:
-                latest[task_id] = candidate
-        return {
-            task_id: str(failure)
-            for task_id, (_created_at, _index, failure) in latest.items()
-            if failure in RECOVERABLE_FAILURES
-        }
+        """Map task_id -> recoverable failure class of the task's current attempt."""
+        return self.store.recoverable_failures(job.id, artifacts=artifacts)
 
     def _has_hard_failure(
         self,
@@ -1748,7 +1724,7 @@ class Orchestrator:
         if tasks is None:
             tasks = self.store.list_tasks(job.id)
         for task in tasks:
-            if task.id not in allowed_task_ids:
+            if task.id not in allowed_task_ids or failure_policy_pending(task):
                 continue
             if task.status == TaskStatus.FAILED and task.id not in recoverable:
                 return True
@@ -1792,6 +1768,8 @@ class Orchestrator:
         the auto-fallback sweep (or surfaced in the stitched Alerts section)."""
         recoverable = set(self._recoverable_failure_by_task(job)) | self._review_pending_reroute_ids(job)
         by_id = {t.id: t for t in self.store.list_tasks(job.id)}
+        # An on_fail edge can still retry the task or let the tasks behind it run.
+        recoverable |= {task.id for task in by_id.values() if failure_policy_pending(task)}
 
         def _blocked_on_recoverable(task: Task, seen: set[str]) -> bool:
             if task.id in seen:
@@ -1990,14 +1968,22 @@ class Orchestrator:
         ``no_model`` because routing found nothing) used to stitch and read
         COMPLETE -- a fully dead run rendered as green "done" at $0, the worst
         failure mode because it looks like success. Partial failure stays
-        COMPLETE (the stitched summary carries the surviving findings)."""
+        COMPLETE (the stitched summary carries the surviving findings). An
+        ``on_fail: continue`` skip is a failure too; a cut or a gate skip is not."""
         tasks = self.store.list_tasks(job.id)
         if any(
             (artifact.payload or {}).get("failure") == "analysis_worker_diff"
             for artifact in self.store.list_artifacts(job.id)
         ):
             return JobStatus.FAILED
-        if tasks and all(t.status == TaskStatus.FAILED for t in tasks):
+        failed = [
+            t for t in tasks
+            if t.status == TaskStatus.FAILED or (
+                t.status == TaskStatus.SKIPPED
+                and (t.payload.get("failure_policy_last_decision") or {}).get("action") == "continue"
+            )
+        ]
+        if failed and not any(t.status == TaskStatus.COMPLETE for t in tasks):
             self.store.emit(
                 job.id,
                 "job.all_tasks_failed",
@@ -2824,13 +2810,7 @@ class Orchestrator:
                 elif self._should_fail_closed(job, allowed_task_ids):
                     raise self._incomplete_tasks_error(job, allowed_task_ids)
         finally:
-            for _role, process in processes:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
+            self._end_workers(job, processes)
 
     def _run_inline_workers(
         self,
@@ -2977,13 +2957,7 @@ class Orchestrator:
             # If a wait timed out or a prerequisite failed mid-batch, don't
             # leave the remaining workers running as orphans — terminate (then
             # kill) any that are still alive so they don't outlive the job.
-            for _role, process in processes:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
+            self._end_workers(job, processes)
 
     @staticmethod
     def _dependency_closure(tasks: list[Task], task_id: str) -> list[Task]:
@@ -3060,10 +3034,18 @@ class Orchestrator:
         while index < len(processes):
             role, process = processes[index]
             index += 1
-            if wait is None:
-                self._wait_for_worker(process, job, tasks)
-            else:
-                wait(process)
+            try:
+                if wait is None:
+                    self._wait_for_worker(process, job, tasks)
+                else:
+                    wait(process)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                # The job fails here, and the tasks of its workers end with them.
+                self._end_workers(job, processes)
+                for ended_role, ended in processes:
+                    if ended.returncode:
+                        self._fail_tasks_of_dead_worker(job, ended_role, ended)
+                raise
             if process.returncode == 0:
                 continue
             attempts = respawns.get(role, 0)
@@ -3075,10 +3057,51 @@ class Orchestrator:
                 time.sleep(0.2 * (attempts + 1))
                 processes.append((role, self._spawn_worker(job.id, role, lease_seconds=lease_seconds)))
                 continue
+            if self._fail_tasks_of_dead_worker(job, role, process):
+                continue
             if failure is None:
                 failure = self._worker_exit_error(job.id, role, process, phase=phase)
         if failure is not None:
             raise failure
+
+    def _fail_tasks_of_dead_worker(self, job: Job, role: str, process: subprocess.Popen) -> bool:
+        """Fail the tasks that an ended worker still holds.
+
+        True when each of them has an ``on_fail`` edge, which then decides.
+        """
+        from puppetmaster.worker_runtime import worker_id_for
+
+        stop_orphans(self.store.job_dir(job.id))
+        # The worker can end after it stored its result and before the status.
+        self.store.reconcile_completions(job.id)
+        owner = worker_id_for(role, process.pid)
+        held = [
+            task for task in self.store.list_tasks(job.id)
+            if task.status == TaskStatus.RUNNING and task.lease_owner == owner
+        ]
+        failed = []
+        for task in held:
+            failed.append(self.store.update_task_status(task, TaskStatus.FAILED, worker_id=owner))
+            self.store.emit(job.id, "worker.failed_task", {
+                "worker_id": owner, "task_id": task.id, "role": task.role, "failure": "worker_exited",
+                "error": f"the worker process ended with exit code {process.returncode}",
+            })
+        return bool(failed) and all(map(failure_policy_pending, failed))
+
+    def _end_workers(self, job: Job, processes: list[tuple[str, subprocess.Popen]]) -> None:
+        """Stop each worker that still runs, and the command that a killed one left."""
+        for _role, process in processes:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        continue
+        stop_orphans(self.store.job_dir(job.id))
 
     def _worker_exit_error(
         self,

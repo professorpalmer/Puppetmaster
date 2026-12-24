@@ -360,6 +360,8 @@ def run_streamed_subprocess(
             live_handle.close()
         raise
 
+    from puppetmaster.owned_command import CommandRecord
+    record = CommandRecord()
     try:
         from puppetmaster.win_process import popen_owned
         process = popen_owned(
@@ -383,6 +385,7 @@ def run_streamed_subprocess(
             bufsize=1,
             **popen_kwargs,
         )
+        record.write(process)
     except OSError as exc:
         # Popen failed before any reader thread started (missing executable,
         # bad cwd, ...). Close the live-log handle we already opened so it can't
@@ -531,6 +534,7 @@ def run_streamed_subprocess(
         stop_heartbeat.set()
         from puppetmaster.win_process import close_owned_process
         close_owned_process(process)
+        record.remove()
         for thread in threads:
             thread.join(timeout=2)
         elapsed = _time.monotonic() - started

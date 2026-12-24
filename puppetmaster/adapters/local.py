@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-import subprocess
+import os
 from pathlib import Path
 
-from puppetmaster.models import Artifact, ArtifactType, Task
+from puppetmaster.cancellation import check_cancellation
+from puppetmaster.models import Artifact, ArtifactType, Task, new_id
+from puppetmaster.owned_command import run_owned_command
 from puppetmaster.redaction import redact_secrets
 
 from ._base import (
@@ -214,7 +216,7 @@ class ShellAdapter:
 
     def run(self, task: Task, goal: str, worker_id: str) -> list[Artifact]:
         command = task.payload.get("command")
-        if not isinstance(command, list) or not all(isinstance(part, str) for part in command):
+        if not isinstance(command, list) or not command or not all(isinstance(part, str) for part in command):
             raise ValueError("shell adapter requires payload.command as a list of strings")
 
         timeout_seconds = self.timeout_for(task)
@@ -223,35 +225,32 @@ class ShellAdapter:
         observe = Path(cwd or ".").resolve() if task.payload.get("write_scope") else None
         before = facade("git_snapshot")(observe) if observe else None
         try:
-            completed = facade("subprocess").run(
-                command,
-                cwd=str(Path(cwd)) if cwd else None,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+            returncode, stdout, stderr, interrupted = run_owned_command(
+                command, cwd=str(Path(cwd)) if cwd else None, env=os.environ, owner=new_id("process"),
                 timeout=timeout_seconds,
-                check=False,
             )
-        except subprocess.TimeoutExpired as exc:
-            return [
-                verification_artifact(
-                    task=task,
-                    worker_id=worker_id,
-                    adapter="shell",
-                    check=task.instruction,
-                    result="failed",
-                    confidence=0.7,
-                    evidence=[f"command:{' '.join(command)}", "timeout"],
-                    payload={
-                        "returncode": None,
-                        "failure": "timeout",
-                        "stdout": _redacted_tail(exc.stdout, 4000),
-                        "stderr": _redacted_tail(exc.stderr, 4000),
-                        "timeout_seconds": timeout_seconds,
-                    },
-                )
-            ]
+            stdout, stderr = (text.replace("\r\n", "\n").replace("\r", "\n") for text in (stdout, stderr))
+            if interrupted == "cancelled":
+                check_cancellation()  # Raises: the worker settles the stopped task.
+            if interrupted:
+                return [
+                    verification_artifact(
+                        task=task,
+                        worker_id=worker_id,
+                        adapter="shell",
+                        check=task.instruction,
+                        result="failed",
+                        confidence=0.7,
+                        evidence=[f"command:{' '.join(command)}", "timeout"],
+                        payload={
+                            "returncode": None,
+                            "failure": "timeout",
+                            "stdout": _redacted_tail(stdout, 4000),
+                            "stderr": _redacted_tail(stderr, 4000),
+                            "timeout_seconds": timeout_seconds,
+                        },
+                    )
+                ]
         except OSError as exc:
             # A missing executable or invalid cwd raises OSError
             # (FileNotFoundError/NotADirectoryError) before any output exists.
@@ -270,7 +269,7 @@ class ShellAdapter:
                     payload={
                         "returncode": None,
                         "failure": "spawn_error",
-                        "executable": command[0] if command else None,
+                        "executable": command[0],
                         "cwd": str(cwd) if cwd else None,
                         "message": message,
                     },
@@ -294,13 +293,13 @@ class ShellAdapter:
                 worker_id=worker_id,
                 adapter="shell",
                 check=task.instruction,
-                result="passed" if completed.returncode == 0 else "failed",
-                confidence=0.95 if completed.returncode == 0 else 0.65,
+                result="passed" if returncode == 0 else "failed",
+                confidence=0.95 if returncode == 0 else 0.65,
                 evidence=[f"command:{' '.join(command)}"],
                 payload={
-                    "returncode": completed.returncode,
-                    "stdout": _redacted_tail(completed.stdout, 4000),
-                    "stderr": _redacted_tail(completed.stderr, 4000),
+                    "returncode": returncode,
+                    "stdout": _redacted_tail(stdout, 4000),
+                    "stderr": _redacted_tail(stderr, 4000),
                     **attribution,
                 },
             ),

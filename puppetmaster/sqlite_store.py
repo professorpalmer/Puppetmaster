@@ -38,6 +38,7 @@ from puppetmaster.attempts import (
 )
 from puppetmaster.cost import maybe_stamp_terminal_cost_receipt
 from puppetmaster.fs_permissions import chmod_private_file, mkdir_private
+from puppetmaster.owned_command import stop_orphans
 from puppetmaster.store import (
     ActiveTaskLeaseError,
     ResetSubgraphResult,
@@ -1238,6 +1239,7 @@ class SQLiteSwarmStore(SwarmStore):
 
     def recover_stale_tasks(self, job_id: str) -> list[Task]:
         self.reconcile_completions(job_id)
+        stop_orphans(self.job_dir(job_id))
         self._ensure_attached()
         stale = [task for task in self.list_tasks(job_id) if self.is_task_stale(task)]
         recovered: list[Task] = []

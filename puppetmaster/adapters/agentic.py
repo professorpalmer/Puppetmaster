@@ -46,7 +46,6 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 import time
 from contextvars import copy_context
 from pathlib import Path
@@ -2728,12 +2727,10 @@ def _run_owned_shell(
     """Run ``command`` as an owned process tree: ``(returncode, stdout, stderr, interrupted)``.
 
     ``interrupted`` is ``"timeout"`` or ``"cancelled"``, and then the whole tree
-    is killed. Output goes to files, not pipes, so a grandchild that keeps a
-    pipe open cannot block the read (the Windows ``communicate()`` hang).
+    is killed.
     """
-    from puppetmaster.win_process import cleanup_owned_process, close_owned_process, popen_owned
+    from puppetmaster.owned_command import run_owned_command
 
-    owner = new_id("process")
     # This worker calls its model in-process, so its shell needs no secret (see worker_env).
     env = {
         **export_state_dir(worker_env(os.environ, None)[0]),
@@ -2741,39 +2738,10 @@ def _run_owned_shell(
         "PAGER": "cat",
         "GIT_TERMINAL_PROMPT": "0",
         "PYTHONUTF8": "1",
-        "PUPPETMASTER_PROCESS_OWNER": owner,
     }
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        process = popen_owned(
-            command, shell=True, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
-            stdout=out, stderr=err, start_new_session=os.name != "nt",
-        )
-        deadline = time.monotonic() + timeout
-        interrupted: Optional[str] = None
-        try:
-            while True:
-                try:
-                    process.wait(timeout=0.25)
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-                if time.monotonic() >= deadline:
-                    interrupted = "timeout"
-                    break
-                try:
-                    check_cancellation()
-                except JobCancelled:
-                    interrupted = "cancelled"
-                    break
-        finally:
-            if interrupted is not None or process.poll() is None:
-                cleanup_owned_process(process, owner, time.monotonic() + 5)
-            close_owned_process(process)
-        out.seek(0)
-        err.seek(0)
-        stdout = out.read().decode("utf-8", errors="replace")
-        stderr = err.read().decode("utf-8", errors="replace")
-    return process.returncode, stdout, stderr, interrupted
+    return run_owned_command(
+        command, cwd=str(cwd), env=env, owner=new_id("process"), timeout=timeout, shell=True,
+    )
 
 
 def _rel(path: Path, cwd: Path) -> str:

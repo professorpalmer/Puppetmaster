@@ -1,3 +1,17 @@
+## v1.57.1 — 2026-12-24
+
+**`on_fail` works in a real job, and a killed worker leaves no command behind.**
+
+- `on_fail: retry(n)` retries, and `on_fail: continue` lets the tasks behind the failed one run (issue 331, reported by albedoweb). Before, the job failed closed before the policy was applied, so a task with `retry(2)` started one time. The tasks behind a good retry or a `continue` now run too, in subprocess, inline and daemon mode.
+- When a worker process is killed, its command ends with it (issue 332, reported by albedoweb). Each command that a worker starts has a small record in the job folder (its pid and start identity, and those of the worker). The supervisor stops the command and what it started when the worker ends badly, and `recover` does it when the supervisor is gone too. Only a process whose start identity matches is stopped, never process 0 or 1, a process group of Puppetmaster itself, or a tree that contains Puppetmaster. On Windows the job object of the worker does this.
+- The task of a worker that is killed or out of time is `failed` with the exit code, not `running`. An `on_fail` edge covers it, so `retry(1)` starts it again.
+- A timeout of the shell adapter ends the whole process tree, not only the first process, and a stop reaches a shell command at once.
+- A job in which nothing succeeds is `failed`, also when some tasks were skipped by `on_fail: continue`. Before, it read `complete`.
+- A task that failed on a sign-in or billing problem stays open for the fallback when a risk note comes after the failure. Before, the tasks behind it failed too.
+- After a fallback started a task again, an old sign-in failure no longer counts for the new attempt. Before, the tasks behind a hard failure could wait for a fallback that does not come.
+- A shell task with an empty command is refused with a clear error.
+- macOS: Chrome for the browser tools does not open the "Keychain Not Found" dialog when the home folder has no keychain (a test or a container home).
+
 ## v1.57.0 — 2026-12-21
 
 **New Anthropic, OpenAI and Google models join the registry by themselves, and the router uses the newest version.**

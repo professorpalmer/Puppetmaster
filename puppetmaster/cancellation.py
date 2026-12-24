@@ -99,6 +99,12 @@ def clear_cancel(job_id: str) -> None:
         _scoped_cancelled.difference_update([key for key in _scoped_cancelled if key[0].job_id == jid])
 
 
+def scoped_job_dir():
+    """The folder of the job whose task this context runs; None outside a worker."""
+    scoped = _context.get()
+    return scoped[0].job_dir(scoped[1].job_id) if scoped is not None else None
+
+
 def check_cancellation():
     scoped = _context.get()
     if scoped is not None and is_cancelled(scoped[1].job_id):

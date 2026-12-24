@@ -341,6 +341,17 @@ class BrowserCdpAuthHandoffTest(unittest.TestCase):
         self.assertIn("--disable-gpu", args)
         self.assertNotIn("--new-window", args)
 
+    def test_a_home_with_no_keychain_opens_no_dialog(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+
+        with TemporaryDirectory() as home, mock.patch.object(b.Path, "home", return_value=Path(home)), \
+                mock.patch.object(b.sys, "platform", "darwin"):
+            self.assertIn("--use-mock-keychain", b.chrome_launch_args("/chrome", 1, "/p", True))
+            (Path(home) / "Library" / "Keychains").mkdir(parents=True)
+            self.assertNotIn("--use-mock-keychain", b.chrome_launch_args("/chrome", 1, "/p", True))
+
     def test_headed_default_profile_is_persistent(self):
         os.environ["PM_BROWSER_HEADED"] = "1"
         saved_home = os.environ.get("HOME")

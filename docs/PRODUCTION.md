@@ -8,6 +8,7 @@ Puppetmaster is currently a supervised local runtime, not a hosted production co
 - Stable commands include `doctor`, `adapters`, `run`, `cursor`, `claude`, `jobs`, `last`, `status`, `watch`, `logs`, `show`, `artifacts`, `diff`, `approve`, `reject`, `rerun`, `recover`, and `clean`.
 - Jobs move to `failed` when orchestration raises.
 - Worker subprocesses are bounded by timeouts.
+- A worker that is killed leaves no command: the supervisor, or `recover` when the supervisor is gone too, stops the recorded command and what it started. On Windows the job object of the worker does this. The task of the worker is `failed`, not `running`. One gap stays: a worker that is killed in the moment between the start of a command and its record (one small file write) leaves that command.
 - Task leases recover stale workers.
 - Tasks stop being reclaimed after the max-attempt threshold.
 - SQLite uses WAL mode and records a schema version.
