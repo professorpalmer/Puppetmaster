@@ -1,3 +1,7 @@
+## Unreleased
+
+- Two failures of one task in the same second keep their order. Artifact times have a resolution of one second, and the store listed the artifacts of a job by random id. So a fast fallback could read the old failure, review or session as the newest one. Artifacts are now listed in the order of their first save, from the row order of SQLite or the event log of the file store. The format of the store did not change.
+
 ## v1.57.1 — 2026-12-24
 
 **`on_fail` works in a real job, and a killed worker leaves no command behind.**
