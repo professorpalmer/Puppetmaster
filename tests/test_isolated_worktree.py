@@ -96,6 +96,15 @@ class IsolatedWorktreeTest(unittest.TestCase):
                 create_isolated_worktree(str(self.repo), self.state)
         self.assertEqual(pauses, [0.05, 0.1, 0.2, 0.4, 0.8])
 
+    def test_a_folder_name_with_pattern_characters_keeps_its_link_out_of_git(self) -> None:
+        (self.repo / "a[1]" / "node_modules").mkdir(parents=True)
+        (self.repo / "a[1]" / "x").write_text("x")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "names")
+        made = create_isolated_worktree(str(self.repo), self.state)
+        self.assertIn("a[1]/node_modules", made["linked"])
+        self.assertEqual(_git(Path(made["worktree"]), "status", "--porcelain"), "")
+
     def test_refuses_outside_a_git_checkout(self) -> None:
         with self.assertRaises(ValueError):
             create_isolated_worktree(self._tmp.name, self.state)

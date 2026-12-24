@@ -37,6 +37,8 @@ if ( : <"/dev/fd/$1" ) 2>/dev/null; then
   "$@"
   set -- $?
   { kill -9 $!; wait $!; } 2>/dev/null
+  # 129 to 143 is the end by signal 1 to 15: end the same way, as without the tie.
+  [ $1 -gt 128 ] && [ $1 -le 143 ] && kill -$(($1 - 128)) $$
   exit $1
 fi
 shift
@@ -52,9 +54,11 @@ def start_tied(command: list, **kwargs: Any) -> "subprocess.Popen":
     """
     if os.name == "nt":
         return subprocess.Popen(command, **kwargs)
-    search = (kwargs.get("env") or os.environ).get("PATH")
-    if shutil.which(str(command[0]), path=search) is None:
-        raise FileNotFoundError(2, "No such file or directory", str(command[0]))
+    program = str(command[0])
+    if os.sep in program:
+        program = os.path.join(kwargs.get("cwd") or "", program)
+    if shutil.which(program, path=(kwargs.get("env") or os.environ).get("PATH")) is None:
+        raise FileNotFoundError(2, "No such file or directory", program)
     kwargs["start_new_session"] = True
     read_end, write_end = os.pipe()
     try:

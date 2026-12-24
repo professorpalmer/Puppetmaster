@@ -77,6 +77,31 @@ class OwnIndexTests(unittest.TestCase):
         self.assertTrue(codegraph.codegraph_initialized(self.repo))
         self.assertTrue(codegraph.codegraph_initialized(self.repo / "sub"))
 
+    def test_an_index_in_a_folder_below_the_git_root_is_fresh_until_that_folder_changes(self) -> None:
+        inside, outside = self.repo / "pkg" / "a.py", self.repo / "top.py"
+        for path in (inside, outside):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("x")
+            os.utime(path, (1_000_000_000, 1_000_000_000))
+        _index(self.repo / "pkg")
+        self.assertEqual(codegraph.codegraph_freshness(self.repo / "pkg").state, "fresh")
+        later = time.time() + 1000
+        os.utime(outside, (later, later))
+        self.assertEqual(codegraph.codegraph_freshness(self.repo / "pkg").state, "fresh")
+        os.utime(inside, (later, later))
+        self.assertEqual(codegraph.codegraph_freshness(self.repo / "pkg").changed_sample, ["pkg/a.py"])
+
+    def test_a_repaired_old_install_gets_the_spelling_that_it_knows(self) -> None:
+        _index(self.repo)
+        abi = {"ok": False, "stderr": "better_sqlite3.node was compiled against a different Node.js version "
+                                      "using NODE_MODULE_VERSION 127"}
+        replies = [{"ok": False, "stderr": "error: unknown command 'query'"}, abi, {"ok": True}]
+        with mock.patch.object(codegraph, "ensure_codegraph_provisioned", return_value=True), \
+                mock.patch.object(codegraph, "_attempt_codegraph_autoheal", return_value={"ok": True}), \
+                mock.patch.object(codegraph, "_run_codegraph_once", side_effect=replies) as once:
+            self.assertTrue(codegraph.run_codegraph_cli(["search", "x"], self.repo)["ok"])
+        self.assertEqual([call.args[0][0] for call in once.call_args_list], ["query", "search", "search"])
+
     def test_a_folder_outside_git_uses_the_index_above(self) -> None:
         _index(self.projects)
         _index(self.projects / "plain", database=False)
@@ -162,6 +187,12 @@ class TiedCommandTests(unittest.TestCase):
         self.assertEqual((no_pipe.stdout, no_pipe.returncode), ("IN ['x']\n", 7))
         with self.assertRaises(FileNotFoundError):
             start_tied(["no-such-command-here"])
+        for signum in (signal.SIGKILL, signal.SIGTERM):
+            self.assertEqual(start_tied(["/bin/sh", "-c", f"kill -{int(signum)} $$"]).wait(30), -signum)
+        local = self.tmp / "local.sh"
+        local.write_text("#!/bin/sh\nexit 4\n")
+        local.chmod(0o755)
+        self.assertEqual(start_tied(["./local.sh"], cwd=str(self.tmp)).wait(30), 4)
 
     def test_a_normal_end_leaves_a_background_process_of_the_command_alone(self) -> None:
         done = codegraph._run_cli(["/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"],

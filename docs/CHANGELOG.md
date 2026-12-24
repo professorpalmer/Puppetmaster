@@ -2,6 +2,9 @@
 
 - A repository uses its own CodeGraph index only. The `.codegraph/` folder can be in git with no index in it, and CodeGraph then takes the nearest index in a folder above. That can be the index of a whole projects folder: slow (30 s for each worker start with an index of 81 GB), about other code, and `codegraph index` would index that folder again. Such a repository now counts as not indexed. The index at the git root is still valid for a folder below it, a linked worktree inside its main checkout still uses the index of that checkout, and a folder outside git works as before.
 - On macOS and Linux, a CodeGraph search ends when the process that asked for it is killed. Before, node was busy in the search, did not see that, and ran on.
+- A CodeGraph index in a folder below the git root is not called stale because of the index files themselves or a change in another folder.
+- After a repair of the native module of an old CodeGraph, the command runs again with the spelling that this version knows.
+- An isolated worktree keeps its link to `node_modules` out of git also when a folder name has pattern characters (`a[1]`). Before, `git add -A` of a worker added the link.
 - Parallel jobs with `isolate: true` in one repository all start. `git worktree add` also reads the entries of the other worktrees, and it stopped at one that another git made at that moment ("failed to read .git/worktrees/.../commondir"), so that job did not start. Puppetmaster now waits a short time and tries again, five times at most.
 
 ## v1.57.3 — 2026-12-24

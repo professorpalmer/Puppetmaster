@@ -502,7 +502,7 @@ def foreign_index_root(cwd: Union[Path, str]) -> Optional[Path]:
     """The folder whose index CodeGraph would use for ``cwd``, when that index
     is above the git root and so describes something else. Otherwise None.
 
-    A folder that is not in git has no root to stop at: each index above it counts.
+    A folder that is not in git has no root to stop at, so no index above it is foreign.
     """
     try:
         start = Path(cwd).resolve()
@@ -867,9 +867,10 @@ def run_codegraph_cli(
         and cli_args != original_args
         and "unknown command" in ((result.get("stderr") or "") + (result.get("error") or ""))
     ):
-        legacy_command = "codegraph " + " ".join(original_args)
+        cli_args = original_args
+        rendered_command = "codegraph " + " ".join(cli_args)
         result = _run_codegraph_once(
-            original_args, cwd_str, legacy_command, timeout_seconds
+            cli_args, cwd_str, rendered_command, timeout_seconds
         )
 
     # Auto-heal: a non-zero exit whose output matches the better-sqlite3 Node
@@ -1836,8 +1837,8 @@ def _git_changes_since(
     not a usable git work tree (caller then falls back to a filesystem scan).
     Cheap by construction: `git status` only enumerates *changed* files, and a
     single `git log` settles the commit side."""
-    inside = _run_git(cwd, ["rev-parse", "--is-inside-work-tree"])
-    if inside is None or inside.strip() != "true":
+    top = _run_git(cwd, ["rev-parse", "--show-toplevel"])
+    if not top or not top.strip():
         return None
 
     cutoff = index_mtime + tolerance
@@ -1845,16 +1846,17 @@ def _git_changes_since(
     count = 0
     capped = False
 
-    porcelain = _run_git(cwd, ["status", "--porcelain", "--untracked-files=all"])
+    porcelain = _run_git(cwd, ["status", "--porcelain", "--untracked-files=all", "--", "."])
     if porcelain:
         for line in porcelain.splitlines():
             if not line.strip():
                 continue
             rel = _porcelain_path(line)
-            if not rel:
+            if not rel or ".codegraph" in rel.split("/"):
                 continue
             try:
-                mtime = (Path(cwd) / rel).stat().st_mtime
+                # The paths start at the top of the work tree, not at ``cwd``.
+                mtime = (Path(top.rstrip("\n")) / rel).stat().st_mtime
             except OSError:
                 # Deleted/renamed-away path the index hasn't seen is still drift,
                 # but we can't mtime-confirm it — count it as changed.
