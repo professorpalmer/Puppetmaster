@@ -212,7 +212,7 @@ class KillTreeTests(unittest.TestCase):
                     self.assertLess(time.time(), deadline, "the child did not start")
                     time.sleep(0.05)
                 child = int(pidfile.read_text())
-                self.assertIn(child, flow._descendants(node.pid))
+                self.assertIn(child, flow.descendants(node.pid))
                 self.assertTrue(flow._kill_tree(node.pid))
                 node.wait(timeout=10)
                 deadline = time.time() + 10

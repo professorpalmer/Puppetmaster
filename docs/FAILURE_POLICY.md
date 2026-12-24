@@ -8,7 +8,9 @@ payload as `failure_policy`; omitted policy preserves legacy behavior.
 retry advances the task generation and is bounded by `n`; cancellation never
 retries. `continue` records the original failure and marks the task `SKIPPED`,
 which satisfies dependents while keeping the failure artifact and decision
-evidence visible. Fallback and review escalation do not multiply explicit
+evidence visible. The tasks behind a good retry or a `continue` then run. A
+worker process that ends while it holds a task counts as a failure of that
+task. Fallback and review escalation do not multiply explicit
 failure retries.
 
 Operators can cut a task generation with `puppetmaster cut JOB --task TASK` or

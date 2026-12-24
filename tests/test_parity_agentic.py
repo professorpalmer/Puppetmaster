@@ -101,7 +101,7 @@ class OwnedShellTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             started = time.monotonic()
             with mock.patch.object(agentic, "_TERMINAL_TIMEOUT_SECONDS", 15), \
-                    mock.patch.object(agentic, "check_cancellation", side_effect=cancel_after_first):
+                    mock.patch("puppetmaster.cancellation.check_cancellation", side_effect=cancel_after_first):
                 out = _adapter()._tool_run_terminal({"command": self._GRANDCHILD}, Path(tmp))
             self.assertLess(time.monotonic() - started, 8)
             self.assertIn("cancelled", out)

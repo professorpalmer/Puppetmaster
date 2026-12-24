@@ -247,7 +247,9 @@ class SpawnSiteTests(unittest.TestCase):
                     getattr(call.func, "attr", getattr(call.func, "id", ""))
                     for call in ast.walk(node) if isinstance(call, ast.Call)
                 }
-                if calls & {"popen_owned", "Popen"}:
+                if path.name == "local.py":
+                    continue  # The shell adapter runs a command of the user, not of a model.
+                if calls & {"popen_owned", "Popen", "run_owned_command"}:
                     spawns.append((path.name, node.name, "worker_env" in ast.get_source_segment(path.read_text(encoding="utf-8"), node)))
         self.assertGreaterEqual(len(spawns), 4, spawns)
         self.assertEqual([s for s in spawns if not s[2]], [], spawns)

@@ -494,20 +494,22 @@ def run_streamed_subprocess(
     heartbeat_thread.start()
 
     from puppetmaster.cancellation import check_cancellation, JobCancelled
+    from puppetmaster.owned_command import on_record
     timed_out = False
     cancelled: Optional[JobCancelled] = None
     try:
         deadline = _time.monotonic() + timeout_seconds
-        while True:
-            check_cancellation()
-            remaining = deadline - _time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(command, timeout_seconds)
-            try:
-                process.wait(timeout=min(remaining, 0.25))
-                break
-            except subprocess.TimeoutExpired:
-                continue
+        with on_record(process, task.job_id, leads_group=start_new_session):
+            while True:
+                check_cancellation()
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout_seconds)
+                try:
+                    process.wait(timeout=min(remaining, 0.25))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
     except JobCancelled as exc:
         cleanup()
         try:

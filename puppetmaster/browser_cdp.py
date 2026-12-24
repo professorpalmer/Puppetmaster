@@ -38,10 +38,12 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any, Optional
 
 _LOG = logging.getLogger(__name__)
@@ -165,6 +167,9 @@ def chrome_launch_args(chrome: str, port: int, profile_dir: str, headed: bool) -
     ])
     if headed:
         args.extend(["--new-window", "--window-size=1280,800"])
+    if sys.platform == "darwin" and not (Path.home() / "Library" / "Keychains").is_dir():
+        # A scratch HOME has no keychain, and macOS then opens a dialog on the screen of the user.
+        args.append("--use-mock-keychain")
     args.append("about:blank")
     return args
 

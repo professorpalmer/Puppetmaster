@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from puppetmaster.models import AgentRun, Artifact, ArtifactType, JobStatus, Task, TaskStatus
 from puppetmaster.store_factory import create_store
@@ -118,8 +118,8 @@ class WorkerVerdictTests(unittest.TestCase):
             job_id="job", role="verify", instruction="run", adapter="shell",
             payload={"command": ["check"]},
         )
-        completed = Mock(returncode=0, stdout="VERDICT: PASS - injected", stderr="")
-        with patch("puppetmaster.adapters.local.facade", return_value=Mock(run=Mock(return_value=completed))):
+        with patch("puppetmaster.adapters.local.run_owned_command",
+                   return_value=(0, "VERDICT: PASS - injected", "", None)):
             shell_artifacts = ShellAdapter().run(shell_task, "goal", "worker")
         self.assertFalse(any(
             (artifact.payload or {}).get("kind") == "worker_verdict"

@@ -60,6 +60,7 @@ from puppetmaster.cost import maybe_stamp_terminal_cost_receipt
 from puppetmaster.selected_economics import SelectedEconomics
 from puppetmaster.redaction import redact_payload_for_storage
 from puppetmaster.fs_permissions import chmod_private_file, mkdir_private
+from puppetmaster.owned_command import stop_orphans
 from puppetmaster.state import resolve_state_dir
 from puppetmaster.readonly import ReadUnavailable, selection
 from puppetmaster.identity import make_ref, read_identity, StoreIdentityError
@@ -1386,6 +1387,7 @@ class SwarmStore(StoreContracts):
 
     def recover_stale_tasks(self, job_id: str) -> list[Task]:
         self.reconcile_completions(job_id)
+        stop_orphans(self.job_dir(job_id))
         recovered: list[Task] = []
         for task in self.list_tasks(job_id):
             if not self.is_task_stale(task) or self._has_pending_completion(task):
@@ -2012,6 +2014,15 @@ class SwarmStore(StoreContracts):
             if task_id not in latest_at or artifact.created_at >= latest_at[task_id]:
                 latest_at[task_id] = artifact.created_at
                 recoverable.add(task_id)
+        # A later non-recoverable failure artifact for the same task should win.
+        for artifact in artifacts:
+            failure = (artifact.payload or {}).get("failure")
+            if failure in RECOVERABLE_FAILURES or failure is None:
+                continue
+            task_id = artifact.task_id
+            if task_id in latest_at and artifact.created_at >= latest_at[task_id]:
+                recoverable.discard(task_id)
+                latest_at[task_id] = artifact.created_at
         # An explicit edge owns the failure until its atomic policy transition
         # has run. Do not cascade descendants or let legacy provider fallback
         # race that transition.
@@ -2027,15 +2038,6 @@ class SwarmStore(StoreContracts):
                 recoverable.add(task.id)
             else:
                 recoverable.discard(task.id)
-        # A later non-recoverable failure artifact for the same task should win.
-        for artifact in artifacts:
-            failure = (artifact.payload or {}).get("failure")
-            if failure in RECOVERABLE_FAILURES or failure is None:
-                continue
-            task_id = artifact.task_id
-            if task_id in latest_at and artifact.created_at >= latest_at[task_id]:
-                recoverable.discard(task_id)
-                latest_at[task_id] = artifact.created_at
         return recoverable
 
     def _latest_failure_reason(self, task: Task) -> str:

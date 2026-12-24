@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
+from puppetmaster.models import TaskStatus
+
 
 _RETRY = re.compile(r"^retry\(([0-9]+)\)$")
 _ACTIONS = frozenset({"abort", "continue", "retry"})
@@ -68,6 +70,15 @@ def task_failure_policy(payload: Any) -> Optional[dict[str, Any]]:
     if not isinstance(payload, dict) or "failure_policy" not in payload:
         return None
     return normalize_failure_policy(payload.get("failure_policy"))
+
+
+def failure_policy_pending(task: Any) -> bool:
+    """True when ``task`` failed and its explicit edge is not applied yet."""
+    return (
+        task.status == TaskStatus.FAILED
+        and task_failure_policy(task.payload) is not None
+        and task.payload.get("failure_policy_handled_generation") != task.generation
+    )
 
 
 def clear_failure_edge_state(payload: dict[str, Any]) -> dict[str, Any]:

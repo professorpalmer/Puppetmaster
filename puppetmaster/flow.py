@@ -66,6 +66,7 @@ from puppetmaster.adapters._prompts import FINISH_INSTRUCTIONS
 from puppetmaster.child_python import module_argv
 from puppetmaster.conflicts import path_in_scope
 from puppetmaster.models import ArtifactType, JobStatus, TaskStatus, now_iso
+from puppetmaster.owned_command import descendants
 from puppetmaster.proc_identity import pid_reused, process_identity
 from puppetmaster.swarm_reasoning import EFFORTS, WorkerEffortError, operator_effort_profile
 from puppetmaster.worker_verdict import parse_terminal_verdict
@@ -2403,28 +2404,6 @@ def _cut_jobs(state_dir: Path, backend: str, job_ids: list[str]) -> None:
                       file=sys.stderr)
 
 
-def _descendants(pid: int) -> list[int]:
-    """The live processes below ``pid`` in the process tree, from one ``ps`` call."""
-    try:
-        listing = subprocess.run(
-            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5, check=False
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    children: dict[int, list[int]] = {}
-    for line in listing.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            children.setdefault(int(parts[1]), []).append(int(parts[0]))
-    found: list[int] = []
-    stack = [pid]
-    while stack:
-        for child in children.get(stack.pop(), []):
-            found.append(child)
-            stack.append(child)
-    return found
-
-
 def _kill_tree(pid: int) -> bool:
     """Kill a shell node's command and everything it started; it leads its own group."""
     if os.name == "nt":
@@ -2434,7 +2413,7 @@ def _kill_tree(pid: int) -> bool:
     # A child can lead its own session (the CodeGraph command runner does), and
     # the group kill does not reach it. Read the tree before the kill: after it,
     # the children have a new parent.
-    below = _descendants(pid)
+    below = descendants(pid)
     try:
         os.killpg(pid, signal.SIGKILL)
         killed = True

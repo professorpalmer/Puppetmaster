@@ -28504,12 +28504,8 @@ class SecurityHardeningTests(unittest.TestCase):
 
         secret = "sk-leaked-shell-secret-key-abc12345"
         with patch.dict(os.environ, {"OPENAI_API_KEY": secret}, clear=False), patch(
-            "puppetmaster.adapters.subprocess.run",
-            return_value=MagicMock(
-                returncode=0,
-                stdout=f"before {secret} after",
-                stderr=f"err {secret}",
-            ),
+            "puppetmaster.adapters.local.run_owned_command",
+            return_value=(0, f"before {secret} after", f"err {secret}", None),
         ):
             artifacts = ShellAdapter().run(
                 Task(

@@ -19,8 +19,8 @@ if TYPE_CHECKING:
     from puppetmaster.store import SwarmStore
 
 
-def worker_id_for(role: Optional[str]) -> str:
-    return f"worker-{role or 'any'}-{os.getpid()}"
+def worker_id_for(role: Optional[str], pid: Optional[int] = None) -> str:
+    return f"worker-{role or 'any'}-{pid or os.getpid()}"
 
 
 class WorkerRuntime:

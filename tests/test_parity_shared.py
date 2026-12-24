@@ -5,7 +5,6 @@ import io
 import json
 import os
 import socket
-import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -63,9 +62,7 @@ class ShellAdapterReceiptTests(unittest.TestCase):
         # F27: failure classification saw an unclassified failure.
         from puppetmaster.adapters.local import ShellAdapter
 
-        expired = subprocess.TimeoutExpired(["slow"], 5, output=b"partial", stderr=None)
-        with mock.patch("puppetmaster.adapters.local.facade",
-                        return_value=mock.Mock(run=mock.Mock(side_effect=expired))):
+        with mock.patch("puppetmaster.adapters.local.run_owned_command", return_value=(None, "partial", "", "timeout")):
             (receipt,) = ShellAdapter().run(self._task(["slow"]), "goal", "worker")
         self.assertEqual(receipt.payload["result"], "failed")
         self.assertEqual(receipt.payload["failure"], "timeout")
