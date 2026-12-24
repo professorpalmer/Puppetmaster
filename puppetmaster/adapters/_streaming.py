@@ -360,6 +360,8 @@ def run_streamed_subprocess(
             live_handle.close()
         raise
 
+    from puppetmaster.owned_command import CommandRecord
+    record = CommandRecord()
     try:
         from puppetmaster.win_process import popen_owned
         process = popen_owned(
@@ -383,6 +385,7 @@ def run_streamed_subprocess(
             bufsize=1,
             **popen_kwargs,
         )
+        record.write(process)
     except OSError as exc:
         # Popen failed before any reader thread started (missing executable,
         # bad cwd, ...). Close the live-log handle we already opened so it can't
@@ -494,22 +497,20 @@ def run_streamed_subprocess(
     heartbeat_thread.start()
 
     from puppetmaster.cancellation import check_cancellation, JobCancelled
-    from puppetmaster.owned_command import on_record
     timed_out = False
     cancelled: Optional[JobCancelled] = None
     try:
         deadline = _time.monotonic() + timeout_seconds
-        with on_record(process):
-            while True:
-                check_cancellation()
-                remaining = deadline - _time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, timeout_seconds)
-                try:
-                    process.wait(timeout=min(remaining, 0.25))
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+        while True:
+            check_cancellation()
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout_seconds)
+            try:
+                process.wait(timeout=min(remaining, 0.25))
+                break
+            except subprocess.TimeoutExpired:
+                continue
     except JobCancelled as exc:
         cleanup()
         try:
@@ -533,6 +534,7 @@ def run_streamed_subprocess(
         stop_heartbeat.set()
         from puppetmaster.win_process import close_owned_process
         close_owned_process(process)
+        record.remove()
         for thread in threads:
             thread.join(timeout=2)
         elapsed = _time.monotonic() - started

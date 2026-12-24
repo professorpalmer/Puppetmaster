@@ -15,9 +15,8 @@ import socket
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional, Union
+from typing import Any, Mapping, Optional, Union
 
 from puppetmaster.cancellation import scoped_job_dir
 from puppetmaster.proc_identity import own_identity, process_identity
@@ -25,34 +24,43 @@ from puppetmaster.proc_identity import own_identity, process_identity
 _FOLDER = "running_commands"
 
 
-@contextmanager
-def on_record(process: Any) -> Iterator[None]:
-    """Keep a record of ``process`` in the folder of the current job until the block ends."""
-    path = _write_record(process)
-    try:
-        yield
-    finally:
-        if path is not None:
+class CommandRecord:
+    """The record of one command, in the folder of the current job.
+
+    Make it before the start of the command and ``write`` directly after it. A
+    worker that is killed between the two leaves a command that nobody knows,
+    so all the slow work is done first.
+    """
+
+    def __init__(self) -> None:
+        self._path: Optional[Path] = None
+        self._folder: Optional[Path] = None
+        job_dir = scoped_job_dir()
+        if os.name == "nt" or job_dir is None:
+            return
+        self._worker = {"worker_pid": os.getpid(), "worker_identity": own_identity(), "machine": machine()}
+        try:
+            (job_dir / _FOLDER).mkdir(mode=0o700, exist_ok=True)
+        except OSError:
+            return
+        self._folder = job_dir / _FOLDER
+
+    def write(self, process: Any) -> None:
+        if self._folder is None or not isinstance(process.pid, int):
+            return
+        record = {"pid": process.pid, "identity": process_identity(process.pid), **self._worker}
+        self._path = self._folder / f"{process.pid}.json"
+        try:
+            self._path.write_text(json.dumps(record), encoding="utf-8")
+        except OSError:
+            pass
+
+    def remove(self) -> None:
+        if self._path is not None:
             try:
-                path.unlink()
+                self._path.unlink()
             except OSError:
                 pass
-
-
-def _write_record(process: Any) -> Optional[Path]:
-    job_dir = scoped_job_dir()
-    if os.name == "nt" or job_dir is None or not isinstance(process.pid, int):
-        return None
-    path = job_dir / _FOLDER / f"{process.pid}.json"
-    try:
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        path.write_text(json.dumps({
-            "pid": process.pid, "identity": process_identity(process.pid),
-            "worker_pid": os.getpid(), "worker_identity": own_identity(), "machine": machine(),
-        }), encoding="utf-8")
-    except OSError:
-        return None
-    return path
 
 
 def machine() -> str:
@@ -179,33 +187,35 @@ def run_owned_command(
     from puppetmaster.cancellation import JobCancelled, check_cancellation
     from puppetmaster.win_process import cleanup_owned_process, close_owned_process, popen_owned
 
+    record = CommandRecord()
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         process = popen_owned(
             command, shell=shell, cwd=cwd, env={**env, "PUPPETMASTER_PROCESS_OWNER": owner},
             stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=os.name != "nt",
         )
+        record.write(process)
         deadline = time.monotonic() + timeout
         interrupted: Optional[str] = None
         try:
-            with on_record(process):
-                while True:
-                    try:
-                        process.wait(timeout=0.25)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
-                    if time.monotonic() >= deadline:
-                        interrupted = "timeout"
-                        break
-                    try:
-                        check_cancellation()
-                    except JobCancelled:
-                        interrupted = "cancelled"
-                        break
+            while True:
+                try:
+                    process.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if time.monotonic() >= deadline:
+                    interrupted = "timeout"
+                    break
+                try:
+                    check_cancellation()
+                except JobCancelled:
+                    interrupted = "cancelled"
+                    break
         finally:
             if interrupted is not None or process.poll() is None:
                 cleanup_owned_process(process, owner, time.monotonic() + 5)
             close_owned_process(process)
+            record.remove()
         out.seek(0)
         err.seek(0)
         stdout = out.read().decode("utf-8", errors="replace")
