@@ -164,6 +164,17 @@ def _resolved_output_style(spec: WorkerSpec) -> Optional[tuple[str, str]]:
     )
 
 
+def _whole_seconds(value: object) -> Optional[int]:
+    """The positive limit in ``value``, read as the adapters read it (900.0 is 900), or None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if seconds > 0 else None
+
+
 def _adapter_timeout(task: Task) -> Optional[int]:
     """The timeout the task's adapter applies when the task sets none, or None."""
     from puppetmaster.adapters.registry import get_adapter
@@ -2951,7 +2962,7 @@ class Orchestrator:
             self._await_workers(
                 job, dependencies, processes, lease_seconds=lease_seconds,
                 phase="prerequisite worker",
-                wait=lambda process: process.wait(timeout=self._worker_wait_timeout(dependencies)),
+                timeout=self._worker_wait_timeout(dependencies),
             )
         finally:
             # If a wait timed out or a prerequisite failed mid-batch, don't
@@ -3016,9 +3027,12 @@ class Orchestrator:
         *,
         lease_seconds: int,
         phase: str = "worker",
-        wait: Optional[Callable[[subprocess.Popen], object]] = None,
+        timeout: Optional[float] = None,
     ) -> None:
         """Wait for every worker; respawn roles whose worker never attached.
+
+        ``timeout`` is a fixed limit for each worker. Without it, a worker that
+        shows progress gets more time (``_wait_for_worker``).
 
         A worker that exits ``WORKER_ATTACH_FAILED_EXIT`` claimed nothing, so its
         role is respawned (bounded). Other failures are raised only after every
@@ -3030,15 +3044,26 @@ class Orchestrator:
 
         respawns: dict[str, int] = {}
         failure: Optional[RuntimeError] = None
+        # Each worker that ended badly: True when an ``on_fail`` edge covers its tasks.
+        covered: dict[subprocess.Popen, bool] = {}
+
+        def settle_ended() -> None:
+            # A dead worker looks alive until its parent polls it. It then keeps
+            # its command and its workspace claim, and the worker that is waited
+            # for can be the one that queues for that claim.
+            for ended_role, ended in processes:
+                if ended.poll() and ended not in covered:
+                    covered[ended] = self._fail_tasks_of_dead_worker(job, ended_role, ended)
+
         index = 0
         while index < len(processes):
             role, process = processes[index]
             index += 1
             try:
-                if wait is None:
-                    self._wait_for_worker(process, job, tasks)
+                if timeout is None:
+                    self._wait_for_worker(process, job, tasks, settle_ended)
                 else:
-                    wait(process)
+                    self._wait_beside(process, timeout, settle_ended)
             except (RuntimeError, subprocess.TimeoutExpired):
                 # The job fails here, and the tasks of its workers end with them.
                 self._end_workers(job, processes)
@@ -3057,7 +3082,8 @@ class Orchestrator:
                 time.sleep(0.2 * (attempts + 1))
                 processes.append((role, self._spawn_worker(job.id, role, lease_seconds=lease_seconds)))
                 continue
-            if self._fail_tasks_of_dead_worker(job, role, process):
+            settle_ended()
+            if covered[process]:
                 continue
             if failure is None:
                 failure = self._worker_exit_error(job.id, role, process, phase=phase)
@@ -3138,12 +3164,10 @@ class Orchestrator:
         """
         task_timeouts = []
         for task in tasks:
-            explicit = task.payload.get("timeout_seconds")
             if "timeout_seconds" in task.payload:
-                if isinstance(explicit, int) and not isinstance(explicit, bool):
-                    task_timeouts.append(explicit)
-                continue
-            resolved = _adapter_timeout(task)
+                resolved = _whole_seconds(task.payload["timeout_seconds"])
+            else:
+                resolved = _adapter_timeout(task)
             if resolved is not None:
                 task_timeouts.append(resolved)
         return max([60, *task_timeouts]) + 30
@@ -3175,13 +3199,8 @@ class Orchestrator:
         ``base_timeout`` because a cap below the base would kill the worker
         before its own timeout and make ``timeout_seconds`` meaningless.
         """
-        explicit = [
-            int(task.payload["max_timeout_seconds"])
-            for task in tasks
-            if isinstance(task.payload.get("max_timeout_seconds"), int)
-            and not isinstance(task.payload.get("max_timeout_seconds"), bool)
-            and int(task.payload["max_timeout_seconds"]) > 0
-        ]
+        caps = [_whole_seconds(task.payload.get("max_timeout_seconds")) for task in tasks]
+        explicit = [cap for cap in caps if cap is not None]
         if not explicit:
             return base_timeout * 3
         if len(explicit) < len(tasks):
@@ -3216,7 +3235,27 @@ class Orchestrator:
         except Exception:
             return 0
 
-    def _wait_for_worker(self, process: subprocess.Popen, job: Job, tasks: list[Task]) -> None:
+    @staticmethod
+    def _wait_beside(
+        process: subprocess.Popen, timeout: float, settle_ended: Optional[Callable[[], None]]
+    ) -> None:
+        """``process.wait(timeout)`` that calls ``settle_ended`` two times a second."""
+        deadline = time.monotonic() + timeout
+        while settle_ended is not None and deadline - time.monotonic() > 0.5:
+            try:
+                process.wait(timeout=0.5)
+                return
+            except subprocess.TimeoutExpired:
+                settle_ended()
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+
+    def _wait_for_worker(
+        self,
+        process: subprocess.Popen,
+        job: Job,
+        tasks: list[Task],
+        settle_ended: Optional[Callable[[], None]] = None,
+    ) -> None:
         """Wait for a worker, extending past its base timeout only while it shows
         demonstrable progress, up to a hard cap (A4).
 
@@ -3237,7 +3276,7 @@ class Orchestrator:
             elapsed = time.monotonic() - start
             wait_for = poll if elapsed < base_timeout else min(poll, max(1.0, hard_cap - elapsed))
             try:
-                process.wait(timeout=wait_for)
+                self._wait_beside(process, wait_for, settle_ended)
                 return
             except subprocess.TimeoutExpired:
                 elapsed = time.monotonic() - start
