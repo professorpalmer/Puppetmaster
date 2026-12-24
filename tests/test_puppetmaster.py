@@ -23925,6 +23925,10 @@ class PuppetmasterLoudFailureTests(unittest.TestCase):
         self.assertEqual(
             bounds({"timeout_seconds": 600, "max_timeout_seconds": 60}), (630, 630)
         )
+        # The adapters read 600.0 and "600" as 600, so the supervisor does too.
+        for limit in (600.0, "600"):
+            self.assertEqual(bounds({"timeout_seconds": limit, "max_timeout_seconds": 1800.0}), (630, 1800))
+        self.assertEqual(bounds({"timeout_seconds": "junk"}), (90, 270))
         # Junk falls back to 3x rather than producing a nonsense ceiling.
         for junk in (True, 0, -5):
             self.assertEqual(

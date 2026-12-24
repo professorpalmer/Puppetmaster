@@ -164,6 +164,17 @@ def _resolved_output_style(spec: WorkerSpec) -> Optional[tuple[str, str]]:
     )
 
 
+def _whole_seconds(value: object) -> Optional[int]:
+    """The positive limit in ``value``, read as the adapters read it (900.0 is 900), or None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if seconds > 0 else None
+
+
 def _adapter_timeout(task: Task) -> Optional[int]:
     """The timeout the task's adapter applies when the task sets none, or None."""
     from puppetmaster.adapters.registry import get_adapter
@@ -3153,12 +3164,10 @@ class Orchestrator:
         """
         task_timeouts = []
         for task in tasks:
-            explicit = task.payload.get("timeout_seconds")
             if "timeout_seconds" in task.payload:
-                if isinstance(explicit, int) and not isinstance(explicit, bool):
-                    task_timeouts.append(explicit)
-                continue
-            resolved = _adapter_timeout(task)
+                resolved = _whole_seconds(task.payload["timeout_seconds"])
+            else:
+                resolved = _adapter_timeout(task)
             if resolved is not None:
                 task_timeouts.append(resolved)
         return max([60, *task_timeouts]) + 30
@@ -3190,13 +3199,8 @@ class Orchestrator:
         ``base_timeout`` because a cap below the base would kill the worker
         before its own timeout and make ``timeout_seconds`` meaningless.
         """
-        explicit = [
-            int(task.payload["max_timeout_seconds"])
-            for task in tasks
-            if isinstance(task.payload.get("max_timeout_seconds"), int)
-            and not isinstance(task.payload.get("max_timeout_seconds"), bool)
-            and int(task.payload["max_timeout_seconds"]) > 0
-        ]
+        caps = [_whole_seconds(task.payload.get("max_timeout_seconds")) for task in tasks]
+        explicit = [cap for cap in caps if cap is not None]
         if not explicit:
             return base_timeout * 3
         if len(explicit) < len(tasks):

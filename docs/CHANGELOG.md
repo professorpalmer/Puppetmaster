@@ -3,6 +3,7 @@
 **A killed worker frees its command and its workspace at once, also while the supervisor waits for another worker.**
 
 - The supervisor waited for one worker at a time and did not look at the others. A worker that was killed in that time still looked alive to it, so its command ran on and its workspace claim stayed. When the awaited worker queued for that same workspace, both waited until the hard cap (270 s for a 30 s command). The supervisor now looks at each worker two times a second: it stops the command of a dead one, fails its task, and the next worker gets the workspace (issue 332, reported by albedoweb).
+- `timeout_seconds: 900.0` in a worker payload gives the supervisor a limit of 900 s, as it does for the adapter. Before, the supervisor ignored a number with a decimal point, used 90 s, and could stop a worker that still had time. `max_timeout_seconds` is read the same way.
 
 ## v1.57.2 — 2026-12-24
 
