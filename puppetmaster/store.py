@@ -1994,31 +1994,70 @@ class SwarmStore(StoreContracts):
             )
         return artifacts
 
+    def recoverable_failures(
+        self,
+        job_id: str,
+        *,
+        artifacts: Optional[list[Artifact]] = None,
+        tasks: Optional[list[Task]] = None,
+    ) -> dict[str, str]:
+        """Map task_id -> failure class, for each task whose *latest* failure is recoverable.
+
+        A failure from an attempt before the task's last auto-fallback re-queue
+        does not explain the current status, so only failures after the
+        matching ``router-fallback`` ROUTING artifact count.
+        """
+        from puppetmaster.workers import RECOVERABLE_FAILURES
+
+        if artifacts is None:
+            artifacts = self.list_artifacts(job_id)
+        if tasks is None:
+            tasks = self.list_tasks(job_id)
+        current_attempt = {
+            task.id: int((task.payload or {}).get("fallback_attempts", 0) or 0) for task in tasks
+        }
+        attempt_start: dict[str, tuple[str, int]] = {}
+        for index, artifact in enumerate(artifacts):
+            if artifact.created_by != "router-fallback":
+                continue
+            attempt = current_attempt.get(artifact.task_id, 0)
+            if attempt and (artifact.payload or {}).get("fallback_attempt") == attempt:
+                attempt_start[artifact.task_id] = (artifact.created_at, index)
+        latest: dict[str, tuple[str, int, str]] = {}
+        for index, artifact in enumerate(artifacts):
+            if current_attempt.get(artifact.task_id, 0):
+                start = attempt_start.get(artifact.task_id)
+                # No re-queue marker for the current attempt: no failure can
+                # be placed in it, so none is recoverable.
+                if start is None or (artifact.created_at, index) <= start:
+                    continue
+            failure = (artifact.payload or {}).get("failure")
+            # A RISK artifact (agentic auth_failed:401) that explains a failure
+            # must not hide its recoverable class.
+            if not failure or (artifact.type == ArtifactType.RISK and failure not in RECOVERABLE_FAILURES):
+                continue
+            candidate = (artifact.created_at, index, str(failure))
+            latest[artifact.task_id] = max(candidate, latest.get(artifact.task_id, candidate))
+        return {
+            task_id: failure
+            for task_id, (_created_at, _index, failure) in latest.items()
+            if failure in RECOVERABLE_FAILURES
+        }
+
     def _recoverable_failed_task_ids(
         self,
         job_id: str,
         *,
         artifacts: Optional[list[Artifact]] = None,
     ) -> set[str]:
-        from puppetmaster.workers import RECOVERABLE_FAILURES
-
-        if artifacts is None:
-            artifacts = self.list_artifacts(job_id)
-        latest: dict[str, tuple[str, int, str]] = {}
-        for index, artifact in enumerate(artifacts):
-            failure = (artifact.payload or {}).get("failure")
-            # A RISK artifact that explains a failure must not hide its class.
-            if not failure or (artifact.type == ArtifactType.RISK and failure not in RECOVERABLE_FAILURES):
-                continue
-            candidate = (artifact.created_at, index, str(failure))
-            latest[artifact.task_id] = max(candidate, latest.get(artifact.task_id, candidate))
-        recoverable = {task_id for task_id, (_at, _index, failure) in latest.items() if failure in RECOVERABLE_FAILURES}
+        tasks = self.list_tasks(job_id)
+        recoverable = set(self.recoverable_failures(job_id, artifacts=artifacts, tasks=tasks))
         # An explicit edge owns the failure until its atomic policy transition
         # has run. Do not cascade descendants or let legacy provider fallback
         # race that transition.
         from puppetmaster.failure_policy import task_failure_policy
 
-        for task in self.list_tasks(job_id):
+        for task in tasks:
             if task.status != TaskStatus.FAILED or task_failure_policy(task.payload) is None:
                 continue
             # Pending explicit edges keep the coordinator alive long enough to

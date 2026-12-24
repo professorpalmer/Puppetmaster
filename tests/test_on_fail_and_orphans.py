@@ -128,6 +128,23 @@ class OnFailTests(_Job):
                     found = store._recoverable_failed_task_ids("j", artifacts=artifacts)
                 self.assertEqual(found, {"t"} if expected else set())
 
+    def test_a_failure_before_the_fallback_does_not_count(self) -> None:
+        """The store and the orchestrator read the same attempt of a task."""
+        store = SwarmStore(self.tmp / "state")
+        store.init()
+        job = store.create_job("goal")
+        task = Task(job_id=job.id, role="b", instruction="b", status=TaskStatus.FAILED, payload={"fallback_attempts": 1})
+        store.save_task(task)
+        for who, kind, payload in (
+            ("w", ArtifactType.VERIFICATION, {"check": "run", "result": "failed", "failure": "auth"}),
+            ("router-fallback", ArtifactType.ROUTING, {"model_id": "m", "adapter": "a", "policy": "p", "fallback_attempt": 1}),
+            ("w", ArtifactType.VERIFICATION, {"check": "run", "result": "failed"}),
+        ):
+            store.save_artifact(Artifact(job_id=job.id, task_id=task.id, type=kind, created_by=who, confidence=1.0,
+                                         evidence=["e"], payload=payload))
+        self.assertEqual(store._recoverable_failed_task_ids(job.id), set())
+        self.assertEqual(Orchestrator(store)._recoverable_failure_by_task(job), {})
+
     def test_an_empty_command_is_refused(self) -> None:
         task = Task(job_id="j", role="b", instruction="b", payload={"command": []})
         with self.assertRaisesRegex(ValueError, "list of strings"):
@@ -218,6 +235,10 @@ class OrphanTests(_Job):
             self.assertFalse(flow._kill_tree(os.getppid()))
             parent = os.getppid()  # This process is below it, so its tree stays.
             self.assertFalse(owned_command.stop_tree(parent, process_identity(parent)))
+            with mock.patch.object(owned_command, "process_identity", return_value=None):
+                self.assertIn(os.getpid(), owned_command.descendants(parent))
+            for pid in (0, 1, parent, os.getpid()):  # Also when the process list cannot be read.
+                self.assertTrue(owned_command.holds_this_process(pid, {}))
         self.assertEqual(sent, [])
 
     def test_a_command_in_its_own_tree_can_recover_the_job(self) -> None:

@@ -120,13 +120,18 @@ def guarded_kill(kill: Any, pid: int) -> bool:
         return False
 
 
-def holds_this_process(pid: int, below: Mapping[int, str]) -> bool:
+def holds_this_process(pid: int, below: Mapping[int, Optional[str]]) -> bool:
     """True when the tree of ``pid`` contains this process, so no part of it can be stopped."""
-    return os.getpid() == pid or os.getpid() in below
+    # The parent is named too: ``below`` is empty when the process list cannot be read.
+    return pid <= 1 or pid in (os.getpid(), os.getppid()) or os.getpid() in below
 
 
-def descendants(pid: int) -> dict[int, str]:
-    """The live processes below ``pid`` in the process tree, each with its start identity."""
+def descendants(pid: int) -> dict[int, Optional[str]]:
+    """The live processes below ``pid`` in the process tree, each with its start identity.
+
+    None is an identity that cannot be read. Such a process is never killed, but
+    the caller must see it: it can be this process.
+    """
     if pid <= 1:
         return {}  # Each process of the machine is below 0 and 1.
     try:
@@ -147,11 +152,10 @@ def descendants(pid: int) -> dict[int, str]:
             if child not in seen:
                 seen.add(child)
                 stack.append(child)
-    started = {child: process_identity(child) for child in seen - {pid}}
-    return {child: identity for child, identity in started.items() if identity}
+    return {child: process_identity(child) for child in seen - {pid}}
 
 
-def kill_each(processes: Mapping[int, str]) -> None:
+def kill_each(processes: Mapping[int, Optional[str]]) -> None:
     """Kill the processes that still have the start identity they were found with."""
     for pid, identity in processes.items():
         if identity and process_identity(pid) == identity:

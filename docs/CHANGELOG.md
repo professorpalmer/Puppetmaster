@@ -8,6 +8,7 @@
 - A timeout of the shell adapter ends the whole process tree, not only the first process, and a stop reaches a shell command at once.
 - A job in which nothing succeeds is `failed`, also when some tasks were skipped by `on_fail: continue`. Before, it read `complete`.
 - A task that failed on a sign-in or billing problem stays open for the fallback when a risk note comes after the failure. Before, the tasks behind it failed too.
+- After a fallback started a task again, an old sign-in failure no longer counts for the new attempt. Before, the tasks behind a hard failure could wait for a fallback that does not come.
 - A shell task with an empty command is refused with a clear error.
 - macOS: Chrome for the browser tools does not open the "Keychain Not Found" dialog when the home folder has no keychain (a test or a container home).
 

@@ -33,7 +33,6 @@ from puppetmaster.swarm_reasoning import NO_EFFORT_ADAPTERS, apply_swarm_reasoni
 from puppetmaster.worker_fence import stamp_worker_env
 from puppetmaster.worker_runtime import WorkerRuntime
 from puppetmaster.workers import (
-    RECOVERABLE_FAILURES,
     SAME_ADAPTER_MODEL_REROUTE,
     WorkerSpec,
     specs_for_roles,
@@ -1702,52 +1701,8 @@ class Orchestrator:
         job: Job,
         artifacts: Optional[list[Artifact]] = None,
     ) -> dict[str, str]:
-        """Map task_id -> recoverable failure class from the task's *latest*
-        failed artifact.
-
-        Keeping the first artifact seen meant a stale failure reason could win
-        after a retry produced a newer one; compare created_at so the most
-        recent recoverable failure per task is the one reported.
-
-        A failure from an attempt before the task's last auto-fallback re-queue
-        does not explain the current status, so only failures after the
-        matching ``router-fallback`` ROUTING artifact count."""
-        latest: dict[str, tuple[str, int, object]] = {}
-        if artifacts is None:
-            artifacts = self.store.list_artifacts(job.id)
-        current_attempt = {
-            task.id: int((task.payload or {}).get("fallback_attempts", 0) or 0)
-            for task in self.store.list_tasks(job.id)
-        }
-        attempt_start: dict[str, tuple[str, int]] = {}
-        for index, artifact in enumerate(artifacts):
-            if artifact.created_by != "router-fallback":
-                continue
-            attempt = current_attempt.get(artifact.task_id, 0)
-            if attempt and (artifact.payload or {}).get("fallback_attempt") == attempt:
-                attempt_start[artifact.task_id] = (artifact.created_at, index)
-        for index, artifact in enumerate(artifacts):
-            if current_attempt.get(artifact.task_id, 0):
-                start = attempt_start.get(artifact.task_id)
-                # No re-queue marker for the current attempt: no failure can
-                # be placed in it, so none is recoverable.
-                if start is None or (artifact.created_at, index) <= start:
-                    continue
-            failure = (artifact.payload or {}).get("failure")
-            # A RISK artifact (agentic auth_failed:401) explains the failure; it
-            # must not hide the attempt's recoverable class.
-            if not failure or artifact.type == ArtifactType.RISK:
-                continue
-            task_id = artifact.task_id
-            candidate = (artifact.created_at, index, failure)
-            previous = latest.get(task_id)
-            if previous is None or candidate[:2] > previous[:2]:
-                latest[task_id] = candidate
-        return {
-            task_id: str(failure)
-            for task_id, (_created_at, _index, failure) in latest.items()
-            if failure in RECOVERABLE_FAILURES
-        }
+        """Map task_id -> recoverable failure class of the task's current attempt."""
+        return self.store.recoverable_failures(job.id, artifacts=artifacts)
 
     def _has_hard_failure(
         self,
