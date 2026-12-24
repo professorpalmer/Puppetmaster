@@ -1,4 +1,6 @@
-## Unreleased
+## v1.57.2 — 2026-12-24
+
+**Two failures of one task in the same second keep their order.**
 
 - Two failures of one task in the same second keep their order. Artifact times have a resolution of one second, and the store listed the artifacts of a job by random id. So a fast fallback could read the old failure, review or session as the newest one. Artifacts are now listed in the order of their first save, from the row order of SQLite or the event log of the file store. The format of the store did not change.
 
