@@ -30,6 +30,7 @@ from typing import Optional
 from puppetmaster.codegraph import (
     CodegraphLock,
     CodegraphLockBusy,
+    foreign_index_root,
     resolve_codegraph_invocation,
 )
 
@@ -46,6 +47,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     target_cwd = args[0]
     lock_path = Path(args[1])
+    foreign = foreign_index_root(target_cwd)
+    if foreign is not None:
+        sys.stderr.write(f"{target_cwd} has no CodeGraph index, and the one in {foreign} is not its own.\n")
+        return 2
 
     lock = CodegraphLock(lock_path)
     try:

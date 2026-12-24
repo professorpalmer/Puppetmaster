@@ -9,7 +9,7 @@ identical and a call costs only the query.
 
 Any doubt falls back to the CLI: unknown install layout, helper start failure,
 timeout, or an error reply. A helper restarts when its index files change
-on disk, idles out after ``IDLE_SECONDS``, and exits with its owner (stdin EOF).
+on disk, idles out after ``IDLE_SECONDS``, and ends with its owner.
 Set ``PUPPETMASTER_CODEGRAPH_WARM=0`` to disable.
 """
 
@@ -25,6 +25,9 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional
+
+from puppetmaster.codegraph import _kill_process_tree
+from puppetmaster.owned_command import start_tied
 
 IDLE_SECONDS = 300.0
 MAX_HELPERS = 4
@@ -91,7 +94,7 @@ class _Helper:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         # The workspace is an argument, never the process's cwd: Windows cannot
         # delete or rename a directory that a live process sits in.
-        self.proc = subprocess.Popen(
+        self.proc = start_tied(
             [node, str(_HELPER_JS), lib, cwd],
             cwd=tempfile.gettempdir(),
             stdin=subprocess.PIPE,
@@ -166,7 +169,7 @@ class _Helper:
         try:
             self.proc.wait(2)
         except Exception:
-            self.proc.kill()
+            _kill_process_tree(self.proc)
             try:
                 self.proc.wait(2)
             except Exception:

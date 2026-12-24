@@ -17,6 +17,7 @@ from puppetmaster.child_python import module_argv
 from puppetmaster.codegraph import (
     CODEGRAPH_MISSING_HINT,
     CODEGRAPH_NATIVE_SQLITE_HINT,
+    CODEGRAPH_NOT_INITIALIZED_HINT,
     CodegraphLockBusy,
     acquire_codegraph_lock,
     codegraph_affected,
@@ -29,6 +30,7 @@ from puppetmaster.codegraph import (
     codegraph_native_sqlite_broken,
     codegraph_query,
     codegraph_status_command,
+    foreign_index_root,
     maybe_autosync_codegraph,
 )
 from puppetmaster.codegraph_repair import repair_codegraph_sqlite
@@ -2137,6 +2139,15 @@ def run_codegraph_index(args: JsonObject) -> JsonObject:
                 "command": "codegraph index",
                 "cwd": target_cwd,
                 "error": CODEGRAPH_MISSING_HINT,
+            }
+        )
+    if foreign_index_root(target_cwd) is not None:  # `codegraph index` would index that folder.
+        return codegraph_response(
+            {
+                "ok": False,
+                "command": "codegraph index",
+                "cwd": target_cwd,
+                "error": CODEGRAPH_NOT_INITIALIZED_HINT,
             }
         )
     payload = _spawn_codegraph_indexer(args, target_cwd)
