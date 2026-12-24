@@ -135,13 +135,14 @@ class OnFailTests(_Job):
         job = store.create_job("goal")
         task = Task(job_id=job.id, role="b", instruction="b", status=TaskStatus.FAILED, payload={"fallback_attempts": 1})
         store.save_task(task)
-        for who, kind, payload in (
+        for second, (who, kind, payload) in enumerate((
             ("w", ArtifactType.VERIFICATION, {"check": "run", "result": "failed", "failure": "auth"}),
             ("router-fallback", ArtifactType.ROUTING, {"model_id": "m", "adapter": "a", "policy": "p", "fallback_attempt": 1}),
             ("w", ArtifactType.VERIFICATION, {"check": "run", "result": "failed"}),
-        ):
+        )):
             store.save_artifact(Artifact(job_id=job.id, task_id=task.id, type=kind, created_by=who, confidence=1.0,
-                                         evidence=["e"], payload=payload))
+                                         evidence=["e"], payload=payload,
+                                         created_at=f"2026-12-24T00:00:0{second}+00:00"))
         self.assertEqual(store._recoverable_failed_task_ids(job.id), set())
         self.assertEqual(Orchestrator(store)._recoverable_failure_by_task(job), {})
 
