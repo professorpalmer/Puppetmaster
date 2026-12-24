@@ -2007,8 +2007,8 @@ class SwarmStore(StoreContracts):
         latest: dict[str, tuple[str, int, str]] = {}
         for index, artifact in enumerate(artifacts):
             failure = (artifact.payload or {}).get("failure")
-            # A RISK artifact explains a failure; it must not hide its class.
-            if not failure or artifact.type == ArtifactType.RISK:
+            # A RISK artifact that explains a failure must not hide its class.
+            if not failure or (artifact.type == ArtifactType.RISK and failure not in RECOVERABLE_FAILURES):
                 continue
             candidate = (artifact.created_at, index, str(failure))
             latest[artifact.task_id] = max(candidate, latest.get(artifact.task_id, candidate))

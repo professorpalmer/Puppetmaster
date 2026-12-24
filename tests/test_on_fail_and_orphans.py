@@ -114,6 +114,8 @@ class OnFailTests(_Job):
     def test_the_last_failure_decides_and_a_risk_does_not(self) -> None:
         for name, kinds, expected in (
             ("a risk explains it", [("not_authenticated", ArtifactType.VERIFICATION), ("auth_failed:401", ArtifactType.RISK)], True),
+            ("only a risk names it", [("billing_or_quota", ArtifactType.RISK)], True),
+            ("a hard risk alone", [("auth_failed:401", ArtifactType.RISK)], False),
             ("a later hard failure", [("not_authenticated", ArtifactType.VERIFICATION), ("spawn_error", ArtifactType.VERIFICATION)], False),
             ("a later recoverable one", [("spawn_error", ArtifactType.VERIFICATION), ("not_authenticated", ArtifactType.VERIFICATION)], True),
         ):
