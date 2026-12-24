@@ -192,6 +192,34 @@ class OrphanTests(_Job):
         self.assertIn("exit code -9", error)
         _wait(lambda: not _alive(found[0]) and not _alive(int(Path(grandchild).read_text())))
 
+    def test_a_killed_worker_frees_the_workspace_for_the_one_that_waits(self) -> None:
+        """The supervisor waits for "a", "a" waits for the workspace, and the worker of "b" dies."""
+        real_spawn, ready = Orchestrator._spawn_worker, {}
+
+        def spawn(orchestrator, job_id, role, **options):
+            if role == "a":  # It starts first, and here only when "b" holds the workspace.
+                ready["b"] = real_spawn(orchestrator, job_id, "b", **options)
+                self.pids()
+            return ready.pop(role, None) or real_spawn(orchestrator, job_id, role, **options)
+
+        def kill_when_a_waits() -> None:
+            store = SQLiteSwarmStore(self.tmp / "state")
+            self.pids()
+            _wait(lambda: any(event["event"] == "edit_admission.waiting"
+                              for event in store.read_events(store.latest_job().id)))
+            self.kill_the_worker()
+
+        thread = threading.Thread(target=kill_when_a_waits)
+        with mock.patch.object(Orchestrator, "_spawn_worker", spawn), \
+                mock.patch.object(Orchestrator, "_worker_wait_timeout", return_value=40), \
+                mock.patch.object(Orchestrator, "_worker_hard_cap", return_value=40):
+            thread.start()
+            tasks, job, error = self.run_job([self.counted("a"), self.spec("b", self.code())])
+        thread.join()
+        self.assertEqual((tasks, job), ({"a": TaskStatus.COMPLETE, "b": TaskStatus.FAILED}, JobStatus.FAILED))
+        self.assertIn("worker 'b' failed with exit code -9", error)
+        self.assertFalse(_alive(self.pids()[0]))
+
     def test_a_retry_covers_a_killed_worker(self) -> None:
         path = str(self.tmp / "command")
         code = (f"import os, time\nfirst = not os.path.exists({path!r})\n"
