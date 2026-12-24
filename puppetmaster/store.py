@@ -3296,10 +3296,33 @@ class SwarmStore(StoreContracts):
         return tasks
 
     def list_artifacts(self, job_id: str) -> list[Artifact]:
-        return [
-            artifact_from_dict(self.read_json(path))
-            for path in sorted((self.job_dir(job_id) / "artifacts").glob("*.json"))
-        ]
+        """The artifacts of a job in the order of their first save.
+
+        ``created_at`` has a resolution of one second, so this order tells which
+        of two artifacts of the same second is the later one.
+        """
+        paths = sorted((self.job_dir(job_id) / "artifacts").glob("*.json"))
+        saved = self._artifact_save_order(job_id) if len(paths) > 1 else {}
+        paths.sort(key=lambda path: saved.get(path.stem, len(saved)))
+        return [artifact_from_dict(self.read_json(path)) for path in paths]
+
+    def _artifact_save_order(self, job_id: str) -> dict[str, int]:
+        """Artifact id -> place in the event log. An id that the log lacks was not logged yet."""
+        order: dict[str, int] = {}
+        try:
+            with (self.stream_dir / f"{job_id}.jsonl").open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if '"artifact.saved"' not in line:
+                        continue
+                    try:
+                        record = json.loads(line.strip().strip("\x00"))
+                        if record["event"] == "artifact.saved":
+                            order.setdefault(record["payload"]["artifact_id"], len(order))
+                    except (ValueError, KeyError, TypeError):
+                        continue  # A torn line of a concurrent append.
+        except FileNotFoundError:
+            pass
+        return order
 
     def list_artifacts_for_jobs(self, job_ids: Iterable[str]) -> list[Artifact]:
         """job_ids are de-duplicated; returns all matching rows; callers should not rely on per-job ordering."""
@@ -3343,7 +3366,7 @@ class SwarmStore(StoreContracts):
         self, artifact_type: str, job_ids: Optional[Iterable[str]] = None
     ) -> list[Artifact]:
         """Return every artifact of ``artifact_type``, optionally scoped to
-        ``job_ids``.
+        ``job_ids``; those of one job are in the order of their first save.
 
         The file backend still walks each job; SQLite overrides this with a
         single indexed query. Used by the savings ledger so it doesn't have to

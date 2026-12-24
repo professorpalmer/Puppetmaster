@@ -98,7 +98,8 @@ def repair_resume_record(task: Any, artifacts: Any) -> Optional[dict]:
     ]
     if not receipts:
         return None
-    receipt = max(receipts, key=lambda artifact: str(artifact.created_at or "")).payload or {}
+    # Of two receipts of the same second, the one that was saved last counts.
+    receipt = max(reversed(receipts), key=lambda artifact: str(artifact.created_at or "")).payload or {}
     if adapter == "codex" and receipt.get("ephemeral") is True:
         return _unavailable(payload, "the rejected codex attempt ran ephemeral and was not persisted")
     return _resolved_or_missing(
@@ -258,7 +259,7 @@ def _resolve(store: Any, payload: dict, adapter: str) -> dict:
     with_session = [
         artifact for artifact in verifications if str((artifact.payload or {}).get(key) or "").strip()
     ]
-    latest = max(with_session or verifications, key=lambda artifact: str(artifact.created_at or ""))
+    latest = max(reversed(with_session or verifications), key=lambda artifact: str(artifact.created_at or ""))
     receipt = latest.payload or {}
     if adapter == "codex" and receipt.get("ephemeral") is True:
         return _unavailable(

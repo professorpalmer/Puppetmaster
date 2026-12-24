@@ -5083,7 +5083,9 @@ class PuppetmasterTests(unittest.TestCase):
             emitter=fake_emit,
         )
         keepalive.start()
-        time.sleep(0.2)
+        deadline = time.monotonic() + 30  # A loaded machine can wake the thread late.
+        while not emitted and time.monotonic() < deadline:
+            time.sleep(0.01)
         keepalive.stop(wait=True)
         self.assertGreaterEqual(len(emitted), 1)
         first = emitted[0]

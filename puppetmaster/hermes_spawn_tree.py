@@ -114,7 +114,7 @@ def _artifacts_of_type(artifacts: list[Any], artifact_type: str) -> list[Any]:
 def _latest_artifact(artifacts: list[Any]) -> Optional[Any]:
     if not artifacts:
         return None
-    return max(artifacts, key=lambda artifact: str(getattr(artifact, "created_at", "")))
+    return max(reversed(artifacts), key=lambda artifact: str(getattr(artifact, "created_at", "")))
 
 
 def _verification_status(task, artifacts: list[Any]) -> Optional[str]:

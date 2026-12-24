@@ -2089,10 +2089,11 @@ class SQLiteSwarmStore(SwarmStore):
 
     def list_artifacts(self, job_id: str) -> list[Artifact]:
         self._ensure_attached()
+        # The row order is the order of the first save: an update keeps its row.
         return [
             artifact_from_dict(json.loads(row["data"]))
             for row in self._all(
-                "SELECT data FROM artifacts WHERE job_id = ? ORDER BY id",
+                "SELECT data FROM artifacts WHERE job_id = ? ORDER BY rowid",
                 (job_id,),
             )
         ]
@@ -2106,7 +2107,7 @@ class SQLiteSwarmStore(SwarmStore):
         for chunk in _chunked(ids):
             placeholders = ",".join("?" for _ in chunk)
             rows = self._all(
-                f"SELECT data FROM artifacts WHERE job_id IN ({placeholders}) ORDER BY job_id, id",
+                f"SELECT data FROM artifacts WHERE job_id IN ({placeholders}) ORDER BY job_id, rowid",
                 tuple(chunk),
             )
             artifacts.extend(artifact_from_dict(json.loads(row["data"])) for row in rows)
@@ -2158,7 +2159,7 @@ class SQLiteSwarmStore(SwarmStore):
             for chunk in _chunked(ids):
                 placeholders = ",".join("?" for _ in chunk)
                 rows = self._all(
-                    f"SELECT data FROM artifacts WHERE type = ? AND job_id IN ({placeholders}) ORDER BY id",
+                    f"SELECT data FROM artifacts WHERE type = ? AND job_id IN ({placeholders}) ORDER BY rowid",
                     (artifact_type, *chunk),
                 )
                 artifacts.extend(
@@ -2167,7 +2168,7 @@ class SQLiteSwarmStore(SwarmStore):
             return artifacts
         else:
             rows = self._all(
-                "SELECT data FROM artifacts WHERE type = ? ORDER BY id",
+                "SELECT data FROM artifacts WHERE type = ? ORDER BY rowid",
                 (artifact_type,),
             )
         return [artifact_from_dict(json.loads(row["data"])) for row in rows]

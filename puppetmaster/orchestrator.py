@@ -1498,7 +1498,7 @@ class Orchestrator:
             if payload.get("kind") != "review":
                 continue
             previous = latest.get(artifact.task_id)
-            if previous is None or artifact.created_at > previous[0]:
+            if previous is None or artifact.created_at >= previous[0]:
                 latest[artifact.task_id] = (artifact.created_at, bool(payload.get("passed")))
         return {task_id for task_id, (_, passed) in latest.items() if not passed}
 
@@ -1680,7 +1680,7 @@ class Orchestrator:
             if artifact.type != ArtifactType.VERIFICATION:
                 continue
             previous = latest.get(artifact.task_id)
-            if previous is None or artifact.created_at > previous[0]:
+            if previous is None or artifact.created_at >= previous[0]:
                 latest[artifact.task_id] = (artifact.created_at, artifact.confidence)
         return {task_id: confidence for task_id, (_, confidence) in latest.items()}
 
