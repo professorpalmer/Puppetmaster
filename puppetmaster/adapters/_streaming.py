@@ -499,7 +499,7 @@ def run_streamed_subprocess(
     cancelled: Optional[JobCancelled] = None
     try:
         deadline = _time.monotonic() + timeout_seconds
-        with on_record(process, task.job_id, leads_group=start_new_session):
+        with on_record(process):
             while True:
                 check_cancellation()
                 remaining = deadline - _time.monotonic()

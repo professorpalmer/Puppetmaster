@@ -11,13 +11,14 @@ import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 _HERMETIC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _HERMETIC_DIR not in sys.path:
     sys.path.insert(0, _HERMETIC_DIR)
 import hermetic_env  # noqa: F401
 
-from puppetmaster import owned_command
+from puppetmaster import flow, owned_command
 from puppetmaster.models import JobStatus, TaskStatus
 from puppetmaster.orchestrator import Orchestrator
 from puppetmaster.proc_identity import own_identity, process_identity
@@ -49,7 +50,7 @@ class _Job(unittest.TestCase):
         self.tmp = Path(folder.name)
 
     def spec(self, role, code, **fields):
-        payload = {"command": [sys.executable, "-c", code], **fields.pop("payload", {})}
+        payload = {"command": [sys.executable, "-c", code], "cwd": str(self.tmp), **fields.pop("payload", {})}
         return WorkerSpec(role=role, instruction=role, adapter="shell", payload=payload, **fields)
 
     def counted(self, role, good_from=1, **fields):
@@ -156,7 +157,50 @@ class OrphanTests(_Job):
         self.assertEqual((tasks["b"], job), (TaskStatus.COMPLETE, JobStatus.COMPLETE), error)
 
     def test_nothing_is_below_the_first_process(self) -> None:
-        self.assertEqual((owned_command.descendants(0), owned_command.descendants(1)), ([], []))
+        self.assertEqual((owned_command.descendants(0), owned_command.descendants(1)), ({}, {}))
+
+    def test_no_kill_reaches_a_whole_machine_or_this_process(self) -> None:
+        sent = []
+        with mock.patch.object(owned_command.os, "kill", lambda *args: sent.append(args)), \
+                mock.patch.object(owned_command.os, "killpg", lambda *args: sent.append(args)):
+            for pid in (-5, -1, 0, 1, os.getpid()):
+                self.assertFalse(owned_command.guarded_kill(owned_command.os.kill, pid))
+                self.assertFalse(owned_command.guarded_kill(owned_command.os.killpg, pid))
+                self.assertFalse(flow._kill_tree(pid))
+            self.assertFalse(owned_command.guarded_kill(owned_command.os.killpg, os.getpgrp()))
+            parent = os.getppid()  # This process is below it, so its tree stays.
+            self.assertFalse(owned_command.stop_tree(parent, process_identity(parent)))
+        self.assertEqual(sent, [])
+
+    def test_a_command_in_its_own_tree_can_recover_the_job(self) -> None:
+        """The command itself calls recover: it is not killed, and its record stays."""
+        folder = self.tmp / "running_commands"
+        folder.mkdir()
+        code = (f"import sys; sys.path[:0] = {sys.path!r}\n"
+                "import json, os, subprocess\nfrom pathlib import Path\n"
+                "from puppetmaster import owned_command\nfrom puppetmaster.proc_identity import own_identity\n"
+                f"folder = Path({str(folder)!r})\n"
+                "record = {'pid': os.getpid(), 'identity': own_identity(), 'worker_pid': 99999999,\n"
+                "          'worker_identity': 'old', 'machine': owned_command.machine()}\n"
+                "(folder / 'own.json').write_text(json.dumps(record))\n"
+                "print(owned_command.stop_orphans(folder.parent))")
+        done = subprocess.run([sys.executable, "-c", code], start_new_session=True, capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "0"), done.stderr)
+        self.assertTrue((folder / "own.json").exists())
+
+    def test_a_worker_that_is_out_of_time_leaves_no_running_task(self) -> None:
+        with mock.patch.object(Orchestrator, "_worker_wait_timeout", return_value=4), \
+                mock.patch.object(Orchestrator, "_worker_hard_cap", return_value=4):
+            tasks, job, error = self.run_job([self.spec("b", self.code())])
+        self.assertEqual((tasks["b"], job, error), (TaskStatus.FAILED, JobStatus.FAILED, "worker process timed out"))
+        _wait(lambda: not _alive(self.pids()[0]))
+
+    def test_a_worker_that_dies_after_its_result_keeps_the_result(self) -> None:
+        store = SQLiteSwarmStore(self.tmp / "state")
+        with mock.patch.object(store, "reconcile_completions") as reconcile, \
+                mock.patch.object(store, "list_tasks", side_effect=lambda _job: reconcile.assert_called_once() or []):
+            process = mock.Mock(pid=99999999, returncode=-9)
+            self.assertFalse(Orchestrator(store)._fail_tasks_of_dead_worker(mock.Mock(id="job_1"), "b", process))
 
     def test_the_timeout_ends_the_tree_and_leaves_no_record(self) -> None:
         self.run_job([self.spec("b", self.code(), payload={"timeout_seconds": 2})])
@@ -172,19 +216,20 @@ class OrphanTests(_Job):
         folder = self.tmp / "running_commands"
         folder.mkdir(exist_ok=True)
         (folder / f"{process.pid}.json").write_text(json.dumps({
-            "pid": process.pid, "identity": process_identity(process.pid), "leads_group": True,
-            "worker_pid": gone.pid, "worker_identity": "old", "host": owned_command.socket.gethostname(), **fields,
+            "pid": process.pid, "identity": process_identity(process.pid), "worker_pid": gone.pid,
+            "worker_identity": "old", "machine": owned_command.machine(), **fields,
         }))
         return process
 
     def test_recovery_stops_only_a_recorded_command_of_a_worker_that_is_gone(self) -> None:
         keep = [self.record(worker_pid=os.getpid(), worker_identity=own_identity()),
-                self.record(identity="another start"), self.record(identity=None), self.record(host="elsewhere")]
+                self.record(identity="another start"), self.record(identity=None), self.record(machine="elsewhere"),
+                self.record(worker_identity=None)]
         stop = self.record()
         (self.tmp / "running_commands" / "half.json").write_text("{")
         self.assertEqual(owned_command.stop_orphans(self.tmp), 1)
         self.assertEqual(stop.wait(timeout=10), -signal.SIGKILL)
-        self.assertEqual([process.poll() for process in keep], [None] * 4)
+        self.assertEqual([process.poll() for process in keep], [None] * 5)
         self.assertEqual(owned_command.stop_orphans(self.tmp), 0)
 
 

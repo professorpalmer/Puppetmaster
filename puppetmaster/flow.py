@@ -48,7 +48,6 @@ import json
 import math
 import os
 import re
-import signal
 import shutil
 import subprocess
 import sys
@@ -66,7 +65,7 @@ from puppetmaster.adapters._prompts import FINISH_INSTRUCTIONS
 from puppetmaster.child_python import module_argv
 from puppetmaster.conflicts import path_in_scope
 from puppetmaster.models import ArtifactType, JobStatus, TaskStatus, now_iso
-from puppetmaster.owned_command import descendants
+from puppetmaster.owned_command import descendants, guarded_kill, kill_each
 from puppetmaster.proc_identity import pid_reused, process_identity
 from puppetmaster.swarm_reasoning import EFFORTS, WorkerEffortError, operator_effort_profile
 from puppetmaster.worker_verdict import parse_terminal_verdict
@@ -2414,16 +2413,8 @@ def _kill_tree(pid: int) -> bool:
     # the group kill does not reach it. Read the tree before the kill: after it,
     # the children have a new parent.
     below = descendants(pid)
-    try:
-        os.killpg(pid, signal.SIGKILL)
-        killed = True
-    except (ProcessLookupError, PermissionError):
-        killed = False
-    for child in below:
-        try:
-            os.kill(child, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+    killed = guarded_kill(os.killpg, pid)
+    kill_each(below)
     return killed
 
 

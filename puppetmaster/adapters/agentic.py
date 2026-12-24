@@ -2730,7 +2730,6 @@ def _run_owned_shell(
     is killed.
     """
     from puppetmaster.owned_command import run_owned_command
-    from puppetmaster.worker_fence import JOB_ID_ENV
 
     # This worker calls its model in-process, so its shell needs no secret (see worker_env).
     env = {
@@ -2741,8 +2740,7 @@ def _run_owned_shell(
         "PYTHONUTF8": "1",
     }
     return run_owned_command(
-        command, cwd=str(cwd), env=env, owner=new_id("process"), timeout=timeout,
-        job_id=os.environ.get(JOB_ID_ENV, ""), shell=True,
+        command, cwd=str(cwd), env=env, owner=new_id("process"), timeout=timeout, shell=True,
     )
 
 

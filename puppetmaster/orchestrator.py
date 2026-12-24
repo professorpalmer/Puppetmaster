@@ -3071,10 +3071,18 @@ class Orchestrator:
         while index < len(processes):
             role, process = processes[index]
             index += 1
-            if wait is None:
-                self._wait_for_worker(process, job, tasks)
-            else:
-                wait(process)
+            try:
+                if wait is None:
+                    self._wait_for_worker(process, job, tasks)
+                else:
+                    wait(process)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                # The job fails here, and the tasks of its workers end with them.
+                self._end_workers(job, processes)
+                for ended_role, ended in processes:
+                    if ended.returncode:
+                        self._fail_tasks_of_dead_worker(job, ended_role, ended)
+                raise
             if process.returncode == 0:
                 continue
             attempts = respawns.get(role, 0)
@@ -3100,6 +3108,9 @@ class Orchestrator:
         """
         from puppetmaster.worker_runtime import worker_id_for
 
+        stop_orphans(self.store.job_dir(job.id))
+        # The worker can end after it stored its result and before the status.
+        self.store.reconcile_completions(job.id)
         owner = worker_id_for(role, process.pid)
         held = [
             task for task in self.store.list_tasks(job.id)
@@ -3127,8 +3138,8 @@ class Orchestrator:
                         process.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         continue
-            if process.returncode != 0:
-                stop_orphans(self.store.job_dir(job.id), ended_worker=process.pid)
+        if any(process.returncode for _role, process in processes):
+            stop_orphans(self.store.job_dir(job.id))
 
     def _worker_exit_error(
         self,

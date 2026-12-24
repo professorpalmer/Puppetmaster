@@ -227,9 +227,9 @@ class ShellAdapter:
         try:
             returncode, stdout, stderr, interrupted = run_owned_command(
                 command, cwd=str(Path(cwd)) if cwd else None, env=os.environ, owner=new_id("process"),
-                timeout=timeout_seconds, job_id=task.job_id,
+                timeout=timeout_seconds,
             )
-            stdout, stderr = (text.replace("\r\n", "\n") for text in (stdout, stderr))
+            stdout, stderr = (text.replace("\r\n", "\n").replace("\r", "\n") for text in (stdout, stderr))
             if interrupted == "cancelled":
                 check_cancellation()  # Raises: the worker settles the stopped task.
             if interrupted:

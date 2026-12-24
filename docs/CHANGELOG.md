@@ -3,8 +3,8 @@
 **`on_fail` works in a real job, and a killed worker leaves no command behind.**
 
 - `on_fail: retry(n)` retries, and `on_fail: continue` lets the tasks behind the failed one run (issue 331, reported by albedoweb). Before, the job failed closed before the policy was applied, so a task with `retry(2)` started one time. The tasks behind a good retry or a `continue` now run too, in subprocess, inline and daemon mode.
-- When a worker process is killed, its command ends with it (issue 332, reported by albedoweb). Each command that a worker starts has a small record in the job folder (its pid and start identity, and those of the worker). The supervisor stops the command and what it started when the worker ends badly, and `recover` does it when the supervisor is gone too. Only a process whose start identity matches is stopped. On Windows the job object of the worker does this.
-- The task of a killed worker is `failed` with the exit code, not `running`. An `on_fail` edge covers it, so `retry(1)` starts it again.
+- When a worker process is killed, its command ends with it (issue 332, reported by albedoweb). Each command that a worker starts has a small record in the job folder (its pid and start identity, and those of the worker). The supervisor stops the command and what it started when the worker ends badly, and `recover` does it when the supervisor is gone too. Only a process whose start identity matches is stopped, never process 0 or 1, a process group of Puppetmaster itself, or a tree that contains Puppetmaster. On Windows the job object of the worker does this.
+- The task of a worker that is killed or out of time is `failed` with the exit code, not `running`. An `on_fail` edge covers it, so `retry(1)` starts it again.
 - A timeout of the shell adapter ends the whole process tree, not only the first process, and a stop reaches a shell command at once.
 - macOS: Chrome for the browser tools does not open the "Keychain Not Found" dialog when the home folder has no keychain (a test or a container home).
 

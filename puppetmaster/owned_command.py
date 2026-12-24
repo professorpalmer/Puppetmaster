@@ -19,16 +19,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Union
 
+from puppetmaster.cancellation import scoped_job_dir
 from puppetmaster.proc_identity import own_identity, process_identity
-from puppetmaster.state import state_dir_from_env
 
 _FOLDER = "running_commands"
 
 
 @contextmanager
-def on_record(process: Any, job_id: str, *, leads_group: bool) -> Iterator[None]:
-    """Keep a record of ``process`` until the block ends."""
-    path = _write_record(process, job_id, leads_group)
+def on_record(process: Any) -> Iterator[None]:
+    """Keep a record of ``process`` in the folder of the current job until the block ends."""
+    path = _write_record(process)
     try:
         yield
     finally:
@@ -39,31 +39,36 @@ def on_record(process: Any, job_id: str, *, leads_group: bool) -> Iterator[None]
                 pass
 
 
-def _write_record(process: Any, job_id: str, leads_group: bool) -> Optional[Path]:
-    root = state_dir_from_env()
-    if os.name == "nt" or not root or not job_id or not isinstance(process.pid, int):
-        return None
-    job_dir = Path(root) / "jobs" / job_id
-    if not job_dir.is_dir():
+def _write_record(process: Any) -> Optional[Path]:
+    job_dir = scoped_job_dir()
+    if os.name == "nt" or job_dir is None or not isinstance(process.pid, int):
         return None
     path = job_dir / _FOLDER / f"{process.pid}.json"
     try:
         path.parent.mkdir(mode=0o700, exist_ok=True)
         path.write_text(json.dumps({
-            "pid": process.pid, "identity": process_identity(process.pid), "leads_group": leads_group,
-            "worker_pid": os.getpid(), "worker_identity": own_identity(), "host": socket.gethostname(),
+            "pid": process.pid, "identity": process_identity(process.pid),
+            "worker_pid": os.getpid(), "worker_identity": own_identity(), "machine": machine(),
         }), encoding="utf-8")
     except OSError:
         return None
     return path
 
 
-def stop_orphans(job_dir: Path, *, ended_worker: Optional[int] = None) -> int:
+def machine() -> str:
+    """This boot of this machine. A pid and its start identity mean nothing outside it."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        boot = ""  # macOS: the start identity is a wall clock time, so it differs after a boot.
+    return f"{socket.gethostname()} {boot}"
+
+
+def stop_orphans(job_dir: Path) -> int:
     """Stop each recorded command whose worker is gone; the number of them.
 
-    ``ended_worker`` is the pid of a worker that just ended. Only for that one
-    can the rest of a process group be stopped after its leader ended: later,
-    the group number can belong to another program.
+    Both start identities must be known. A process that cannot be told apart
+    from another one is left alone.
     """
     folder = job_dir / _FOLDER
     if os.name == "nt" or not folder.is_dir():
@@ -74,18 +79,16 @@ def stop_orphans(job_dir: Path, *, ended_worker: Optional[int] = None) -> int:
             record = json.loads(path.read_text(encoding="utf-8"))
             pid, worker = int(record["pid"]), int(record["worker_pid"])
             identity, worker_identity = record["identity"], record["worker_identity"]
-        except (OSError, ValueError, KeyError, TypeError):
+            if record["machine"] != machine() or not worker_identity:
+                continue
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
             continue  # A record that its worker writes at this moment, or removed.
-        if record.get("host") != socket.gethostname() or pid <= 1:
+        if process_identity(worker) == worker_identity:
             continue
-        if worker != ended_worker and (not worker_identity or process_identity(worker) == worker_identity):
-            continue
-        current = process_identity(pid)
-        if current is not None and current == identity:
-            stop_tree(pid, group=bool(record.get("leads_group")))
+        if identity and process_identity(pid) == identity:
+            if not stop_tree(pid, identity):
+                continue
             stopped += 1
-        elif current is None and record.get("leads_group") and worker == ended_worker:
-            stopped += _kill(os.killpg, pid)
         try:
             path.unlink()
         except OSError:
@@ -93,7 +96,15 @@ def stop_orphans(job_dir: Path, *, ended_worker: Optional[int] = None) -> int:
     return stopped
 
 
-def _kill(kill: Any, pid: int) -> bool:
+def guarded_kill(kill: Any, pid: int) -> bool:
+    """Send SIGKILL with ``os.kill`` or ``os.killpg``; False when nothing got it.
+
+    To these two calls, 0, 1 and a negative number name the own process group,
+    the first process or each process of the user. They are refused, and so is
+    this process.
+    """
+    if pid <= 1 or pid == os.getpid() or (kill is os.killpg and pid == os.getpgrp()):
+        return False
     try:
         kill(pid, signal.SIGKILL)
         return True
@@ -101,43 +112,63 @@ def _kill(kill: Any, pid: int) -> bool:
         return False
 
 
-def descendants(pid: int) -> list[int]:
-    """The live processes below ``pid`` in the process tree, from one ``ps`` call."""
+def descendants(pid: int) -> dict[int, str]:
+    """The live processes below ``pid`` in the process tree, each with its start identity."""
     if pid <= 1:
-        return []  # Each process of the machine is below 0 and 1.
+        return {}  # Each process of the machine is below 0 and 1.
     try:
         listing = subprocess.run(
             ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5, check=False
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        return []
+        return {}
     children: dict[int, list[int]] = {}
     for line in listing.splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             children.setdefault(int(parts[1]), []).append(int(parts[0]))
-    found: list[int] = []
+    seen = {pid}
     stack = [pid]
     while stack:
         for child in children.get(stack.pop(), []):
-            found.append(child)
-            stack.append(child)
-    return found
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    started = {child: process_identity(child) for child in seen - {pid}}
+    return {child: identity for child, identity in started.items() if identity}
 
 
-def stop_tree(pid: int, *, group: bool) -> None:
-    """Kill ``pid`` and all below it. Its children can lead sessions of their own."""
+def kill_each(processes: Mapping[int, str]) -> None:
+    """Kill the processes that still have the start identity they were found with."""
+    for pid, identity in processes.items():
+        if process_identity(pid) == identity:
+            guarded_kill(os.kill, pid)
+
+
+def stop_tree(pid: int, identity: str) -> bool:
+    """Kill the process that ``identity`` names and all below it; False when it did not.
+
+    A tree that contains this process is left alone.
+    """
     # Read the tree before the kill: after it, the children have a new parent.
+    # They can lead sessions of their own, so the group kill does not reach them.
     below = descendants(pid)
-    if group:
-        _kill(os.killpg, pid)
-    for target in (pid, *below):
-        _kill(os.kill, target)
+    if os.getpid() in below:
+        return False
+    try:
+        leads_group = os.getpgid(pid) == pid
+    except OSError:
+        leads_group = False
+    if process_identity(pid) != identity:
+        return False
+    killed = guarded_kill(os.killpg if leads_group else os.kill, pid)
+    kill_each(below)
+    return killed
 
 
 def run_owned_command(
     command: Union[str, list[str]], *, cwd: Optional[str], env: Mapping[str, str], owner: str,
-    timeout: float, job_id: str = "", shell: bool = False,
+    timeout: float, shell: bool = False,
 ) -> "tuple[Optional[int], str, str, Optional[str]]":
     """Run ``command`` as an owned process tree: ``(returncode, stdout, stderr, interrupted)``.
 
@@ -156,7 +187,7 @@ def run_owned_command(
         deadline = time.monotonic() + timeout
         interrupted: Optional[str] = None
         try:
-            with on_record(process, job_id, leads_group=True):
+            with on_record(process):
                 while True:
                     try:
                         process.wait(timeout=0.25)
