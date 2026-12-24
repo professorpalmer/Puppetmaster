@@ -18,6 +18,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import random
 import socket
 import threading
 import time
@@ -157,10 +158,18 @@ class BindDashboardServerTests(unittest.TestCase):
         self.assertIn(str(port), str(ctx.exception))
 
     def test_port_search_gives_up_after_max_attempts(self) -> None:
-        port = _free_port()
-        occupied = [_occupy(port + i, reuse=False) for i in range(3)]
-        for sock in occupied:
-            self.addCleanup(sock.close)
+        # Three ports side by side, below the range that a busy machine uses up.
+        for port in random.sample(range(20000, 32000, 3), 50):
+            occupied: list[socket.socket] = []
+            try:
+                for i in range(3):
+                    occupied.append(_occupy(port + i, reuse=False))
+                    self.addCleanup(occupied[-1].close)
+                break
+            except OSError:
+                for sock in occupied:
+                    sock.close()
+        self.assertEqual(len(occupied), 3)
         with self.assertRaises(OSError) as ctx:
             bind_dashboard_server("127.0.0.1", port, _handler(), max_attempts=3)
         message = str(ctx.exception)

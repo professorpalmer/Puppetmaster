@@ -18,7 +18,6 @@ import hashlib
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -30,6 +29,7 @@ from typing import Any, Optional, Union
 
 from puppetmaster.child_python import module_argv
 from puppetmaster.fs_permissions import mkdir_private, open_private
+from puppetmaster.owned_command import guarded_kill, start_tied
 from puppetmaster.worker_fence import stamp_worker_env
 
 
@@ -93,10 +93,7 @@ def _kill_process_tree(process: "subprocess.Popen") -> None:
         except (OSError, subprocess.SubprocessError):
             pass
     else:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        guarded_kill(os.killpg, process.pid)
     try:
         process.kill()
     except OSError:
@@ -125,14 +122,13 @@ def _run_cli(command: list, *, timeout: Optional[float] = None, check: bool = Fa
     The npm shim starts the real Node binary as a child. ``subprocess.run`` ends
     only the shim at a timeout, so the real process stayed alive with no reader
     and could grow to gigabytes. This call starts the command in its own process
-    group and ends the whole group.
+    group and ends the whole group. The group also ends when this process is
+    killed before the timeout.
     """
     if capture_output:
         kwargs["stdout"] = subprocess.PIPE
         kwargs["stderr"] = subprocess.PIPE
-    if os.name != "nt":
-        kwargs.setdefault("start_new_session", True)
-    process = subprocess.Popen(command, **kwargs)
+    process = start_tied(command, **kwargs)
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -492,10 +488,44 @@ def ensure_codegraph_provisioned() -> bool:
 
 
 def codegraph_initialized(cwd: Union[Path, str, None]) -> bool:
-    """Return True when the target workspace has a .codegraph/ directory."""
-    if not cwd:
+    """Return True when the target workspace has a .codegraph/ directory.
+
+    The directory can be in git with no index in it. CodeGraph then takes the
+    nearest index above, which must be one of this repository.
+    """
+    if not cwd or not (Path(cwd) / ".codegraph").exists():
         return False
-    return (Path(cwd) / ".codegraph").exists()
+    return foreign_index_root(cwd) is None
+
+
+def foreign_index_root(cwd: Union[Path, str]) -> Optional[Path]:
+    """The folder whose index CodeGraph would use for ``cwd``, when that index
+    is above the git root and so describes something else. Otherwise None.
+
+    A folder that is not in git has no root to stop at, so no index above it is foreign.
+    """
+    try:
+        start = Path(cwd).resolve()
+        repo: Optional[Path] = None
+        for folder in (start, *start.parents):
+            if (folder / ".codegraph" / CODEGRAPH_INDEX_DB_NAME).is_file():
+                return None if repo is None or folder == _main_checkout(repo) else folder
+            if repo is None and (folder / ".git").exists():
+                repo = folder
+    except OSError:
+        pass
+    return None
+
+
+def _main_checkout(repo: Path) -> Optional[Path]:
+    """The main checkout of a linked git worktree; None for each other repository."""
+    try:
+        name, _, target = (repo / ".git").read_text(encoding="utf-8").strip().partition(": ")
+        entry = repo / target
+        common = (entry / (entry / "commondir").read_text(encoding="utf-8").strip()).resolve()
+    except (OSError, ValueError):
+        return None
+    return common.parent if name == "gitdir" and common.name == ".git" else None
 
 
 def codegraph_ready(cwd: Union[Path, str, None]) -> bool:
@@ -815,7 +845,9 @@ def run_codegraph_cli(
             "cwd": cwd_str,
             "error": CODEGRAPH_MISSING_HINT,
         }
-    if require_initialized and not codegraph_initialized(cwd):
+    # `status` needs no index, but it must not read the one of another repository.
+    foreign = cli_args[:1] == ["status"] and foreign_index_root(cwd or os.getcwd()) is not None
+    if foreign or (require_initialized and not codegraph_initialized(cwd)):
         return {
             "ok": False,
             "command": rendered_command,
@@ -835,9 +867,10 @@ def run_codegraph_cli(
         and cli_args != original_args
         and "unknown command" in ((result.get("stderr") or "") + (result.get("error") or ""))
     ):
-        legacy_command = "codegraph " + " ".join(original_args)
+        cli_args = original_args
+        rendered_command = "codegraph " + " ".join(cli_args)
         result = _run_codegraph_once(
-            original_args, cwd_str, legacy_command, timeout_seconds
+            cli_args, cwd_str, rendered_command, timeout_seconds
         )
 
     # Auto-heal: a non-zero exit whose output matches the better-sqlite3 Node
@@ -1804,8 +1837,8 @@ def _git_changes_since(
     not a usable git work tree (caller then falls back to a filesystem scan).
     Cheap by construction: `git status` only enumerates *changed* files, and a
     single `git log` settles the commit side."""
-    inside = _run_git(cwd, ["rev-parse", "--is-inside-work-tree"])
-    if inside is None or inside.strip() != "true":
+    top = _run_git(cwd, ["rev-parse", "--show-toplevel"])
+    if not top or not top.strip():
         return None
 
     cutoff = index_mtime + tolerance
@@ -1813,16 +1846,17 @@ def _git_changes_since(
     count = 0
     capped = False
 
-    porcelain = _run_git(cwd, ["status", "--porcelain", "--untracked-files=all"])
+    porcelain = _run_git(cwd, ["status", "--porcelain", "--untracked-files=all", "--", "."])
     if porcelain:
         for line in porcelain.splitlines():
             if not line.strip():
                 continue
             rel = _porcelain_path(line)
-            if not rel:
+            if not rel or ".codegraph" in rel.split("/"):
                 continue
             try:
-                mtime = (Path(cwd) / rel).stat().st_mtime
+                # The paths start at the top of the work tree, not at ``cwd``.
+                mtime = (Path(top.rstrip("\n")) / rel).stat().st_mtime
             except OSError:
                 # Deleted/renamed-away path the index hasn't seen is still drift,
                 # but we can't mtime-confirm it — count it as changed.
@@ -1905,7 +1939,7 @@ def codegraph_freshness(
     cheap) with a bounded filesystem fallback for non-git trees."""
     if not cwd or not codegraph_initialized(cwd):
         return CodegraphFreshness(
-            state="uninitialized", reason="no .codegraph/ in this workspace"
+            state="uninitialized", reason="no CodeGraph index of this workspace"
         )
     index_mtime = codegraph_index_mtime(cwd)
     if index_mtime is None:

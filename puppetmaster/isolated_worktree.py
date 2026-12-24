@@ -14,6 +14,7 @@ isolated job starts from HEAD.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import subprocess
 import time
@@ -24,6 +25,10 @@ from typing import Any
 # (or need a full reinstall) in a fresh worktree. Linked, never copied.
 LINKED_DEPENDENCY_DIRS = ("node_modules", ".venv", "venv")
 _LINK_SEARCH_DEPTH = 2
+
+# git names the file in each language, so the words around it do not count.
+_HALF_MADE_ENTRY = re.compile(r"worktrees[/\\][^/\\\s]+[/\\]commondir")
+_ADD_PAUSES = (0.05, 0.1, 0.2, 0.4, 0.8)
 
 
 def _git(cwd: str, *args: str) -> str:
@@ -61,11 +66,30 @@ def _exclude_links(top: Path, linked: list[str]) -> None:
         exclude = top / exclude
     exclude = exclude / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
-    present = set(exclude.read_text(encoding="utf-8").splitlines()) if exclude.exists() else set()
-    missing = [f"/{path}" for path in linked if f"/{path}" not in present]
+    # The path is a name here, not a pattern.
+    rules = ["/" + re.sub(r"([\\*?\[])", r"\\\1", path) for path in linked]
+    text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    present = set(text.splitlines())
+    missing = [rule for rule in rules if rule not in present]
     if missing:
         with exclude.open("a", encoding="utf-8") as handle:
+            handle.write("\n" if text and not text.endswith("\n") else "")
             handle.write("".join(f"{line}\n" for line in missing))
+
+
+def _add_worktree(top: Path, branch: str, worktree: Path, head: str) -> None:
+    """``git worktree add`` also reads the entries of the other worktrees, and
+    stops at one that another git makes at that moment. Wait, then try again."""
+    create = "-b"
+    for pause in (*_ADD_PAUSES, None):
+        try:
+            _git(str(top), "worktree", "add", "-q", create, branch, str(worktree), head)
+            return
+        except ValueError as exc:
+            if pause is None or not _HALF_MADE_ENTRY.search(str(exc)):
+                raise
+        time.sleep(pause)
+        create = "-B"  # the failed try can have made the branch
 
 
 def create_isolated_worktree(cwd: str, state_dir: Path) -> dict[str, Any]:
@@ -77,7 +101,7 @@ def create_isolated_worktree(cwd: str, state_dir: Path) -> dict[str, Any]:
     branch = f"pm/implement-{job}"
     worktree = Path(state_dir).resolve() / "worktrees" / job
     worktree.parent.mkdir(parents=True, exist_ok=True)
-    _git(str(top), "worktree", "add", "-q", "-b", branch, str(worktree), head)
+    _add_worktree(top, branch, worktree, head)
 
     linked = []
     for source in _dependency_dirs(top):

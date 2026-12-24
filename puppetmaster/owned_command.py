@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import tempfile
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Mapping, Optional, Union
 
@@ -22,6 +24,54 @@ from puppetmaster.cancellation import scoped_job_dir
 from puppetmaster.proc_identity import own_identity, process_identity
 
 _FOLDER = "running_commands"
+
+
+# "$1" is the read end of a pipe that only the owner can write to, so the read
+# ends when the owner is gone. $$ leads the group and the reader is in it, so
+# this group id can be of no other process at that moment. The script has no
+# variables: a name that the environment has too would change it for the command.
+_TIED = """
+if ( : <"/dev/fd/$1" ) 2>/dev/null; then
+  ( read -r _; [ "$$" -gt 1 ] && kill -9 -$$ ) <"/dev/fd/$1" >/dev/null 2>&1 &
+  shift
+  "$@"
+  set -- $?
+  { kill -9 $!; wait $!; } 2>/dev/null
+  # 129 to 143 is the end by signal 1 to 15: end the same way, as without the tie.
+  [ $1 -gt 128 ] && [ $1 -le 143 ] && kill -$(($1 - 128)) $$
+  exit $1
+fi
+shift
+exec "$@"
+"""
+
+
+def start_tied(command: list, **kwargs: Any) -> "subprocess.Popen":
+    """Start a command that ends when this process ends, also when it is killed.
+
+    The command and what it starts get their own process group. Windows has no
+    such tie here: there the job object of the worker ends its commands.
+    """
+    if os.name == "nt":
+        return subprocess.Popen(command, **kwargs)
+    program = str(command[0])
+    if os.sep in program:
+        program = os.path.join(kwargs.get("cwd") or "", program)
+    if shutil.which(program, path=(kwargs.get("env") or os.environ).get("PATH")) is None:
+        raise FileNotFoundError(2, "No such file or directory", program)
+    kwargs["start_new_session"] = True
+    read_end, write_end = os.pipe()
+    try:
+        process = subprocess.Popen(
+            ["/bin/sh", "-c", _TIED, "sh", str(read_end), *command], pass_fds=(read_end,), **kwargs
+        )
+    except BaseException:
+        os.close(write_end)
+        raise
+    finally:
+        os.close(read_end)
+    weakref.finalize(process, os.close, write_end)
+    return process
 
 
 class CommandRecord:

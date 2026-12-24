@@ -11,8 +11,11 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from puppetmaster.isolated_worktree import create_isolated_worktree
 
@@ -55,6 +58,61 @@ class IsolatedWorktreeTest(unittest.TestCase):
         self.assertTrue((worktree / "webapp" / "node_modules" / "pkg").is_dir())
         self.assertTrue(os.path.islink(worktree / ".venv"))
         self.assertEqual(_git(worktree, "status", "--porcelain"), "")
+
+    @staticmethod
+    def _sleep_with(sleep):
+        # Only the clock of this module: subprocess sleeps too while it waits for git.
+        return patch("puppetmaster.isolated_worktree.time", SimpleNamespace(sleep=sleep, strftime=time.strftime))
+
+    def _half_made_entry(self) -> tuple[Path, str]:
+        """The entry of another worktree, as it is while its git still writes it."""
+        create_isolated_worktree(str(self.repo), self.state)
+        (entry,) = (self.repo / ".git" / "worktrees").iterdir()
+        whole = (entry / "commondir").read_text()
+        (entry / "commondir").write_text("")
+        return entry / "commondir", whole
+
+    def test_waits_for_a_worktree_that_another_git_makes_at_that_moment(self) -> None:
+        commondir, whole = self._half_made_entry()
+        pauses: list[float] = []
+
+        def other_git_goes_on(seconds: float) -> None:
+            pauses.append(seconds)
+            if len(pauses) == 2:
+                commondir.write_text(whole)
+
+        with self._sleep_with(other_git_goes_on):
+            made = create_isolated_worktree(str(self.repo), self.state)
+        self.assertEqual(len(pauses), 2)
+        self.assertTrue((Path(made["worktree"]) / "webapp" / "app.ts").exists())
+        self.assertEqual(_git(Path(made["worktree"]), "branch", "--show-current"), made["branch"])
+        self.assertEqual(_git(self.repo, "rev-parse", made["branch"]), made["base"])
+
+    def test_an_entry_that_stays_broken_is_an_error(self) -> None:
+        self._half_made_entry()
+        pauses: list[float] = []
+        with self._sleep_with(pauses.append):
+            with self.assertRaisesRegex(ValueError, "commondir"):
+                create_isolated_worktree(str(self.repo), self.state)
+        self.assertEqual(pauses, [0.05, 0.1, 0.2, 0.4, 0.8])
+
+    def test_a_folder_name_with_pattern_characters_keeps_its_link_out_of_git(self) -> None:
+        (self.repo / "a[1]" / "node_modules").mkdir(parents=True)
+        (self.repo / "a[1]" / "x").write_text("x")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "names")
+        made = create_isolated_worktree(str(self.repo), self.state)
+        self.assertIn("a[1]/node_modules", made["linked"])
+        self.assertEqual(_git(Path(made["worktree"]), "status", "--porcelain"), "")
+
+    def test_a_rule_of_the_user_with_no_newline_after_it_stays_whole(self) -> None:
+        exclude = self.repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("# mine\n*.log")
+        create_isolated_worktree(str(self.repo), self.state)
+        create_isolated_worktree(str(self.repo), self.state)
+        self.assertEqual(sorted(exclude.read_text().splitlines()),
+                         ["# mine", "*.log", "/.venv", "/webapp/node_modules"])
 
     def test_refuses_outside_a_git_checkout(self) -> None:
         with self.assertRaises(ValueError):
