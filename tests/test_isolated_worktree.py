@@ -11,8 +11,10 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from puppetmaster.isolated_worktree import create_isolated_worktree
@@ -57,6 +59,11 @@ class IsolatedWorktreeTest(unittest.TestCase):
         self.assertTrue(os.path.islink(worktree / ".venv"))
         self.assertEqual(_git(worktree, "status", "--porcelain"), "")
 
+    @staticmethod
+    def _sleep_with(sleep):
+        # Only the clock of this module: subprocess sleeps too while it waits for git.
+        return patch("puppetmaster.isolated_worktree.time", SimpleNamespace(sleep=sleep, strftime=time.strftime))
+
     def _half_made_entry(self) -> tuple[Path, str]:
         """The entry of another worktree, as it is while its git still writes it."""
         create_isolated_worktree(str(self.repo), self.state)
@@ -74,7 +81,7 @@ class IsolatedWorktreeTest(unittest.TestCase):
             if len(pauses) == 2:
                 commondir.write_text(whole)
 
-        with patch("puppetmaster.isolated_worktree.time.sleep", other_git_goes_on):
+        with self._sleep_with(other_git_goes_on):
             made = create_isolated_worktree(str(self.repo), self.state)
         self.assertEqual(len(pauses), 2)
         self.assertTrue((Path(made["worktree"]) / "webapp" / "app.ts").exists())
@@ -83,10 +90,11 @@ class IsolatedWorktreeTest(unittest.TestCase):
 
     def test_an_entry_that_stays_broken_is_an_error(self) -> None:
         self._half_made_entry()
-        with patch("puppetmaster.isolated_worktree.time.sleep") as sleep:
+        pauses: list[float] = []
+        with self._sleep_with(pauses.append):
             with self.assertRaisesRegex(ValueError, "commondir"):
                 create_isolated_worktree(str(self.repo), self.state)
-        self.assertEqual(sleep.call_count, 5)
+        self.assertEqual(pauses, [0.05, 0.1, 0.2, 0.4, 0.8])
 
     def test_refuses_outside_a_git_checkout(self) -> None:
         with self.assertRaises(ValueError):
