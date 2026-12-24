@@ -116,8 +116,13 @@ def guarded_kill(kill: Any, pid: int) -> bool:
     try:
         kill(pid, signal.SIGKILL)
         return True
-    except (ProcessLookupError, PermissionError):
+    except (ProcessLookupError, PermissionError, OverflowError):
         return False
+
+
+def holds_this_process(pid: int, below: Mapping[int, str]) -> bool:
+    """True when the tree of ``pid`` contains this process, so no part of it can be stopped."""
+    return os.getpid() == pid or os.getpid() in below
 
 
 def descendants(pid: int) -> dict[int, str]:
@@ -149,7 +154,7 @@ def descendants(pid: int) -> dict[int, str]:
 def kill_each(processes: Mapping[int, str]) -> None:
     """Kill the processes that still have the start identity they were found with."""
     for pid, identity in processes.items():
-        if process_identity(pid) == identity:
+        if identity and process_identity(pid) == identity:
             guarded_kill(os.kill, pid)
 
 
@@ -161,7 +166,7 @@ def stop_tree(pid: int, identity: str) -> bool:
     # Read the tree before the kill: after it, the children have a new parent.
     # They can lead sessions of their own, so the group kill does not reach them.
     below = descendants(pid)
-    if os.getpid() in below:
+    if holds_this_process(pid, below):
         return False
     try:
         leads_group = os.getpgid(pid) == pid

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 def worker_id_for(role: Optional[str], pid: Optional[int] = None) -> str:
-    return f"worker-{role or 'any'}-{pid or os.getpid()}"
+    return f"worker-{role or 'any'}-{os.getpid() if pid is None else pid}"
 
 
 class WorkerRuntime:

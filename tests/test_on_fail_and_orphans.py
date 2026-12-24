@@ -19,7 +19,8 @@ if _HERMETIC_DIR not in sys.path:
 import hermetic_env  # noqa: F401
 
 from puppetmaster import flow, owned_command
-from puppetmaster.models import JobStatus, TaskStatus
+from puppetmaster.adapters.local import ShellAdapter
+from puppetmaster.models import Artifact, ArtifactType, JobStatus, Task, TaskStatus
 from puppetmaster.orchestrator import Orchestrator
 from puppetmaster.proc_identity import own_identity, process_identity
 from puppetmaster.sqlite_store import SQLiteSwarmStore
@@ -106,6 +107,30 @@ class OnFailTests(_Job):
                 self.assertEqual((tasks["b"], tasks["d"], job),
                                  (TaskStatus.SKIPPED, TaskStatus.COMPLETE, JobStatus.COMPLETE))
 
+    def test_a_job_in_which_nothing_succeeds_is_failed(self) -> None:
+        tasks, job, _error = self.run_job([self.counted("b", good_from=99, on_fail="continue")], "inline")
+        self.assertEqual((tasks["b"], job), (TaskStatus.SKIPPED, JobStatus.FAILED))
+
+    def test_the_last_failure_decides_and_a_risk_does_not(self) -> None:
+        for name, kinds, expected in (
+            ("a risk explains it", [("not_authenticated", ArtifactType.VERIFICATION), ("auth_failed:401", ArtifactType.RISK)], True),
+            ("a later hard failure", [("not_authenticated", ArtifactType.VERIFICATION), ("spawn_error", ArtifactType.VERIFICATION)], False),
+            ("a later recoverable one", [("spawn_error", ArtifactType.VERIFICATION), ("not_authenticated", ArtifactType.VERIFICATION)], True),
+        ):
+            with self.subTest(name):
+                artifacts = [Artifact(job_id="j", task_id="t", type=kind, created_by="w", confidence=1.0, evidence=[],
+                                      payload={"failure": failure}, created_at="2026-12-24T00:00:00+00:00")
+                             for failure, kind in kinds]
+                store = SwarmStore(self.tmp / "state")
+                with mock.patch.object(store, "list_tasks", return_value=[]):
+                    found = store._recoverable_failed_task_ids("j", artifacts=artifacts)
+                self.assertEqual(found, {"t"} if expected else set())
+
+    def test_an_empty_command_is_refused(self) -> None:
+        task = Task(job_id="j", role="b", instruction="b", payload={"command": []})
+        with self.assertRaisesRegex(ValueError, "list of strings"):
+            ShellAdapter().run(task, "goal", "w")
+
     def test_abort_and_no_policy_start_one_time(self) -> None:
         for policy in ("abort", None, "retry(0)"):
             with self.subTest(policy=policy), TemporaryDirectory() as folder:
@@ -175,6 +200,9 @@ class OrphanTests(_Job):
         self.assertEqual((owned_command.descendants(0), owned_command.descendants(1)), ({}, {}))
 
     def test_no_kill_reaches_a_whole_machine_or_this_process(self) -> None:
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
         sent = []
         with mock.patch.object(owned_command.os, "kill", lambda *args: sent.append(args)), \
                 mock.patch.object(owned_command.os, "killpg", lambda *args: sent.append(args)):
@@ -183,6 +211,9 @@ class OrphanTests(_Job):
                 self.assertFalse(owned_command.guarded_kill(owned_command.os.killpg, pid))
                 self.assertFalse(flow._kill_tree(pid))
             self.assertFalse(owned_command.guarded_kill(owned_command.os.killpg, os.getpgrp()))
+            owned_command.kill_each({99999999: None})
+            self.assertFalse(owned_command.stop_tree(os.getpid(), own_identity()))
+            self.assertFalse(flow._kill_tree(os.getppid()))
             parent = os.getppid()  # This process is below it, so its tree stays.
             self.assertFalse(owned_command.stop_tree(parent, process_identity(parent)))
         self.assertEqual(sent, [])

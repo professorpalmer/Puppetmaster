@@ -216,7 +216,7 @@ class ShellAdapter:
 
     def run(self, task: Task, goal: str, worker_id: str) -> list[Artifact]:
         command = task.payload.get("command")
-        if not isinstance(command, list) or not all(isinstance(part, str) for part in command):
+        if not isinstance(command, list) or not command or not all(isinstance(part, str) for part in command):
             raise ValueError("shell adapter requires payload.command as a list of strings")
 
         timeout_seconds = self.timeout_for(task)
@@ -269,7 +269,7 @@ class ShellAdapter:
                     payload={
                         "returncode": None,
                         "failure": "spawn_error",
-                        "executable": command[0] if command else None,
+                        "executable": command[0],
                         "cwd": str(cwd) if cwd else None,
                         "message": message,
                     },

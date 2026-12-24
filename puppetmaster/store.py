@@ -2004,25 +2004,15 @@ class SwarmStore(StoreContracts):
 
         if artifacts is None:
             artifacts = self.list_artifacts(job_id)
-        latest_at: dict[str, str] = {}
-        recoverable: set[str] = set()
-        for artifact in artifacts:
+        latest: dict[str, tuple[str, int, str]] = {}
+        for index, artifact in enumerate(artifacts):
             failure = (artifact.payload or {}).get("failure")
-            if failure not in RECOVERABLE_FAILURES:
+            # A RISK artifact explains a failure; it must not hide its class.
+            if not failure or artifact.type == ArtifactType.RISK:
                 continue
-            task_id = artifact.task_id
-            if task_id not in latest_at or artifact.created_at >= latest_at[task_id]:
-                latest_at[task_id] = artifact.created_at
-                recoverable.add(task_id)
-        # A later non-recoverable failure artifact for the same task should win.
-        for artifact in artifacts:
-            failure = (artifact.payload or {}).get("failure")
-            if failure in RECOVERABLE_FAILURES or failure is None:
-                continue
-            task_id = artifact.task_id
-            if task_id in latest_at and artifact.created_at >= latest_at[task_id]:
-                recoverable.discard(task_id)
-                latest_at[task_id] = artifact.created_at
+            candidate = (artifact.created_at, index, str(failure))
+            latest[artifact.task_id] = max(candidate, latest.get(artifact.task_id, candidate))
+        recoverable = {task_id for task_id, (_at, _index, failure) in latest.items() if failure in RECOVERABLE_FAILURES}
         # An explicit edge owns the failure until its atomic policy transition
         # has run. Do not cascade descendants or let legacy provider fallback
         # race that transition.

@@ -2013,14 +2013,22 @@ class Orchestrator:
         ``no_model`` because routing found nothing) used to stitch and read
         COMPLETE -- a fully dead run rendered as green "done" at $0, the worst
         failure mode because it looks like success. Partial failure stays
-        COMPLETE (the stitched summary carries the surviving findings)."""
+        COMPLETE (the stitched summary carries the surviving findings). An
+        ``on_fail: continue`` skip is a failure too; a cut or a gate skip is not."""
         tasks = self.store.list_tasks(job.id)
         if any(
             (artifact.payload or {}).get("failure") == "analysis_worker_diff"
             for artifact in self.store.list_artifacts(job.id)
         ):
             return JobStatus.FAILED
-        if tasks and all(t.status == TaskStatus.FAILED for t in tasks):
+        failed = [
+            t for t in tasks
+            if t.status == TaskStatus.FAILED or (
+                t.status == TaskStatus.SKIPPED
+                and (t.payload.get("failure_policy_last_decision") or {}).get("action") == "continue"
+            )
+        ]
+        if failed and not any(t.status == TaskStatus.COMPLETE for t in tasks):
             self.store.emit(
                 job.id,
                 "job.all_tasks_failed",
@@ -3138,8 +3146,7 @@ class Orchestrator:
                         process.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         continue
-        if any(process.returncode for _role, process in processes):
-            stop_orphans(self.store.job_dir(job.id))
+        stop_orphans(self.store.job_dir(job.id))
 
     def _worker_exit_error(
         self,
