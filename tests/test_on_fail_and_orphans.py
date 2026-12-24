@@ -129,6 +129,8 @@ class OrphanTests(_Job):
 
     def kill_the_worker(self):
         command, worker = self.pids()
+        # The command can run a moment before its worker stores the record.
+        _wait(lambda: any(path.stat().st_size for path in self.tmp.glob("state/jobs/*/running_commands/*.json")))
         os.kill(worker, signal.SIGKILL)
         return command
 
@@ -155,6 +157,19 @@ class OrphanTests(_Job):
         tasks, job, error = self.run_job([self.spec("b", code, on_fail="retry(1)")])
         thread.join()
         self.assertEqual((tasks["b"], job), (TaskStatus.COMPLETE, JobStatus.COMPLETE), error)
+
+    def test_all_slow_work_of_a_record_is_done_before_the_start(self) -> None:
+        with mock.patch.object(owned_command, "scoped_job_dir", return_value=self.tmp):
+            record = owned_command.CommandRecord()
+        with mock.patch.object(owned_command, "machine", side_effect=AssertionError), \
+                mock.patch.object(owned_command, "own_identity", side_effect=AssertionError):
+            record.write(mock.Mock(pid=os.getppid()))
+        path = self.tmp / "running_commands" / f"{os.getppid()}.json"
+        stored = json.loads(path.read_text())
+        self.assertEqual((stored["pid"], stored["identity"], stored["worker_pid"], stored["worker_identity"]),
+                         (os.getppid(), process_identity(os.getppid()), os.getpid(), own_identity()))
+        record.remove()
+        self.assertFalse(path.exists())
 
     def test_nothing_is_below_the_first_process(self) -> None:
         self.assertEqual((owned_command.descendants(0), owned_command.descendants(1)), ({}, {}))
