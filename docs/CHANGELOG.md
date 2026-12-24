@@ -1,3 +1,7 @@
+## Unreleased
+
+- Parallel jobs with `isolate: true` in one repository all start. `git worktree add` also reads the entries of the other worktrees, and it stopped at one that another git made at that moment ("failed to read .git/worktrees/.../commondir"), so that job did not start. Puppetmaster now waits a short time and tries again, five times at most.
+
 ## v1.57.3 — 2026-12-24
 
 **A killed worker frees its command and its workspace at once, also while the supervisor waits for another worker.**

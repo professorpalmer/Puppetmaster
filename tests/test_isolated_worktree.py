@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from puppetmaster.isolated_worktree import create_isolated_worktree
 
@@ -55,6 +56,37 @@ class IsolatedWorktreeTest(unittest.TestCase):
         self.assertTrue((worktree / "webapp" / "node_modules" / "pkg").is_dir())
         self.assertTrue(os.path.islink(worktree / ".venv"))
         self.assertEqual(_git(worktree, "status", "--porcelain"), "")
+
+    def _half_made_entry(self) -> tuple[Path, str]:
+        """The entry of another worktree, as it is while its git still writes it."""
+        create_isolated_worktree(str(self.repo), self.state)
+        (entry,) = (self.repo / ".git" / "worktrees").iterdir()
+        whole = (entry / "commondir").read_text()
+        (entry / "commondir").write_text("")
+        return entry / "commondir", whole
+
+    def test_waits_for_a_worktree_that_another_git_makes_at_that_moment(self) -> None:
+        commondir, whole = self._half_made_entry()
+        pauses: list[float] = []
+
+        def other_git_goes_on(seconds: float) -> None:
+            pauses.append(seconds)
+            if len(pauses) == 2:
+                commondir.write_text(whole)
+
+        with patch("puppetmaster.isolated_worktree.time.sleep", other_git_goes_on):
+            made = create_isolated_worktree(str(self.repo), self.state)
+        self.assertEqual(len(pauses), 2)
+        self.assertTrue((Path(made["worktree"]) / "webapp" / "app.ts").exists())
+        self.assertEqual(_git(Path(made["worktree"]), "branch", "--show-current"), made["branch"])
+        self.assertEqual(_git(self.repo, "rev-parse", made["branch"]), made["base"])
+
+    def test_an_entry_that_stays_broken_is_an_error(self) -> None:
+        self._half_made_entry()
+        with patch("puppetmaster.isolated_worktree.time.sleep") as sleep:
+            with self.assertRaisesRegex(ValueError, "commondir"):
+                create_isolated_worktree(str(self.repo), self.state)
+        self.assertEqual(sleep.call_count, 5)
 
     def test_refuses_outside_a_git_checkout(self) -> None:
         with self.assertRaises(ValueError):
