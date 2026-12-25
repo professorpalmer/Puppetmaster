@@ -46,6 +46,9 @@ class TokenAndScopeUnitTests(unittest.TestCase):
         self.assertFalse(token_matches("nope", token))
         self.assertFalse(token_matches(None, token))
         self.assertFalse(token_matches(token, ""))
+        self.assertFalse(token_matches("caf\xe9", token))
+        self.assertFalse(token_matches(token + "\udcff", token))
+        self.assertTrue(token_matches("caf\xe9", "caf\xe9"))
 
     def test_resolve_token_precedence(self) -> None:
         with TemporaryDirectory() as tmp:
