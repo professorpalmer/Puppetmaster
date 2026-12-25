@@ -1044,7 +1044,9 @@ def make_handler(state: RemoteMcpState) -> type:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
-            # Long-lived stream: do not force Connection: close on open.
+            # Long-lived stream: do not force Connection: close on open. The
+            # body has no length, so only the end of the connection ends it.
+            self.close_connection = True
             for key, value in self._cors_headers().items():
                 self.send_header(key, value)
             if session_id:

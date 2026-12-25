@@ -515,13 +515,13 @@ class GrokBotHandshakeRegressionTests(unittest.TestCase):
             self.assertGreater(len(listed["result"]["tools"]), 0)
 
     def test_get_mcp_stream_stays_open_with_keepalive(self) -> None:
-        """GET /mcp must not 405 or instant-close; emit keepalive comments."""
+        """GET /mcp must not 405 or instant-close; emit keepalive comments, then end."""
         config = RemoteMcpConfig(
             token=TOKEN,
             scope="supervise",
             rate_limit_per_minute=0,
             get_stream_keepalive_seconds=0.15,
-            get_stream_max_seconds=0.6,
+            get_stream_max_seconds=1.5,
         )
         with _RemoteServer(config) as server:
             client = _HttpMcpClient(server.port, TOKEN, accept="application/json")
@@ -566,21 +566,11 @@ class GrokBotHandshakeRegressionTests(unittest.TestCase):
             connection_hdr = (response.getheader("Connection") or "").lower()
             self.assertNotEqual(connection_hdr, "close")
 
-            chunks: list[bytes] = []
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
-                piece = response.read(64)
-                if not piece:
-                    break
-                chunks.append(piece)
-                joined = b"".join(chunks)
-                if b"keepalive" in joined or b"stream open" in joined:
-                    # After first signal, drain briefly then stop (server will
-                    # hit max_hold and close).
-                    if b"keepalive" in joined:
-                        break
+            # Read to the end: the server must end the stream for the client too.
+            started = time.monotonic()
+            body = response.read().decode("utf-8", errors="replace")
+            self.assertGreater(time.monotonic() - started, 0.5)
             conn.close()
-            body = b"".join(chunks).decode("utf-8", errors="replace")
             self.assertIn("stream open", body)
             self.assertIn("keepalive", body)
 

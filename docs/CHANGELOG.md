@@ -1,3 +1,9 @@
+## v1.57.8 — 2026-12-25
+
+**The event stream of the remote MCP server ends for the client too.**
+
+- The remote MCP server ends a `GET /mcp` event stream after its time limit (300 s by default) and now closes the connection with it. Before, the server stopped its keepalives but left the connection open, so the client waited for data that never came and got no sign to connect again. One connection thread of the server stayed in use for each such client.
+
 ## v1.57.7 — 2026-12-25
 
 **A busy claims database does not cost a worker its finished work.**
