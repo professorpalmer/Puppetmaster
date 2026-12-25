@@ -3,6 +3,7 @@
 **The event stream of the remote MCP server ends for the client too.**
 
 - The remote MCP server ends a `GET /mcp` event stream after its time limit (300 s by default) and now closes the connection with it. Before, the server stopped its keepalives but left the connection open, so the client waited for data that never came and got no sign to connect again. One connection thread of the server stayed in use for each such client.
+- A wrong token with a character outside ASCII gets the 401 answer. Before, the request ended with an error on the server and no answer. It never gave access.
 
 ## v1.57.7 — 2026-12-25
 

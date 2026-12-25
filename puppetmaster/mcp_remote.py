@@ -342,7 +342,8 @@ def token_matches(provided: Optional[str], expected: str) -> bool:
         return False
     if provided is None:
         return False
-    return secrets.compare_digest(provided, expected)
+    # Bytes: compare_digest raises on text with a character outside ASCII.
+    return secrets.compare_digest(*(token.encode("utf-8", "surrogatepass") for token in (provided, expected)))
 
 
 def origin_allowed(origin: Optional[str], allow_origins: tuple[str, ...]) -> bool:
