@@ -37,8 +37,7 @@ class FileClaimConflict(RuntimeError):
 
 def is_busy(exc: BaseException) -> bool:
     """True when another process had the claims database locked for too long."""
-    return isinstance(exc, sqlite3.OperationalError) and (
-        "locked" in str(exc) or "busy" in str(exc))
+    return isinstance(exc, sqlite3.OperationalError) and "is locked" in str(exc)
 
 
 @dataclass(frozen=True)

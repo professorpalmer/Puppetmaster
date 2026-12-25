@@ -122,6 +122,12 @@ class BusyAdmissionTests(_Claims):
             self.assertTrue(flow._live_writers(str(self.tmp), ["src"]))
             free()
 
+    def test_a_judge_waits_for_a_writer_also_when_one_file_cannot_be_claimed(self) -> None:
+        with mock.patch.object(file_claims, "default_file_claim_db_path", lambda *_: self.db):
+            with edit_admission(None, self.task(), "worker"):
+                for scope in (["src/a"], ["../outside", "src/a", "src/b"], [".git/config", "src/a"]):
+                    self.assertEqual([path for path, _ in flow._live_writers(str(self.tmp), scope)], ["src"])
+
 
 class BusyWorkerTests(_Claims):
     def run_workers(self, code: str, during):

@@ -6,7 +6,7 @@
 - A worker that starts at such a moment waits, up to `edit_admission_wait_seconds`. Before, it failed.
 - No answer from the database is not a lost claim, and it does not stop the checks. A claim that another owner has is still a lost claim, and a worker now looks one last time at its end.
 - The claims database gets far fewer writes. Each worker wrote to it about 1.5 times a second for each path, and each waiting worker locked it 20 times a second. The checks, the waits and the start of a worker now only read.
-- A judge that gets no answer about live writers asks again. Before, it started its review.
+- A judge that gets no answer about live writers asks again. Before, it started its review. It also waits for live writers when one of its files is outside the workspace.
 
 ## v1.57.6 — 2026-12-25
 

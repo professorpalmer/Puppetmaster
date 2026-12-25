@@ -2777,8 +2777,15 @@ def _live_writers(cwd: str, scope: list[str]) -> list[tuple[str, str]]:
         from puppetmaster.file_claims import FileClaimRegistry, default_file_claim_db_path, is_busy
     except Exception:
         return []
+    writers: set[tuple[str, str]] = set()
     try:
-        return FileClaimRegistry(default_file_claim_db_path()).live_writers(cwd, _scope_roots(scope))
+        registry = FileClaimRegistry(default_file_claim_db_path())
+        for root in _scope_roots(scope):
+            try:
+                writers.update(registry.live_writers(cwd, [root]))
+            except ValueError:
+                pass  # outside the workspace or in .git: nobody can claim it
+        return sorted(writers)
     except Exception as exc:
         if is_busy(exc):
             return [("the claims database", "another process")]  # not known yet: ask again
