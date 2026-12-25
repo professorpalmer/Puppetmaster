@@ -287,6 +287,10 @@ def _exec_item(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+# How long a turn has to end after its interrupt.
+_INTERRUPT_GRACE_SECONDS = 10.0
+
+
 def run_host_turn(
     connect: Callable[[], Any], cwd: Union[str, Path], prompt: str, *,
     model: Optional[str] = None, sandbox: str = "workspace-write", approval_policy: str = "never",
@@ -320,6 +324,7 @@ def run_host_turn(
     waiting: Dict[int, str] = {}
     output_bytes = 0
     interrupted = ""
+    interrupt_sent = False
 
     def request(method: str, params: Dict[str, Any], tag: str) -> None:
         next_id[0] += 1
@@ -329,22 +334,32 @@ def run_host_turn(
         waiting[next_id[0]] = tag
 
     def interrupt(reason: str) -> None:
-        nonlocal interrupted
-        if not interrupted and result.thread_id and result.turn_id:
+        nonlocal interrupted, deadline
+        if not interrupted:
+            interrupted = reason
+            deadline = time.monotonic() + _INTERRUPT_GRACE_SECONDS
+        send_interrupt()
+
+    def send_interrupt() -> None:
+        """Send the interrupt once, as soon as the turn has an id."""
+        nonlocal interrupt_sent
+        if interrupted and not interrupt_sent and result.turn_id:
+            interrupt_sent = True
             request("turn/interrupt", {"threadId": result.thread_id, "turnId": result.turn_id}, "interrupt")
-        interrupted = interrupted or reason
+
+    def stopped() -> None:
+        result.status = interrupted if interrupted in ("cancelled", "timeout", "output_limit") else "failed"
+        result.error = result.error or f"turn interrupted: {interrupted}"
 
     try:
         request("initialize", {"clientInfo": {"name": "puppetmaster", "version": "1"}, "capabilities": {}},
                 "initialize")
         while True:
-            now = time.monotonic()
-            if now >= deadline:
+            if time.monotonic() >= deadline:
                 if interrupted:
-                    result.status, result.error = "timeout", "host turn timeout"
+                    stopped()
                     break
                 interrupt("timeout")
-                deadline = now + 10
             if not interrupted and cancellation_check and cancellation_check():
                 interrupt("cancelled")
             conn.settimeout(max(0.05, min(0.5, deadline - time.monotonic())))
@@ -373,6 +388,10 @@ def run_host_turn(
                         result.error = str(obj["error"])
                         break
                     continue
+                if interrupted and tag in ("initialize", "thread"):
+                    # No turn runs yet, so none starts.
+                    stopped()
+                    break
                 if tag == "initialize":
                     conn.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
                     if resume_thread:
@@ -401,6 +420,7 @@ def run_host_turn(
                 elif tag == "turn":
                     turn = payload.get("turn") if isinstance(payload.get("turn"), dict) else {}
                     result.turn_id = result.turn_id or turn.get("id") or payload.get("turnId")
+                    send_interrupt()
                 continue
             method, params = obj.get("method"), obj.get("params")
             if not isinstance(params, dict):
@@ -411,6 +431,7 @@ def run_host_turn(
                 turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
                 result.turn_id = result.turn_id or turn.get("id") or params.get("turnId")
                 result.turn_started_at = result.turn_started_at or time.time()
+                send_interrupt()
             elif method == "thread/tokenUsage/updated":
                 result.input_tokens, result.output_tokens, result.cached_input_tokens = _usage(params)
             elif method == "item/completed":
@@ -423,9 +444,7 @@ def run_host_turn(
                 turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
                 state = str(turn.get("status") or "completed")
                 if interrupted:
-                    result.status = {"cancelled": "cancelled", "timeout": "timeout",
-                                     "output_limit": "output_limit"}.get(interrupted, "failed")
-                    result.error = result.error or f"turn interrupted: {interrupted}"
+                    stopped()
                 elif state in ("failed", "interrupted"):
                     result.status, result.error = "failed", str(turn.get("error") or state)
                 else:
