@@ -451,6 +451,10 @@ class OperatorContractTests(unittest.TestCase):
             )
             self.assertTrue(bounded[0]["artifact"]["payload_omitted"])
 
+            for limit, count in ((1, 1), (0, 0), (-1, 0)):
+                limited, limited_cursor = artifact_feed_since(store, job.id, limit=limit)
+                self.assertEqual((len(limited), limited_cursor), (count, cursor))
+
     def test_cancelled_is_terminal_but_not_successful(self) -> None:
         result = delivery_verdict("cancelled")
         self.assertEqual(result["verdict"], "blocked")

@@ -6,6 +6,7 @@
 - A worker now holds a lock of the operating system for each task that it runs. A paused worker keeps this lock, and a dead one loses it at once. A task goes to another worker only when its lease is past its time and the lock is free. So a worker that was killed is replaced as fast as before.
 - A pause of the supervisor does not count against the time limit of a worker. A worker that hangs still ends at its limit.
 - `puppetmaster recover` names each task that it leaves alone because its worker is alive.
+- `puppetmaster feed --limit 0` prints no rows. Before, it printed all of them.
 - A crash can still make a step run again: a worker that dies in the middle of a command is replaced, and the command starts from its beginning. Make a command safe to repeat when that matters.
 
 ## v1.57.5 — 2026-12-24

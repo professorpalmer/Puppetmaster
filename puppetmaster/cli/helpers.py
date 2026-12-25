@@ -420,7 +420,7 @@ def artifact_feed_since(
             }
         )
     if limit is not None:
-        items = items[-limit:]
+        items = items[-limit:] if limit > 0 else []
     if max_bytes is not None and max_bytes > 0:
         bounded: list[dict] = []
         total = 2
