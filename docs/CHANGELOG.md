@@ -1,3 +1,9 @@
+## v1.57.5 — 2026-12-24
+
+**A CodeGraph command that a signal ends has only its own text on stderr.**
+
+- On macOS and Linux, a CodeGraph command that a signal ends has only its own text on stderr. Since 1.57.4 the guard shell added a line of its own, such as `sh: line 10: 1887 Killed: 9 "$@"`. The end signal is the same as before.
+
 ## v1.57.4 — 2026-12-24
 
 **A repository uses its own CodeGraph index only, no search outlives its owner, and parallel isolated jobs all start.**

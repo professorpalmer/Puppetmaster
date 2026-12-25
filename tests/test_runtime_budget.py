@@ -23,6 +23,10 @@ from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.store import SwarmStore
 
 
+# Ends a test that hangs. A busy Windows runner can need 8 s for a step of 0.6 s.
+_HANG_GUARD_SECONDS = 60
+
+
 class BudgetRuntimeContract:
     store_type = SwarmStore
     setUp = RuntimeAccountingContract.setUp
@@ -456,7 +460,7 @@ class FileRuntimeBudgetTests(BudgetRuntimeContract, unittest.TestCase):
         def pause_after_reservation(*args, **kwargs):
             result = reserve(*args, **kwargs)
             reserved.set()
-            self.assertTrue(contender_tried.wait(5))
+            self.assertTrue(contender_tried.wait(_HANG_GUARD_SECONDS))
             return result
 
         def signal_acquisition(*args, **kwargs):
@@ -475,7 +479,7 @@ class FileRuntimeBudgetTests(BudgetRuntimeContract, unittest.TestCase):
             # still needs the lock to adopt) then times out. The budget lock
             # waits for its holder, so the contender reads after adoption and
             # must not wait for the winner's settlement, which needs the lock.
-            self.assertTrue(winner_adopted.wait(5))
+            self.assertTrue(winner_adopted.wait(_HANG_GUARD_SECONDS))
             return records(*args, **kwargs)
 
         def call(store, index):
@@ -492,9 +496,9 @@ class FileRuntimeBudgetTests(BudgetRuntimeContract, unittest.TestCase):
                 mock.patch.object(contender, '_budget_records', side_effect=hold_contender_lock), \
                 ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(call, winner, 1)
-            self.assertTrue(reserved.wait(5))
+            self.assertTrue(reserved.wait(_HANG_GUARD_SECONDS))
             second = pool.submit(call, contender, 2)
-            outcomes = [first.result(timeout=5), second.result(timeout=5)]
+            outcomes = [first.result(timeout=_HANG_GUARD_SECONDS), second.result(timeout=_HANG_GUARD_SECONDS)]
         self.assertIs(outcomes[0], True, outcomes)
         self.assertIsNot(outcomes[1], True, outcomes)
         self.assertEqual(self.snapshot()['totals']['attempts'], 1)

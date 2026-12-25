@@ -194,6 +194,28 @@ class TiedCommandTests(unittest.TestCase):
         local.chmod(0o755)
         self.assertEqual(start_tied(["./local.sh"], cwd=str(self.tmp)).wait(30), 4)
 
+    def test_the_guard_adds_nothing_to_the_stderr_of_a_command_that_a_signal_ends(self) -> None:
+        script = next(arg for arg in start_tied(["true"]).args if "/dev/fd/" in arg)
+        renumber = "import os, sys; os.dup2(int(sys.argv[1]), int(sys.argv[2])); os.execv(sys.argv[3], sys.argv[3:])"
+        for shell in filter(os.path.exists, ("/bin/sh", "/bin/bash", "/bin/dash")):
+            for signum in (signal.SIGKILL, signal.SIGTERM, signal.SIGSEGV):
+                for number in (3, 9, 20):  # The guard itself uses 3, and the pipe can have that number.
+                    with self.subTest(shell=shell, signum=signum, number=number):
+                        read_end, write_end = os.pipe()
+                        self.addCleanup(os.close, write_end)
+                        self.addCleanup(os.close, read_end)
+                        done = subprocess.run(
+                            [sys.executable, "-c", renumber, str(read_end), str(number),
+                             shell, "-c", script, "sh", str(number),
+                             "/bin/sh", "-c", f"echo one >&2; echo two >&2; kill -{int(signum)} $$"],
+                            pass_fds=(read_end,), start_new_session=True, capture_output=True, text=True, timeout=30)
+                        self.assertEqual((done.stderr, done.returncode), ("one\ntwo\n", -signum))
+
+    def test_a_tied_command_runs_with_a_closed_stderr(self) -> None:
+        code = "import os, sys; os.close(2); from puppetmaster.owned_command import start_tied\n" \
+               "sys.exit(start_tied(['/bin/sh', '-c', 'exit 5']).wait(30))"
+        self.assertEqual(subprocess.run([sys.executable, "-c", code], cwd=ROOT, timeout=60).returncode, 5)
+
     def test_a_normal_end_leaves_a_background_process_of_the_command_alone(self) -> None:
         done = codegraph._run_cli(["/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"],
                                   capture_output=True, text=True, timeout=30)
