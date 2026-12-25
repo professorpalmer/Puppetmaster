@@ -1,3 +1,13 @@
+## v1.57.7 — 2026-12-25
+
+**A busy claims database does not cost a worker its finished work.**
+
+- A worker that finished while the database of the file claims was locked for more than 2 s keeps its result. Before, the release of its claims raised `database is locked`, and the finished task became `failed`. Seen on Windows with three parallel workers. Now the release tries again for 10 s. After that the worker ends with its result, and a thread goes on with the release.
+- A worker that starts at such a moment waits, up to `edit_admission_wait_seconds`. Before, it failed.
+- No answer from the database is not a lost claim, and it does not stop the checks. A claim that another owner has is still a lost claim, and a worker now looks one last time at its end.
+- The claims database gets far fewer writes. Each worker wrote to it about 1.5 times a second for each path, and each waiting worker locked it 20 times a second. The checks, the waits and the start of a worker now only read.
+- A judge that gets no answer about live writers asks again. Before, it started its review.
+
 ## v1.57.6 — 2026-12-25
 
 **A job that is paused and continued runs each step once.**

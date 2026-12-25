@@ -302,7 +302,7 @@ class WorkerRuntime:
                             )
                         if admission.claims:
                             artifacts = _with_admission_wait(artifacts, admission.waited_seconds)
-                        if admission.lost:
+                        if not admission.check():
                             from puppetmaster.adapters import verification_artifact
 
                             artifacts = list(artifacts) + [
