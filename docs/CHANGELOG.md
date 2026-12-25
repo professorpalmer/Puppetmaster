@@ -1,3 +1,13 @@
+## v1.57.6 — 2026-12-25
+
+**A job that is paused and continued runs each step once.**
+
+- A paused and continued job runs each step once (issue 338, reported by albedoweb). Before, after Ctrl-Z, a stopped container or a laptop that slept, the lease of the running task was past its time. The supervisor took that as proof that the worker was dead and started the step again, while the first worker still ran it.
+- A worker now holds a lock of the operating system for each task that it runs. A paused worker keeps this lock, and a dead one loses it at once. A task goes to another worker only when its lease is past its time and the lock is free. So a worker that was killed is replaced as fast as before.
+- A pause of the supervisor does not count against the time limit of a worker. A worker that hangs still ends at its limit.
+- `puppetmaster recover` names each task that it leaves alone because its worker is alive.
+- A crash can still make a step run again: a worker that dies in the middle of a command is replaced, and the command starts from its beginning. Make a command safe to repeat when that matters.
+
 ## v1.57.5 — 2026-12-24
 
 **A CodeGraph command that a signal ends has only its own text on stderr.**
