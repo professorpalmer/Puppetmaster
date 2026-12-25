@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import sqlite3
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -18,6 +19,7 @@ from .file_claims import (
     FileClaimConflict,
     FileClaimRegistry,
     default_file_claim_db_path,
+    is_busy,
     process_start_identity,
 )
 
@@ -32,6 +34,10 @@ DEFAULT_ADMISSION_WAIT_SECONDS = 900.0
 # waits at most this often (and on each change of holder).
 _CANCEL_CHECK_SECONDS = 0.5
 _WAITING_EVENT_SECONDS = 10.0
+# A finished worker waits this long for a busy claims database. After that, a
+# thread goes on with the release, and the worker ends with its result.
+_RELEASE_WAIT_SECONDS = 10.0
+_LATE_RELEASE_SECONDS = 3600.0
 
 
 class EditAdmissionTimeout(TimeoutError):
@@ -50,7 +56,7 @@ class EditAdmissionOwner:
     generation: Any
     lease: Any
     claims: tuple[FileClaim, ...]
-    _registry: FileClaimRegistry
+    _registry: Optional[FileClaimRegistry]
     _cwd: Path
     _stop: threading.Event
     _lost: threading.Event
@@ -64,26 +70,57 @@ class EditAdmissionOwner:
         return self._lost.is_set()
 
     def check(self) -> bool:
-        """Return whether this owner still fences every claimed path."""
+        """Return whether this owner still fences every claimed path.
+
+        A database that gives no answer proves no loss: only this process, or
+        a claimant after its end, removes a managed claim.
+        """
         if self._closed or self.lost:
             return False
-        for claim in self.claims:
-            if not self._registry.renew(self._cwd, claim.path, claim.claim_id):
+        if not self.claims:
+            return True
+        try:
+            if not self._registry.holds(self.claims):
                 self._lost.set()
-                return False
-        return True
+        except sqlite3.Error:
+            pass
+        return not self.lost
 
     def close(self) -> None:
-        """Stop renewal and release exact fencing tokens; safe to call twice."""
+        """Stop the checks and release exact fencing tokens; safe to call twice.
+
+        A database error does not fail the worker, whose work is done.
+        """
         if self._closed:
             return
         self._closed = True
         self._stop.set()
         if self._heartbeat is not None:
             self._heartbeat.join()
-        self._registry.release_many(self._cwd, [(c.path, c.claim_id) for c in self.claims])
-        if self.claims:
+        if not self.claims:
+            return
+        if self._release(time.monotonic() + _RELEASE_WAIT_SECONDS):
             _emit(self.store, self.job_id, "edit_admission.released", self.task, self.claims)
+        else:
+            # This process can live long, and its claims with it, so the next
+            # writer waits for this release.
+            threading.Thread(
+                target=self._release, args=(time.monotonic() + _LATE_RELEASE_SECONDS,),
+                name="edit-admission-release", daemon=True,
+            ).start()
+
+    def _release(self, deadline: float) -> bool:
+        """Release the claims; try again on an error until ``deadline``."""
+        pause = 0.05
+        while True:
+            try:
+                self._registry.release_many(self._cwd, [(c.path, c.claim_id) for c in self.claims])
+                return True
+            except sqlite3.Error:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(pause)
+                pause = min(5.0, pause * 2)
 
     def __enter__(self) -> "EditAdmissionOwner":
         return self
@@ -93,14 +130,13 @@ class EditAdmissionOwner:
 
 
 def edit_admission(store: Any, task: Any, worker_id: str) -> EditAdmissionOwner:
-    """Acquire the task's effective write scope and renew until context exit."""
+    """Acquire the task's effective write scope and check it until context exit."""
     payload = dict(getattr(task, "payload", None) or {})
     job_id = str(getattr(task, "job_id", ""))
     cwd = Path(payload.get("cwd") or Path.cwd()).expanduser().resolve()
     if not _adapter_may_write(str(getattr(task, "adapter", "")), payload):
-        return _owner(store, task, worker_id, FileClaimRegistry(default_file_claim_db_path()), cwd, ())
+        return _owner(store, task, worker_id, None, cwd, ())
 
-    registry = FileClaimRegistry(default_file_claim_db_path())
     scope = payload.get("write_scope")
     if scope is None:
         requested = ["."]
@@ -112,11 +148,9 @@ def edit_admission(store: Any, task: Any, worker_id: str) -> EditAdmissionOwner:
             # An explicitly EMPTY write_scope means "this worker writes
             # nothing" -- it must not be promoted to ["."], which turns the
             # narrowest possible declaration into the widest possible lock.
-            return _owner(store, task, worker_id, registry, cwd, ())
+            return _owner(store, task, worker_id, None, cwd, ())
     else:
         raise ValueError("write_scope must be a path or list of paths")
-    identity, normalized = registry._claim_keys(cwd, requested)
-    del identity  # normalization is deliberately done by the primitive
     ttl = _positive_number(payload.get("edit_claim_ttl_seconds", 2.0), "edit_claim_ttl_seconds")
     timeout = _positive_number(
         payload.get(
@@ -139,7 +173,7 @@ def edit_admission(store: Any, task: Any, worker_id: str) -> EditAdmissionOwner:
             except Exception:
                 pass
         next_check = reported = 0.0
-        holder = None
+        holder = registry = None
         while True:
             now = time.monotonic()
             if now >= next_check:
@@ -147,23 +181,30 @@ def edit_admission(store: Any, task: Any, worker_id: str) -> EditAdmissionOwner:
                 if _cancelled(store, task, payload):
                     raise EditAdmissionCancelled("edit admission cancelled while waiting")
             try:
+                registry = registry or FileClaimRegistry(default_file_claim_db_path())
                 claims = registry.acquire_many(
-                    cwd, normalized, owner, ttl, managed=True, owner_pid=os.getpid(),
+                    cwd, requested, owner, ttl, managed=True, owner_pid=os.getpid(),
                     owner_start_identity=process_start_identity(),
                 )
                 break
-            except FileClaimConflict as exc:
+            except (FileClaimConflict, sqlite3.OperationalError) as exc:
+                if isinstance(exc, FileClaimConflict):
+                    path, held_by = exc.path, exc.owner
+                elif is_busy(exc):
+                    path, held_by = "the claims database", "another process"
+                else:
+                    raise
                 # One event per holder change or interval, not one per 50 ms
                 # poll: thousands of rows per waiter loaded the store that a
                 # stop must write to.
-                if (exc.path, exc.owner) != holder or now - reported >= _WAITING_EVENT_SECONDS:
-                    holder, reported = (exc.path, exc.owner), now
+                if (path, held_by) != holder or now - reported >= _WAITING_EVENT_SECONDS:
+                    holder, reported = (path, held_by), now
                     _emit(store, job_id, "edit_admission.waiting", task, (), worker_id=worker_id,
-                          path=exc.path, owner=exc.owner, waited_seconds=round(now - started, 1))
+                          path=path, owner=held_by, waited_seconds=round(now - started, 1))
                 if time.monotonic() >= deadline:
                     raise EditAdmissionTimeout(
                         "timed out waiting for edit admission: %s (held by %s, waited %.0fs)"
-                        % (exc.path, getattr(exc, "owner", "unknown"), timeout)
+                        % (path, held_by, timeout)
                     )
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
@@ -188,8 +229,8 @@ def _owner(store, task, worker_id, registry, cwd, claims, ttl=2.0):
                 if not owner.check():
                     _emit(store, owner.job_id, "edit_admission.lost", task, claims)
                     return
-                # Renew each ttl/3, but record it at most each interval: one
-                # row per renewal was about 1.5 store writes a second per holder.
+                # Check each ttl/3, but record it at most each interval: one
+                # row per check was about 1.5 store writes a second per holder.
                 if time.monotonic() - reported >= _WAITING_EVENT_SECONDS:
                     reported = time.monotonic()
                     _emit(store, owner.job_id, "edit_admission.renewed", task, claims)

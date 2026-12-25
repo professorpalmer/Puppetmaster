@@ -35,6 +35,11 @@ class FileClaimConflict(RuntimeError):
         self.owner = owner
 
 
+def is_busy(exc: BaseException) -> bool:
+    """True when another process had the claims database locked for too long."""
+    return isinstance(exc, sqlite3.OperationalError) and "is locked" in str(exc)
+
+
 @dataclass(frozen=True)
 class FileClaim:
     """The opaque fencing token and metadata returned by an acquisition."""
@@ -103,16 +108,20 @@ class FileClaimRegistry:
         owner = _validate_owner(owner)
         ttl_seconds = _validate_ttl(ttl_seconds)
         repo_identity, normalized_paths = self._claim_keys(repo, paths)
-        now = self._now()
+        if not force:
+            # A waiter asks 20 times a second. A read does not stop a writer.
+            with self._connection() as connection:
+                self._refuse_conflict(
+                    self._overlapping_rows(connection, repo_identity, normalized_paths, self._now())[0])
         with self._transaction() as connection:
+            now = self._now()
             # A claim on a directory fences every descendant, and vice versa.
             # Remove descendants requested alongside an ancestor before looking
             # at the database so callers never create redundant claims.
             normalized_paths = _dedupe_ancestors(normalized_paths)
             rows = self._live_overlapping_rows(connection, repo_identity, normalized_paths, now)
-            if rows and not force:
-                row = rows[0]
-                raise FileClaimConflict(str(row["path"]), str(row["owner"]))
+            if not force:
+                self._refuse_conflict(rows)
             if rows and force and any(bool(row["managed"]) for row in rows):
                 raise FileClaimConflict(str(rows[0]["path"]), str(rows[0]["owner"]))
             for row in rows:
@@ -147,8 +156,8 @@ class FileClaimRegistry:
         _validate_claim_id(claim_id)
         if ttl_seconds is not None:
             ttl_seconds = _validate_ttl(ttl_seconds)
-        now = self._now()
         with self._transaction() as connection:
+            now = self._now()
             row = self._row(connection, repo_identity, normalized)
             if row is None or (not bool(row["managed"]) and _expired(row, now)) or row["claim_id"] != claim_id:
                 return False
@@ -157,9 +166,22 @@ class FileClaimRegistry:
                 "UPDATE file_claims SET renewed_at=?, ttl_seconds=? WHERE repo_identity=? AND path=?",
                 (now, duration, repo_identity, normalized),
             )
-            # No audit row: a holder renews each ttl/3, and one row per renewal
-            # grew a user's claims database to 445 MB.
+            # No audit row: one row per renewal grew a user's claims database
+            # to 445 MB.
             return True
+
+    def holds(self, claims: Iterable[FileClaim]) -> bool:
+        """Whether each claim still has its row. Only for managed claims.
+
+        A managed claim ends with its owner process and not by time, so its
+        holder has nothing to write. A read takes no write lock.
+        """
+        with self._connection() as connection:
+            for claim in claims:
+                row = self._row(connection, claim.repo_identity, claim.path)
+                if row is None or row["claim_id"] != claim.claim_id:
+                    return False
+        return True
 
     def release(self, repo: PathLike, path: PathLike, claim_id: str) -> bool:
         """Release only the exact current token; stale tokens return ``False``."""
@@ -213,11 +235,12 @@ class FileClaimRegistry:
 
         A judge waits on this before it reviews: a review that runs while a
         writer holds an overlapping claim can pass files that change after it.
-        A managed claim whose owner process is dead is released, not returned.
+        A managed claim whose owner process is dead is not returned. The next
+        ``acquire`` of its path removes it, so this only reads.
         """
         repo_identity, normalized_paths = self._claim_keys(repo, paths)
-        with self._transaction() as connection:
-            rows = self._live_overlapping_rows(connection, repo_identity, normalized_paths, self._now())
+        with self._connection() as connection:
+            rows, _ = self._overlapping_rows(connection, repo_identity, normalized_paths, self._now())
         return [(str(row["path"]), str(row["owner"])) for row in rows]
 
     def repository_identity(self, repo: PathLike) -> tuple[str, Path]:
@@ -288,7 +311,9 @@ class FileClaimRegistry:
                     connection.execute("ALTER TABLE file_claims ADD COLUMN %s %s" % (name, definition))
             # Before 1.40 each renewal wrote an audit row (1.4 million rows,
             # 445 MB on one machine). Drop them once and give the space back.
-            connection.execute("DELETE FROM file_claim_audit WHERE event='renewed'")
+            # Each worker comes here, so look before the delete takes the lock.
+            if connection.execute("SELECT 1 FROM file_claim_audit WHERE event='renewed' LIMIT 1").fetchone():
+                connection.execute("DELETE FROM file_claim_audit WHERE event='renewed'")
             connection.commit()
             if connection.execute("PRAGMA freelist_count").fetchone()[0] > 10000:
                 try:
@@ -322,8 +347,16 @@ class FileClaimRegistry:
     def _row(connection: sqlite3.Connection, identity: str, path: str) -> Optional[sqlite3.Row]:
         return connection.execute("SELECT * FROM file_claims WHERE repo_identity=? AND path=?", (identity, path)).fetchone()
 
-    def _live_overlapping_rows(self, connection: sqlite3.Connection, identity: str, paths: list[str], now: float) -> list[sqlite3.Row]:
-        rows = []
+    @staticmethod
+    def _refuse_conflict(rows: list[sqlite3.Row]) -> None:
+        if rows:
+            raise FileClaimConflict(str(rows[0]["path"]), str(rows[0]["owner"]))
+
+    def _overlapping_rows(
+        self, connection: sqlite3.Connection, identity: str, paths: list[str], now: float,
+    ) -> tuple[list[sqlite3.Row], list[tuple[sqlite3.Row, str]]]:
+        """The live claims that overlap ``paths``, and the ended ones with the reason."""
+        live, ended = [], []
         candidates = connection.execute(
             "SELECT * FROM file_claims WHERE repo_identity=? ORDER BY path", (identity,)
         ).fetchall()
@@ -332,22 +365,26 @@ class FileClaimRegistry:
             if not any(_paths_overlap(path, requested) for requested in paths):
                 continue
             if bool(row["managed"]):
-                if _managed_owner_live(row):
-                    rows.append(row)
-                    continue
-                # The owner process is gone (or its pid now names another
-                # process), so nothing can write under this claim or release
-                # it. Keeping it blocked every later writer of the path forever.
-                connection.execute("DELETE FROM file_claims WHERE repo_identity=? AND path=?", (identity, path))
-                self._audit(connection, "owner_dead", identity, path, str(row["claim_id"]),
-                            str(row["owner"]), None, now)
-            elif _expired(row, now):
-                connection.execute("DELETE FROM file_claims WHERE repo_identity=? AND path=?", (identity, path))
-                self._audit(connection, "expired", identity, path, str(row["claim_id"]),
-                            str(row["owner"]), None, now)
+                # When the owner process is gone (or its pid now names another
+                # process), nothing can write under this claim or release it.
+                # Keeping it blocked every later writer of the path forever.
+                reason = None if _managed_owner_live(row) else "owner_dead"
             else:
-                rows.append(row)
-        return rows
+                reason = "expired" if _expired(row, now) else None
+            if reason is None:
+                live.append(row)
+            else:
+                ended.append((row, reason))
+        return live, ended
+
+    def _live_overlapping_rows(self, connection: sqlite3.Connection, identity: str, paths: list[str], now: float) -> list[sqlite3.Row]:
+        """The live claims that overlap ``paths``. The ended ones are deleted."""
+        live, ended = self._overlapping_rows(connection, identity, paths, now)
+        for row, reason in ended:
+            connection.execute("DELETE FROM file_claims WHERE repo_identity=? AND path=?", (identity, row["path"]))
+            self._audit(connection, reason, identity, str(row["path"]), str(row["claim_id"]),
+                        str(row["owner"]), None, now)
+        return live
 
     @staticmethod
     def _audit(connection: sqlite3.Connection, event: str, identity: str, path: str,
