@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from puppetmaster import codex_host
-from puppetmaster.adapters import codex as codex_adapter
+from puppetmaster.adapters import codex as codex_adapter, codex_session
 from puppetmaster.adapters.codex_session import run_host_turn
 from puppetmaster.adapters.codex_ws import HostSocket
 from puppetmaster import flow
@@ -185,6 +185,53 @@ class HostTurnTests(unittest.TestCase):
         self.assertEqual(result.status, "cancelled")
         interrupt = next(m for m in fake.received if m.get("method") == "turn/interrupt")["params"]
         self.assertEqual(interrupt, {"threadId": "t1", "turnId": "u1"})
+
+    def cut_at(self, moment):
+        """Cut the run before the client reads the answer to ``moment``."""
+        cut, seen = threading.Event(), threading.Event()
+        plain = turn_script(extra=lambda send: None)
+
+        def script(message, send):
+            if message["method"] == moment:
+                cut.set()
+                seen.wait(5)
+            plain(message, send)
+
+        def cancelled():
+            if cut.is_set():
+                # The loop has read the cut now. The answer comes after it.
+                threading.Timer(0.05, seen.set).start()
+            return cut.is_set()
+
+        fake = self.host(script)
+        result = run_host_turn(lambda: HostSocket(fake.path, timeout=5), "/w", "build it",
+                               timeout=60, cancellation_check=cancelled)
+        return result, [m.get("method") for m in fake.received]
+
+    def test_a_cut_before_the_turn_has_an_id_still_interrupts_it(self):
+        result, methods = self.cut_at("turn/start")
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(methods.count("turn/interrupt"), 1)
+
+    def test_a_cut_before_the_turn_starts_no_turn(self):
+        for moment in ("initialize", "thread/start"):
+            with self.subTest(moment=moment):
+                result, methods = self.cut_at(moment)
+                self.assertEqual(result.status, "cancelled")
+                self.assertNotIn("turn/start", methods)
+
+    def test_a_host_that_ignores_the_interrupt_does_not_hold_the_run(self):
+        cut = threading.Event()
+
+        def script(message, send):
+            if message["method"] != "turn/interrupt":
+                turn_script(extra=lambda send: cut.set())(message, send)
+
+        fake = self.host(script)
+        with patch.object(codex_session, "_INTERRUPT_GRACE_SECONDS", 0.3):
+            result = run_host_turn(lambda: HostSocket(fake.path, timeout=5), "/w", "build it",
+                                   timeout=60, cancellation_check=cut.is_set)
+        self.assertEqual(result.status, "cancelled")
 
     def test_approval_request_is_declined_and_fails(self):
         def ask(send):

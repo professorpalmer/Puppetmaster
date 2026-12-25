@@ -278,7 +278,7 @@ class ResearchLab:
             if existing is not None:
                 if (
                     existing.status == TaskStatus.RUNNING
-                    and not SwarmStore.is_task_stale(existing)
+                    and not self.store.is_task_abandoned(existing)
                     and existing.lease_owner
                     and existing.lease_owner != self.worker_id
                 ):

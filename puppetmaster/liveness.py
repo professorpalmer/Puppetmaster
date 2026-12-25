@@ -128,12 +128,12 @@ class LivenessVerdict:
     recovered_tasks: int = 0
 
 
-def _has_live_lease(tasks, now: datetime) -> bool:
+def _has_live_lease(store: SwarmStore, tasks, now: datetime) -> bool:
     for task in tasks:
         if task.status != TaskStatus.RUNNING or not task.lease_expires_at:
             continue
         try:
-            if parse_iso(task.lease_expires_at) > now:
+            if parse_iso(task.lease_expires_at) > now or store.has_active_lease(task):
                 return True
         except (TypeError, ValueError):
             continue
@@ -188,7 +188,7 @@ def assess_job_liveness(
         if isinstance(pid, int) and not _driver_alive(pid, record):
             return LivenessVerdict(dead=True, reason="orchestrator_pid_gone")
 
-    if _has_live_lease(tasks, now):
+    if _has_live_lease(store, tasks, now):
         return LivenessVerdict(dead=False, reason="live_lease")
 
     idle_seconds = (now - _latest_activity(store, job, record)).total_seconds()
@@ -218,7 +218,7 @@ def liveness_summary(
     same_host = record.get("host") == socket.gethostname()
     pid_alive = bool(pid and same_host and _driver_alive(pid, record))
     idle_seconds = int((now - _latest_activity(store, job, record)).total_seconds())
-    live_lease = _has_live_lease(tasks, now)
+    live_lease = _has_live_lease(store, tasks, now)
 
     if pid and same_host and not pid_alive:
         verdict = "dead (orchestrator pid gone)"

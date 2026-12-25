@@ -105,7 +105,7 @@ def _delivery(store: Any, job_id: str, tasks: list[Any], artifacts: list[Artifac
     from puppetmaster.quality import assess_run_quality
 
     quality = assess_run_quality(artifacts)
-    stale = [task.id for task in tasks if store.is_task_stale(task)]
+    stale = [task.id for task in tasks if store.is_task_abandoned(task)]
     return delivery_verdict(
         store.get_job(job_id).status,
         quality=quality.get("quality"),

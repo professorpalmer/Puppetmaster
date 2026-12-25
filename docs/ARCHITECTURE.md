@@ -61,7 +61,7 @@ adds code context for the task before each worker call.
 4. Worker subprocesses claim ready tasks with leases.
 5. Long-running workers heartbeat and renew leases.
 6. Workers emit structured artifacts.
-7. Stale leases can be recovered back to `queued`.
+7. A task with a lapsed lease and no live worker can be recovered back to `queued`.
 8. The stitcher reads artifacts only and writes `stitched.md`.
 
 ## Backends
@@ -112,6 +112,8 @@ Research notes: [research/harness.md](research/harness.md),
 ## Failure Model
 
 Workers are allowed to die. The lease expires, the task becomes recoverable, and another worker can reclaim it. The crash demo exercises this path.
+
+A lapsed lease alone does not make a task recoverable. The worker also holds a file lock for the claim, and the operating system frees that lock only when the process ends. So a worker that is paused (Ctrl-Z, a stopped container, a laptop that sleeps) keeps its task, and its command does not run a second time. When a worker dies, the result of the command that it ran is lost, and a recovered task runs that command again. Make a command safe to repeat when it does something that cannot be undone.
 
 ```bash
 python -m puppetmaster crash-demo
