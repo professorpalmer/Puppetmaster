@@ -34,9 +34,14 @@ _TIED = """
 if ( : <"/dev/fd/$1" ) 2>/dev/null; then
   ( read -r _; [ "$$" -gt 1 ] && kill -9 -$$ ) <"/dev/fd/$1" >/dev/null 2>&1 &
   shift
-  "$@"
+  # A shell writes a line on its own stderr when a signal ends the command. Only
+  # the command gets the real stderr. The reader above has its own copy of the
+  # pipe, so 3 can be the number of the pipe. With no stderr, 3>&2 would fail.
+  ( : >&2 ) || exec 2>/dev/null
+  exec 3>&2 2>/dev/null
+  ( exec 2>&3 3>&-; exec "$@" )
   set -- $?
-  { kill -9 $!; wait $!; } 2>/dev/null
+  kill -9 $!; wait $!
   # 129 to 143 is the end by signal 1 to 15: end the same way, as without the tie.
   [ $1 -gt 128 ] && [ $1 -le 143 ] && kill -$(($1 - 128)) $$
   exit $1
