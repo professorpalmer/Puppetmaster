@@ -48,6 +48,8 @@ _MAX_FALLBACK_ATTEMPTS = 2
 _MAX_FALLBACK_ROUNDS = 3
 # Respawns for a worker that died attaching to the store (it claimed nothing).
 _ATTACH_RESPAWN_LIMIT = 2
+# A wait that ends this much too late means that this process was paused.
+_LATE_WAKE_SECONDS = 5.0
 
 # How many times a single COMPLETE-but-low-confidence task will be re-dispatched
 # one capability tier up before its result is accepted as-is. Bounded so a
@@ -379,6 +381,12 @@ def _snapshot_evaluator_epoch(store: SwarmStore, job: Job) -> None:
         store.save_artifact(artifact)
     except Exception:
         pass
+
+
+def _paused_seconds(asked: float, wait: float) -> float:
+    """How long this process was paused in a ``wait`` that began at ``asked``."""
+    late = time.monotonic() - asked - wait
+    return late if late > _LATE_WAKE_SECONDS else 0.0
 
 
 class Orchestrator:
@@ -2938,7 +2946,9 @@ class Orchestrator:
                 job, allowed_task_ids, tasks=all_tasks
             ):
                 return
+            asked = time.monotonic()
             time.sleep(0.2)
+            deadline += _paused_seconds(asked, 0.2)
         raise RuntimeError("timed out waiting for daemon workers")
 
     def _run_prerequisites(
@@ -3242,10 +3252,12 @@ class Orchestrator:
         """``process.wait(timeout)`` that calls ``settle_ended`` two times a second."""
         deadline = time.monotonic() + timeout
         while settle_ended is not None and deadline - time.monotonic() > 0.5:
+            asked = time.monotonic()
             try:
                 process.wait(timeout=0.5)
                 return
             except subprocess.TimeoutExpired:
+                deadline += _paused_seconds(asked, 0.5)
                 settle_ended()
         process.wait(timeout=max(0.0, deadline - time.monotonic()))
 
@@ -3275,12 +3287,17 @@ class Orchestrator:
             self._tick_supervisor_recovery(job)
             elapsed = time.monotonic() - start
             wait_for = poll if elapsed < base_timeout else min(poll, max(1.0, hard_cap - elapsed))
+            asked = time.monotonic()
             try:
                 self._wait_beside(process, wait_for, settle_ended)
                 return
             except subprocess.TimeoutExpired:
+                # The limits count the time that this process ran. A worker that
+                # was paused with it had no time to show progress.
+                paused = _paused_seconds(asked, wait_for)
+                start += paused
                 elapsed = time.monotonic() - start
-                if elapsed < base_timeout:
+                if elapsed < base_timeout or (paused and elapsed < hard_cap):
                     continue
                 progress = self._job_progress_cursor(job.id)
                 progressed = progress > last_progress

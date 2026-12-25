@@ -1681,6 +1681,9 @@ def _main(argv: Optional[list[str]] = None) -> int:
         print(f"recovered: {len(recovered)}")
         for task in recovered:
             print(f"{task.id}\t{task.role}\tattempts={task.attempts}")
+        for task in store.list_tasks(args.job_id):
+            if store.is_task_stale(task) and not store.is_task_abandoned(task):
+                print(f"{task.id}\t{task.role}\tnot recovered: its worker {task.lease_owner} is alive")
         return 0
 
     if args.command == "events":

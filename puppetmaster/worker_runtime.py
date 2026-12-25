@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 from puppetmaster.cancellation import JobCancelled
 from puppetmaster.models import AgentRun, ArtifactType, JobStatus, TaskStatus, now_iso
+from puppetmaster.session_lease import forget_claim, hold_claim
 from puppetmaster.state import resolve_state_dir
 from puppetmaster.store_factory import create_store, create_worker_store
 from puppetmaster.workers import LocalWorker
@@ -63,9 +64,20 @@ class WorkerRuntime:
         )
         if task is None:
             return False
+        job_dir = self.store.job_dir(self.job_id)
+        claim = hold_claim(job_dir, task.lease_id)
         try:
+            # Nobody takes the task while this worker holds the claim. A pause
+            # before that point can have lost it already, and nothing ran yet.
+            if self.store.is_task_stale(task) and self.store.renew_task_lease(
+                task.id, self.worker_id, self.lease_seconds, lease_id=task.lease_id
+            ) is None:
+                return True
             return self._run_claimed(task)
         finally:
+            if claim is not None:
+                claim.release()
+                forget_claim(job_dir, task.lease_id)
             self._settle_cut(task.id)
 
     def _settle_cut(self, task_id: str) -> None:

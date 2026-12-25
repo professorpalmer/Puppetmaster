@@ -61,6 +61,7 @@ from puppetmaster.selected_economics import SelectedEconomics
 from puppetmaster.redaction import redact_payload_for_storage
 from puppetmaster.fs_permissions import chmod_private_file, mkdir_private
 from puppetmaster.owned_command import stop_orphans
+from puppetmaster.session_lease import claim_is_held, forget_claim
 from puppetmaster.state import resolve_state_dir
 from puppetmaster.readonly import ReadUnavailable, selection
 from puppetmaster.identity import make_ref, read_identity, StoreIdentityError
@@ -1192,7 +1193,7 @@ class SwarmStore(StoreContracts):
                 {"task_id": task.id, "attempts": task.attempts},
             )
             return True
-        if task.status == TaskStatus.RUNNING and not self.is_task_stale(task):
+        if task.status == TaskStatus.RUNNING and not self.is_task_abandoned(task):
             return True
         if worker_id:
             # Lease state must be live. claim_next_task's in-memory task_map is
@@ -1390,11 +1391,12 @@ class SwarmStore(StoreContracts):
         stop_orphans(self.job_dir(job_id))
         recovered: list[Task] = []
         for task in self.list_tasks(job_id):
-            if not self.is_task_stale(task) or self._has_pending_completion(task):
+            if not self.is_task_abandoned(task) or self._has_pending_completion(task):
                 continue
             queued = self._build_recovered_task(task)
             if not self._atomic_recover_stale(task, queued):
                 continue
+            forget_claim(self.job_dir(job_id), task.lease_id)
             self.release_lock(f"task:{task.id}")
             self.emit(
                 job_id,
@@ -1417,11 +1419,16 @@ class SwarmStore(StoreContracts):
 
     def _atomic_recover_stale(self, task: Task, queued: Task) -> bool:
         try:
+            # A worker that woke up after the read has renewed the lease.
+            current = self.get_task_by_id(task.id)
+            if (current.status, current.lease_id, current.lease_owner, current.lease_expires_at) != (
+                    task.status, task.lease_id, task.lease_owner, task.lease_expires_at):
+                return False
             self.save_task(queued)
+            return True
         except ProjectionWriteAdmissionError:
             # Same lost-tick contract as claim: the task file is unchanged.
             return False
-        return True
 
     def refresh_blocked_tasks(self, job_id: str) -> list[Task]:
         ready: list[Task] = []
@@ -2411,14 +2418,13 @@ class SwarmStore(StoreContracts):
                     stack.append(child_id)
         return selected
 
-    @staticmethod
-    def has_active_lease(task: Task) -> bool:
-        """True when a RUNNING task still holds a non-expired worker lease."""
+    def has_active_lease(self, task: Task) -> bool:
+        """True when a worker still owns a RUNNING task (see ``is_task_abandoned``)."""
         if task.status != TaskStatus.RUNNING:
             return False
         if not task.lease_owner or not task.lease_expires_at:
             return False
-        return not SwarmStore.is_task_stale(task)
+        return not self.is_task_abandoned(task)
 
     @staticmethod
     def _reopened_job_after_reset(job: Job) -> Job:
@@ -3462,7 +3468,7 @@ class SwarmStore(StoreContracts):
             "tasks": task_payloads,
             "task_counts": status_counts,
             "artifact_count": len(artifacts),
-            "stale_task_ids": [task.id for task in tasks if self.is_task_stale(task)],
+            "stale_task_ids": [task.id for task in tasks if self.is_task_abandoned(task)],
             # A2+F2: a real terminal-quality signal so a "complete" job that did
             # nothing (no diff/commit, only verification, or refused outright) is
             # legible in status/completion instead of looking like success.
@@ -3478,7 +3484,7 @@ class SwarmStore(StoreContracts):
         from puppetmaster.quality import assess_run_quality
 
         quality = assess_run_quality(artifacts)
-        stale = [task.id for task in tasks if self.is_task_stale(task)]
+        stale = [task.id for task in tasks if self.is_task_abandoned(task)]
         return delivery_verdict(
             job.status,
             quality=quality.get("quality"),
@@ -3953,6 +3959,14 @@ class SwarmStore(StoreContracts):
         if task.status != TaskStatus.RUNNING or not task.lease_expires_at:
             return False
         return parse_iso(task.lease_expires_at) <= datetime.now(timezone.utc)
+
+    def is_task_abandoned(self, task: Task) -> bool:
+        """True when the lease lapsed and no live worker holds the claim.
+
+        A lapsed lease alone is no proof: a worker that was paused (Ctrl-Z, a
+        stopped container, a laptop that slept) renews it when it runs again.
+        """
+        return self.is_task_stale(task) and not claim_is_held(self.job_dir(task.job_id), task.lease_id)
 
     def job_dir(self, job_id: str) -> Path:
         return self.jobs_dir / job_id
