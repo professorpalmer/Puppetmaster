@@ -295,6 +295,15 @@ def _claude_tool_use_blocks(stdout: object) -> list[dict[str, Any]]:
     return blocks
 
 
+def event_lines(text: object) -> list[str]:
+    """The lines of a JSON event stream.
+
+    Only a newline ends an event. ``str.splitlines`` also cuts at U+2028 and
+    U+0085, which can stand inside a JSON string.
+    """
+    return ("" if text is None else str(text)).split("\n")
+
+
 def _json_objects(stdout: object) -> list[Any]:
     text = "" if stdout is None else str(stdout)
     try:
@@ -302,7 +311,7 @@ def _json_objects(stdout: object) -> list[Any]:
     except (json.JSONDecodeError, TypeError):
         pass
     parsed: list[Any] = []
-    for raw in text.splitlines():
+    for raw in event_lines(text):
         line = raw.strip()
         if not line.startswith("{") and not line.startswith("["):
             continue

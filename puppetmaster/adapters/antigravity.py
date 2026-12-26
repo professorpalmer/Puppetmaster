@@ -8,6 +8,7 @@ from typing import Mapping, Optional, Union
 from puppetmaster.failure import antigravity_diagnosis, classify_antigravity_failure, json_output_diagnostic
 from puppetmaster.models import Artifact, ArtifactType, Task
 from puppetmaster.swarm_reasoning import DEFAULT_SWARM_REASONING_EFFORT
+from puppetmaster.worker_attribution import event_lines
 
 from ._base import (
     CliInvocation,
@@ -144,7 +145,7 @@ def observed_conversation_id(stdout: str) -> Optional[str]:
     Several distinct ids record nothing rather than a guess.
     """
     ids: set[str] = set()
-    for raw in (stdout or "").splitlines():
+    for raw in event_lines(stdout):
         line = raw.strip()
         if not line.startswith("{"):
             continue
@@ -508,7 +509,7 @@ class AntigravityAdapter(CliWorkerAdapter):
 
         last_result: dict[str, object] = {}
         last_object: dict[str, object] = {}
-        for raw in text.splitlines():
+        for raw in event_lines(text):
             line = raw.strip()
             if not line or not line.startswith("{"):
                 continue

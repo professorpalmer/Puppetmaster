@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from puppetmaster import codex_home
+from puppetmaster.worker_attribution import event_lines
 
 FIELDS = (
     "input_tokens",
@@ -39,7 +40,7 @@ def _records(path: Path):
         text = path.read_text(encoding="utf-8")
     except OSError:
         return
-    for line in text.splitlines():
+    for line in event_lines(text):
         try:
             record = json.loads(line)
         except ValueError:

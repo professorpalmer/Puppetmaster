@@ -5,6 +5,8 @@
 - A Claude Code run with `billing: "plan"` starts without `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the cloud switches of the host environment, when the machine has a plan sign-in. Before, the program used that key first. The run then cost API money, or it failed when the host kept another kind of token under that name. A run with another billing keeps its environment.
 - The verification artifact of a Claude Code worker has the final text of the worker in `last_message`, as a Codex worker has. Before, a host could read only the raw event stream.
 - A run whose event stream was cut off gives no report. Before, the raw events were stored as its findings.
+- An event of Claude Code, Codex or Antigravity with the character U+2028, U+2029 or U+0085 in its text is read whole. Before, such a character in the final answer hid the result of the worker.
+- A Bedrock model id with the prefix `global.` or `apac.` is a Bedrock id. Before, the id was not passed to Claude Code, and a pin of it was refused.
 
 ## v1.57.8 — 2026-12-25
 

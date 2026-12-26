@@ -237,6 +237,12 @@ class LastMessageTests(unittest.TestCase):
             self.assertEqual(artifacts[0].payload["last_message"], "")
             self.assertNotIn('"type"', json.dumps([a.payload for a in artifacts[1:]]))
 
+    def test_a_line_separator_in_the_text_does_not_hide_the_result(self) -> None:
+        text = "Built a.py.\u2028Tests \u0085pass.\nVERDICT: PASS - ok"
+        line = json.dumps({**RESULT, "result": text}, ensure_ascii=False)
+        artifacts, _ = _run(_task(), _stream({"type": "system", "session_id": "s"}) + "\n" + line)
+        self.assertEqual(artifacts[0].payload["last_message"], text)
+
     def test_plain_text_output_is_the_message(self) -> None:
         artifacts, _ = _run(_task(output_format="text"), "Built a.py.\nVERDICT: PASS - ok")
         self.assertIn("Built a.py.", artifacts[0].payload["last_message"])

@@ -25,6 +25,7 @@ from puppetmaster.usage import token_usage
 from puppetmaster.worker_attribution import (
     attribution_payload,
     claude_tool_use_references,
+    event_lines,
 )
 from puppetmaster.worker_resume import resolved_resume, task_resume_record
 
@@ -72,8 +73,8 @@ _BEDROCK_MODEL_ID = re.compile(
     # Foundation / Marketplace ids: provider.model (amazon., deepseek., zai., …)
     r"|(?:amazon|anthropic|cohere|deepseek|meta|minimax|mistral|moonshot|"
     r"moonshotai|openai|qwen|zai)\."
-    # Cross-region inference profiles: us.anthropic.… / eu.meta.…
-    r"|(?:[a-z]{2}(?:-[a-z0-9]+)*)\.[a-z0-9][a-z0-9.-]*\."
+    # Cross-region inference profiles: us.anthropic.… / apac.meta.… / global.anthropic.…
+    r"|(?:(?:[a-z]{2}|apac|global)(?:-[a-z0-9]+)*)\.[a-z0-9][a-z0-9.-]*\."
     r")"
 )
 
@@ -641,7 +642,7 @@ def claude_session_id_from_stdout(stdout: Optional[str]) -> Optional[str]:
         session_id = payload.get("session_id")
         return str(session_id) if session_id else None
     found: Optional[str] = None
-    for raw in text.splitlines():
+    for raw in event_lines(text):
         line = raw.strip()
         if not line.startswith("{"):
             continue
@@ -660,7 +661,7 @@ def claude_session_id_from_stdout(stdout: Optional[str]) -> Optional[str]:
 
 def is_event_stream(stdout: Optional[str]) -> bool:
     """True when ``stdout`` starts with an event of ``stream-json``."""
-    lines = str(stdout or "").strip().splitlines()
+    lines = event_lines(str(stdout or "").strip())
     try:
         first = json.loads(lines[0]) if lines else None
     except ValueError:
@@ -678,7 +679,7 @@ def claude_result_event(stdout: Optional[str]) -> Optional[dict]:
     if isinstance(payload, dict):
         return payload
     found: Optional[dict] = None
-    for raw in text.splitlines():
+    for raw in event_lines(text):
         line = raw.strip()
         if not line.startswith("{"):
             continue
@@ -714,7 +715,7 @@ def claude_rate_limit_info(stdout: Optional[str]) -> Optional[dict]:
     record keeps only fields of the right type.
     """
     found: Optional[dict] = None
-    for raw in ("" if stdout is None else str(stdout)).splitlines():
+    for raw in event_lines(stdout):
         line = raw.strip()
         if not line.startswith("{") or "rate_limit_event" not in line:
             continue
