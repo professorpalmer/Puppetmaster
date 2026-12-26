@@ -12,8 +12,13 @@ from unittest.mock import patch
 from puppetmaster import hook_runner
 from puppetmaster.adapters import ClaudeCodeAdapter, resolve_claude_code_model
 from puppetmaster.adapters._streaming import StreamedProcess
-from puppetmaster.adapters.claude_code import build_claude_code_command
+from puppetmaster.adapters.claude_code import (
+    build_claude_code_command,
+    claude_result_event,
+    claude_session_id_from_stdout,
+)
 from puppetmaster.models import ArtifactType, Task
+from puppetmaster.worker_attribution import json_events
 
 _HOMES = tempfile.TemporaryDirectory()
 _ENV = patch.dict(
@@ -242,6 +247,22 @@ class LastMessageTests(unittest.TestCase):
         line = json.dumps({**RESULT, "result": text}, ensure_ascii=False)
         artifacts, _ = _run(_task(), _stream({"type": "system", "session_id": "s"}) + "\n" + line)
         self.assertEqual(artifacts[0].payload["last_message"], text)
+
+    def test_a_stream_cut_after_its_first_event_has_no_result(self) -> None:
+        artifacts, _ = _run(_task(), json.dumps({"type": "system", "session_id": "s"}))
+        self.assertEqual(artifacts[0].payload["last_message"], "")
+        self.assertEqual(artifacts[0].payload["result"], "failed")
+
+    def test_the_last_result_event_is_the_result(self) -> None:
+        lines = [{"type": "result", "session_id": "a"}, {"type": "result", "session_id": "b"}, {"hook": "note"}]
+        stdout = _stream(*lines)
+        self.assertEqual(claude_result_event(stdout)["session_id"], "b")
+        self.assertEqual(claude_session_id_from_stdout(stdout), "b")
+
+    def test_a_line_that_no_reader_can_take_is_skipped(self) -> None:
+        bad = ["not json", '{"n": ' + "9" * 5000 + "}", '{"a":' * 100000, "[1, null]"]
+        self.assertEqual(json_events("\n".join([*bad, '{"type": "x"}'])), [{"type": "x"}])
+        self.assertEqual(json_events('[{"type": "a"}, {"type": "b"}]'), [{"type": "a"}, {"type": "b"}])
 
     def test_plain_text_output_is_the_message(self) -> None:
         artifacts, _ = _run(_task(output_format="text"), "Built a.py.\nVERDICT: PASS - ok")

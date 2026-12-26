@@ -37,7 +37,7 @@ def rollout_path(home: Optional[Path], session_id: Optional[str]) -> Optional[Pa
 
 def _records(path: Path):
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
     for line in event_lines(text):

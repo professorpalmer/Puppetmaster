@@ -60,5 +60,13 @@ class ClaudePlanEnvTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"].get("ANTHROPIC_API_KEY"), expected, billing)
 
 
+class DamagedStateTests(unittest.TestCase):
+    def test_a_state_file_that_is_no_text_does_not_stop_the_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".claude.json").write_bytes(b"\xff\xfe{\x00")
+            env = {"ANTHROPIC_API_KEY": "k"}
+            self.assertEqual(claude_plan_env({"billing": "plan"}, env, Path(tmp)), env)
+
+
 if __name__ == "__main__":
     unittest.main()
