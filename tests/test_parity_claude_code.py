@@ -248,6 +248,12 @@ class LastMessageTests(unittest.TestCase):
         artifacts, _ = _run(_task(), _stream({"type": "system", "session_id": "s"}) + "\n" + line)
         self.assertEqual(artifacts[0].payload["last_message"], text)
 
+    def test_a_line_separator_in_an_error_does_not_hide_its_cause(self) -> None:
+        text = "Not logged in\u2028Please run /login"
+        line = json.dumps({**RESULT, "is_error": True, "result": text}, ensure_ascii=False)
+        artifacts, _ = _run(_task(), line, returncode=1)
+        self.assertEqual(artifacts[0].payload["failure"], "not_authenticated")
+
     def test_a_stream_cut_after_its_first_event_has_no_result(self) -> None:
         artifacts, _ = _run(_task(), json.dumps({"type": "system", "session_id": "s"}))
         self.assertEqual(artifacts[0].payload["last_message"], "")

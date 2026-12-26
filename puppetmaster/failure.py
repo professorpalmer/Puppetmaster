@@ -10,6 +10,8 @@ import json
 import re
 from typing import Any, Callable, Iterable, Optional, Sequence, Tuple
 
+from puppetmaster.worker_attribution import event_lines
+
 # Canonical failure category strings (artifact payload ``failure`` field).
 NOT_AUTHENTICATED = "not_authenticated"
 MISSING_CLI = "missing_cli"
@@ -189,7 +191,7 @@ def json_output_diagnostic(stdout: Optional[str],
     not a logout, and a worker discussing rate limits did not hit one.
     """
     lines: list[str] = []
-    for raw in (stdout or "").splitlines():
+    for raw in event_lines(stdout):
         if not raw.strip().startswith("{"):
             lines.append(raw)
             continue

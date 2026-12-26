@@ -12,6 +12,7 @@ from puppetmaster.adapters import ClaudeCodeAdapter
 from puppetmaster.adapters._streaming import StreamedProcess
 from puppetmaster.adapters.claude_code import claude_plan_env
 from puppetmaster.models import Task
+from puppetmaster.platform_billing import _claude_bedrock_enabled
 
 CLEAN = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
 HOST = {"ANTHROPIC_API_KEY": "sk-host", "ANTHROPIC_AUTH_TOKEN": "t", "CLAUDE_CODE_USE_BEDROCK": "1", "LANG": "C"}
@@ -66,6 +67,14 @@ class DamagedStateTests(unittest.TestCase):
             (Path(tmp) / ".claude.json").write_bytes(b"\xff\xfe{\x00")
             env = {"ANTHROPIC_API_KEY": "k"}
             self.assertEqual(claude_plan_env({"billing": "plan"}, env, Path(tmp)), env)
+
+    def test_a_json_boolean_turns_bedrock_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".claude").mkdir()
+            for value, on in ((True, True), (1, True), ("1", True), (False, False), (None, False), ("0", False)):
+                (Path(tmp) / ".claude" / "settings.json").write_text(
+                    json.dumps({"env": {"CLAUDE_CODE_USE_BEDROCK": value}}), encoding="utf-8")
+                self.assertIs(_claude_bedrock_enabled({}, Path(tmp)), on, value)
 
 
 if __name__ == "__main__":

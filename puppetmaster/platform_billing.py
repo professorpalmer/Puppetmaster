@@ -155,14 +155,9 @@ def _read_claude_oauth(home: Path) -> "Optional[dict]":
     return None
 
 
-def _is_truthy_env_value(value: Optional[str]) -> bool:
-    """Return True for common truthy env strings ("1", "true"); False for off/empty."""
-    if not value:
-        return False
-    normalized = value.strip().lower()
-    if normalized in ("0", "false", ""):
-        return False
-    return normalized in ("1", "true")
+def _is_truthy_env_value(value: object) -> bool:
+    """True for "1" and "true". A settings file can hold the JSON values 1 and true."""
+    return str(value).strip().lower() in ("1", "true")
 
 
 def _claude_bedrock_enabled(env: Mapping[str, str], home: Path) -> bool:
