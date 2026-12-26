@@ -290,27 +290,42 @@ def _command_text(command: object) -> str:
 
 def _claude_tool_use_blocks(stdout: object) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
-    for event in _json_objects(stdout):
+    for event in json_events(stdout):
         _collect_tool_use(event, blocks)
     return blocks
 
 
-def _json_objects(stdout: object) -> list[Any]:
+def event_lines(text: object) -> list[str]:
+    """The lines of a JSON event stream.
+
+    Only a newline ends an event. ``str.splitlines`` also cuts at U+2028 and
+    U+0085, which can stand inside a JSON string.
+    """
+    return ("" if text is None else str(text)).split("\n")
+
+
+def json_events(stdout: object) -> list[dict[str, Any]]:
+    """The JSON objects of a worker's stdout: one document, or one event each line.
+
+    Other text (CLI banners, a cut-off line) is skipped, so one bad line never
+    loses the run.
+    """
     text = "" if stdout is None else str(stdout)
+    document = _json_or_none(text)
+    if document is None:
+        lines = (line.strip() for line in event_lines(text))
+        document = [_json_or_none(line) for line in lines if line.startswith(("{", "["))]
+    found: list[dict[str, Any]] = []
+    for item in document if isinstance(document, list) else [document]:
+        found.extend(event for event in (item if isinstance(item, list) else [item]) if isinstance(event, dict))
+    return found
+
+
+def _json_or_none(text: str) -> Any:
     try:
-        return [json.loads(text)]
-    except (json.JSONDecodeError, TypeError):
-        pass
-    parsed: list[Any] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith("{") and not line.startswith("["):
-            continue
-        try:
-            parsed.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return parsed
+        return json.loads(text)
+    except (ValueError, RecursionError):  # a number or a nesting past the limits, too
+        return None
 
 
 def _collect_tool_use(node: Any, blocks: list[dict[str, Any]]) -> None:

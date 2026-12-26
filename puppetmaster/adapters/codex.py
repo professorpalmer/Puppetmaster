@@ -13,7 +13,7 @@ from puppetmaster.models import Artifact, ArtifactType, Task
 from puppetmaster.redaction import redact_secrets
 from puppetmaster.usage import selected_token_usage
 from puppetmaster.session_lease import SessionLease, acquire_codex_thread
-from puppetmaster.worker_attribution import attribution_payload, codex_event_references
+from puppetmaster.worker_attribution import attribution_payload, codex_event_references, json_events
 from puppetmaster.worker_resume import is_fork, resolved_resume, task_resume_record
 from puppetmaster.worker_env import shell_secret_names, worker_env
 
@@ -1155,18 +1155,7 @@ def parse_codex_events(stdout: str) -> list[dict[str, Any]]:
     anything that does not start with ``{`` and tolerate JSON decode
     failures so a single malformed line never loses the whole turn.
     """
-    events: list[dict[str, Any]] = []
-    for raw in (stdout or "").splitlines():
-        line = raw.strip()
-        if not line or not line.startswith("{"):
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            events.append(parsed)
-    return events
+    return json_events(stdout)
 
 
 def codex_diagnostic_text(stdout: str, events: list[dict[str, Any]]) -> str:

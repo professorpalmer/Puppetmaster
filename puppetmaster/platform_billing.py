@@ -147,7 +147,7 @@ def _read_claude_oauth(home: Path) -> "Optional[dict]":
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return None
     oauth = data.get("oauthAccount") if isinstance(data, dict) else None
     if isinstance(oauth, dict) and (oauth.get("accountUuid") or oauth.get("emailAddress")):
@@ -155,14 +155,9 @@ def _read_claude_oauth(home: Path) -> "Optional[dict]":
     return None
 
 
-def _is_truthy_env_value(value: Optional[str]) -> bool:
-    """Return True for common truthy env strings ("1", "true"); False for off/empty."""
-    if not value:
-        return False
-    normalized = value.strip().lower()
-    if normalized in ("0", "false", ""):
-        return False
-    return normalized in ("1", "true")
+def _is_truthy_env_value(value: object) -> bool:
+    """True for "1" and "true". A settings file can hold the JSON values 1 and true."""
+    return str(value).strip().lower() in ("1", "true")
 
 
 def _claude_bedrock_enabled(env: Mapping[str, str], home: Path) -> bool:
@@ -173,7 +168,7 @@ def _claude_bedrock_enabled(env: Mapping[str, str], home: Path) -> bool:
         return False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return False
     if not isinstance(data, dict):
         return False
@@ -341,7 +336,7 @@ def _read_codex_auth(path: Path, label: str) -> "Optional[BillingStatus]":
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return None
     if not isinstance(data, dict):
         return None

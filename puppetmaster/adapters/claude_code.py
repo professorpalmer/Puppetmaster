@@ -25,6 +25,8 @@ from puppetmaster.usage import token_usage
 from puppetmaster.worker_attribution import (
     attribution_payload,
     claude_tool_use_references,
+    event_lines,
+    json_events,
 )
 from puppetmaster.worker_resume import resolved_resume, task_resume_record
 
@@ -72,8 +74,8 @@ _BEDROCK_MODEL_ID = re.compile(
     # Foundation / Marketplace ids: provider.model (amazon., deepseek., zai., …)
     r"|(?:amazon|anthropic|cohere|deepseek|meta|minimax|mistral|moonshot|"
     r"moonshotai|openai|qwen|zai)\."
-    # Cross-region inference profiles: us.anthropic.… / eu.meta.…
-    r"|(?:[a-z]{2}(?:-[a-z0-9]+)*)\.[a-z0-9][a-z0-9.-]*\."
+    # Cross-region inference profiles: us.anthropic.… / apac.meta.… / global.anthropic.…
+    r"|(?:(?:[a-z]{2}|apac|global)(?:-[a-z0-9]+)*)\.[a-z0-9][a-z0-9.-]*\."
     r")"
 )
 
@@ -153,9 +155,38 @@ def resolve_claude_code_model(
     )
 
 
+# Claude Code uses each of these before its own sign-in.
+_NOT_PLAN_ENV = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+)
+
+
+def claude_plan_env(payload: dict, env: "Optional[Any]" = None, home: Optional[Path] = None) -> dict:
+    """The environment of a run with ``payload.billing: "plan"``.
+
+    An API key in the environment wins over the plan sign-in of the CLI. The
+    run then bills the key, or it fails when the host keeps another kind of
+    token under that name. So a plan run does not get those variables. With no
+    plan sign-in on the machine, the environment stays as it is.
+    """
+    env = dict(os.environ if env is None else env)
+    if payload.get("billing") != "plan":
+        return env
+    from puppetmaster.platform_billing import detect_claude_billing
+
+    kept = {name: value for name, value in env.items() if name not in _NOT_PLAN_ENV}
+    signed_in = kept.get("CLAUDE_CODE_OAUTH_TOKEN") or detect_claude_billing(
+        kept, home if home is not None else facade("Path").home()).billing == "plan"
+    return kept if signed_in else env
+
+
 class ClaudeCodeAdapter(CliWorkerAdapter):
     name = "claude-code"
     default_timeout_seconds = 600
+
+    def _base_env(self, task: Task) -> dict:
+        return claude_plan_env(task.payload)
 
     def run(self, task: Task, goal: str, worker_id: str) -> list[Artifact]:
         return self._run_cli_lifecycle(task, goal, worker_id)
@@ -245,7 +276,8 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
             or "claude"
         )
         command_base = command_parts(executable)
-        model_for_cli, model_note = resolve_claude_code_model(task.payload)
+        model_for_cli, model_note = resolve_claude_code_model(
+            task.payload, env=claude_plan_env(task.payload))
         if model_for_cli is None and task.payload.get("pinned_model"):
             return [
                 failure_verification(
@@ -452,8 +484,10 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
         if (task.payload.get("billing") == "api" and not resumed
                 and isinstance(provider_cost, (int, float)) and not isinstance(provider_cost, bool)):
             usage["real_cost_usd"] = float(provider_cost)
+        # A stream with no result event was cut off: its events are not a message.
+        cut_off = result_event is None and is_event_stream(completed.stdout)
         # The CLI can end on an error result; the exit code alone does not say so.
-        succeeded = completed.returncode == 0 and not (result_event or {}).get("is_error")
+        succeeded = completed.returncode == 0 and not cut_off and not (result_event or {}).get("is_error")
         rate_limit = claude_rate_limit_info(completed.stdout)
         failure = None
         plan_limit = ""
@@ -467,6 +501,7 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
                 failure = BILLING_OR_QUOTA
         if task.payload.get("billing") != "api":
             record_plan_window(cwd, rate_limit, refused=bool(plan_limit), succeeded=succeeded)
+        last_message = "" if cut_off else cursor_result_text(result_json)[1]
         verification = verification_artifact(
             task=task,
             worker_id=worker_id,
@@ -493,6 +528,7 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
                 **resume_fields,
                 "write_capable": write_capable,
                 "stdout": _redacted_tail(completed.stdout, 12000),
+                "last_message": _redacted_tail(last_message, _STDOUT_TAIL_CHARS),
                 "stderr": _redacted_tail(completed.stderr, _STDOUT_TAIL_CHARS),
                 "stdout_capture": stdout_capture,
                 "stderr_capture": stderr_capture,
@@ -513,10 +549,9 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
         )
         artifacts = [verification]
         if succeeded:
-            _, result_text = cursor_result_text(result_json)
             artifacts.extend(
                 implement_report_artifacts(
-                    task, worker_id, result_text, adapter="claude-code"
+                    task, worker_id, last_message, adapter="claude-code"
                 )
             )
         if _should_emit_patch_artifact(before, after):
@@ -599,53 +634,24 @@ def claude_session_id_from_stdout(stdout: Optional[str]) -> Optional[str]:
     For stream-json the final ``result`` event wins over the ``system`` init
     event, which carries the same id when the run completes.
     """
-    text = "" if stdout is None else str(stdout)
-    try:
-        payload = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        payload = None
-    if isinstance(payload, dict):
-        session_id = payload.get("session_id")
-        return str(session_id) if session_id else None
-    found: Optional[str] = None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict) or not event.get("session_id"):
-            continue
-        if event.get("type") == "result":
-            return str(event["session_id"])
-        if found is None and event.get("type") == "system":
-            found = str(event["session_id"])
-    return found
+    init = [event for event in json_events(stdout) if event.get("type") == "system"]
+    named = [event for event in [claude_result_event(stdout), *init] if event and event.get("session_id")]
+    return str(named[0]["session_id"]) if named else None
+
+
+def is_event_stream(stdout: Optional[str]) -> bool:
+    """True when ``stdout`` starts with an event of ``stream-json``."""
+    first = json_events(event_lines(str(stdout or "").strip())[0])
+    return bool(first) and isinstance(first[0].get("type"), str)
 
 
 def claude_result_event(stdout: Optional[str]) -> Optional[dict]:
     """The final ``result`` event from ``json`` or ``stream-json`` stdout."""
-    text = "" if stdout is None else str(stdout)
-    try:
-        payload = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        payload = None
-    if isinstance(payload, dict):
-        return payload
-    found: Optional[dict] = None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "result":
-            found = event
-    return found
+    events = json_events(stdout)
+    results = [event for event in events if event.get("type") == "result"]
+    if not results and len(events) == 1 and "type" not in events[0]:
+        return events[0]  # the ``json`` output of an older CLI has no type
+    return results[-1] if results else None
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -671,16 +677,8 @@ def claude_rate_limit_info(stdout: Optional[str]) -> Optional[dict]:
     record keeps only fields of the right type.
     """
     found: Optional[dict] = None
-    for raw in ("" if stdout is None else str(stdout)).splitlines():
-        line = raw.strip()
-        if not line.startswith("{") or "rate_limit_event" not in line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "rate_limit_event" \
-                and isinstance(event.get("rate_limit_info"), dict):
+    for event in json_events(stdout):
+        if event.get("type") == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
             found = event["rate_limit_info"]
     if found is None:
         return None

@@ -17732,6 +17732,8 @@ class BedrockModelResolutionTests(unittest.TestCase):
         for good in (
             "us.anthropic.claude-opus-4-1-20250805-v1:0",
             "eu.anthropic.claude-sonnet-4-20250514-v1:0",
+            "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "apac.anthropic.claude-sonnet-4-20250514-v1:0",
             "anthropic.claude-opus-4-1-20250805-v1:0",
             "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-4-1-20250805-v1:0",
         ):

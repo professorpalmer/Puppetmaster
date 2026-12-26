@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from puppetmaster import codex_home
+from puppetmaster.worker_attribution import event_lines
 
 FIELDS = (
     "input_tokens",
@@ -36,10 +37,10 @@ def rollout_path(home: Optional[Path], session_id: Optional[str]) -> Optional[Pa
 
 def _records(path: Path):
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return
-    for line in text.splitlines():
+    for line in event_lines(text):
         try:
             record = json.loads(line)
         except ValueError:

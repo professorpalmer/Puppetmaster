@@ -12,8 +12,14 @@ from unittest.mock import patch
 from puppetmaster import hook_runner
 from puppetmaster.adapters import ClaudeCodeAdapter, resolve_claude_code_model
 from puppetmaster.adapters._streaming import StreamedProcess
-from puppetmaster.adapters.claude_code import build_claude_code_command
+from puppetmaster.adapters.claude_code import (
+    build_claude_code_command,
+    claude_result_event,
+    claude_session_id_from_stdout,
+)
+from puppetmaster.failure import claude_code_diagnosis, json_output_diagnostic
 from puppetmaster.models import ArtifactType, Task
+from puppetmaster.worker_attribution import json_events
 
 _HOMES = tempfile.TemporaryDirectory()
 _ENV = patch.dict(
@@ -224,6 +230,58 @@ class WorkerHookTests(unittest.TestCase):
                 self.assertEqual(response.action, "allow")
                 self.assertFalse(response.context)
         record.assert_not_called()
+
+
+class LastMessageTests(unittest.TestCase):
+    def test_the_result_text_is_the_last_message(self) -> None:
+        artifacts, _ = _run(_task(), CLAUDE_RESULT)
+        self.assertEqual(artifacts[0].payload["last_message"], RESULT["result"])
+
+    def test_a_stream_with_no_result_has_no_last_message(self) -> None:
+        for returncode in (0, 1):
+            artifacts, _ = _run(_task(), _stream({"type": "system"}, {"type": "assistant"}), returncode=returncode)
+            self.assertEqual(artifacts[0].payload["last_message"], "")
+            self.assertNotIn('"type"', json.dumps([a.payload for a in artifacts[1:]]))
+
+    def test_a_line_separator_in_the_text_does_not_hide_the_result(self) -> None:
+        text = "Built a.py.\u2028Tests \u0085pass.\nVERDICT: PASS - ok"
+        line = json.dumps({**RESULT, "result": text}, ensure_ascii=False)
+        artifacts, _ = _run(_task(), _stream({"type": "system", "session_id": "s"}) + "\n" + line)
+        self.assertEqual(artifacts[0].payload["last_message"], text)
+
+    def test_a_line_separator_in_an_error_does_not_hide_its_cause(self) -> None:
+        text = "Not logged in\u2028Please run /login"
+        line = json.dumps({**RESULT, "is_error": True, "result": text}, ensure_ascii=False)
+        artifacts, _ = _run(_task(), line, returncode=1)
+        self.assertEqual(artifacts[0].payload["failure"], "not_authenticated")
+
+    def test_the_text_of_the_worker_is_no_diagnosis(self) -> None:
+        said = {"type": "result", "is_error": False, "result": "I fixed the 401 handler and rate limit"}
+        for stdout in (json.dumps(said), json.dumps([said]), json.dumps([said])[:-9]):
+            self.assertEqual(json_output_diagnostic(stdout, claude_code_diagnosis), "")
+        self.assertEqual(json_output_diagnostic("[ERROR] not logged in", claude_code_diagnosis), "[ERROR] not logged in")
+        failed = json.dumps([{**said, "is_error": True, "result": "Not logged in"}])
+        self.assertIn("Not logged in", json_output_diagnostic(failed, claude_code_diagnosis))
+
+    def test_a_stream_cut_after_its_first_event_has_no_result(self) -> None:
+        artifacts, _ = _run(_task(), json.dumps({"type": "system", "session_id": "s"}))
+        self.assertEqual(artifacts[0].payload["last_message"], "")
+        self.assertEqual(artifacts[0].payload["result"], "failed")
+
+    def test_the_last_result_event_is_the_result(self) -> None:
+        lines = [{"type": "result", "session_id": "a"}, {"type": "result", "session_id": "b"}, {"hook": "note"}]
+        stdout = _stream(*lines)
+        self.assertEqual(claude_result_event(stdout)["session_id"], "b")
+        self.assertEqual(claude_session_id_from_stdout(stdout), "b")
+
+    def test_a_line_that_no_reader_can_take_is_skipped(self) -> None:
+        bad = ["not json", '{"n": ' + "9" * 5000 + "}", '{"a":' * 100000, "[1, null]"]
+        self.assertEqual(json_events("\n".join([*bad, '{"type": "x"}'])), [{"type": "x"}])
+        self.assertEqual(json_events('[{"type": "a"}, {"type": "b"}]'), [{"type": "a"}, {"type": "b"}])
+
+    def test_plain_text_output_is_the_message(self) -> None:
+        artifacts, _ = _run(_task(output_format="text"), "Built a.py.\nVERDICT: PASS - ok")
+        self.assertIn("Built a.py.", artifacts[0].payload["last_message"])
 
 
 class ErrorResultTests(unittest.TestCase):
