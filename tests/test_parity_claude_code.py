@@ -226,6 +226,16 @@ class WorkerHookTests(unittest.TestCase):
         record.assert_not_called()
 
 
+class LastMessageTests(unittest.TestCase):
+    def test_the_result_text_is_the_last_message(self) -> None:
+        artifacts, _ = _run(_task(), CLAUDE_RESULT)
+        self.assertEqual(artifacts[0].payload["last_message"], RESULT["result"])
+
+    def test_a_stream_with_no_result_has_no_last_message(self) -> None:
+        artifacts, _ = _run(_task(), _stream({"type": "system"}), returncode=1)
+        self.assertEqual(artifacts[0].payload["last_message"], "")
+
+
 class ErrorResultTests(unittest.TestCase):
     """F60: an is_error result fails the run even when the CLI exits 0."""
 

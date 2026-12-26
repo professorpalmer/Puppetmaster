@@ -153,9 +153,38 @@ def resolve_claude_code_model(
     )
 
 
+# Claude Code uses each of these before its own sign-in.
+_NOT_PLAN_ENV = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+)
+
+
+def claude_plan_env(payload: dict, env: "Optional[Any]" = None, home: Optional[Path] = None) -> dict:
+    """The environment of a run with ``payload.billing: "plan"``.
+
+    An API key in the environment wins over the plan sign-in of the CLI. The
+    run then bills the key, or it fails when the host keeps another kind of
+    token under that name. So a plan run does not get those variables. With no
+    plan sign-in on the machine, the environment stays as it is.
+    """
+    env = dict(os.environ if env is None else env)
+    if payload.get("billing") != "plan":
+        return env
+    from puppetmaster.platform_billing import detect_claude_billing
+
+    kept = {name: value for name, value in env.items() if name not in _NOT_PLAN_ENV}
+    signed_in = kept.get("CLAUDE_CODE_OAUTH_TOKEN") or detect_claude_billing(
+        kept, home if home is not None else facade("Path").home()).billing == "plan"
+    return kept if signed_in else env
+
+
 class ClaudeCodeAdapter(CliWorkerAdapter):
     name = "claude-code"
     default_timeout_seconds = 600
+
+    def _base_env(self, task: Task) -> dict:
+        return claude_plan_env(task.payload)
 
     def run(self, task: Task, goal: str, worker_id: str) -> list[Artifact]:
         return self._run_cli_lifecycle(task, goal, worker_id)
@@ -245,7 +274,8 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
             or "claude"
         )
         command_base = command_parts(executable)
-        model_for_cli, model_note = resolve_claude_code_model(task.payload)
+        model_for_cli, model_note = resolve_claude_code_model(
+            task.payload, env=claude_plan_env(task.payload))
         if model_for_cli is None and task.payload.get("pinned_model"):
             return [
                 failure_verification(
@@ -467,6 +497,9 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
                 failure = BILLING_OR_QUOTA
         if task.payload.get("billing") != "api":
             record_plan_window(cwd, rate_limit, refused=bool(plan_limit), succeeded=succeeded)
+        _, result_text = cursor_result_text(result_json)
+        # Without a result event, result_json is the raw stream: not a message.
+        last_message = result_text if result_event is not None else ""
         verification = verification_artifact(
             task=task,
             worker_id=worker_id,
@@ -493,6 +526,7 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
                 **resume_fields,
                 "write_capable": write_capable,
                 "stdout": _redacted_tail(completed.stdout, 12000),
+                "last_message": _redacted_tail(last_message, _STDOUT_TAIL_CHARS),
                 "stderr": _redacted_tail(completed.stderr, _STDOUT_TAIL_CHARS),
                 "stdout_capture": stdout_capture,
                 "stderr_capture": stderr_capture,
@@ -513,7 +547,6 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
         )
         artifacts = [verification]
         if succeeded:
-            _, result_text = cursor_result_text(result_json)
             artifacts.extend(
                 implement_report_artifacts(
                     task, worker_id, result_text, adapter="claude-code"

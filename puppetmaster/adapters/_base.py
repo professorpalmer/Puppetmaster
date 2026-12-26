@@ -481,6 +481,10 @@ class CliWorkerAdapter(FullEditWorkerAdapter):
             extra_dirty_message=prepared.extras.get("extra_dirty_message", ""),
         )
 
+    def _base_env(self, task: Task) -> dict:
+        """The environment that the CLI of ``task`` starts from."""
+        return os.environ.copy()
+
     def _invoke_cli(
         self,
         task: Task,
@@ -490,7 +494,7 @@ class CliWorkerAdapter(FullEditWorkerAdapter):
     ) -> StreamedProcess:
         env = prepared.env
         if env is None:
-            env = inject_worker_cli_env(apply_worktree_ports(os.environ.copy(), cwd))
+            env = inject_worker_cli_env(apply_worktree_ports(self._base_env(task), cwd))
         kwargs = dict(prepared.subprocess_kwargs)
         kwargs.setdefault("cwd", str(cwd))
         return facade("run_streamed_subprocess")(

@@ -1,3 +1,10 @@
+## v1.57.9 — 2026-12-26
+
+**A Claude Code worker on the plan uses the plan sign-in.**
+
+- A Claude Code run with `billing: "plan"` starts without `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the cloud switches of the host environment, when the machine has a plan sign-in. Before, the program used that key first. The run then cost API money, or it failed when the host kept another kind of token under that name. A run with another billing keeps its environment.
+- The verification artifact of a Claude Code worker has the final text of the worker in `last_message`, as a Codex worker has. Before, a host could read only the raw event stream.
+
 ## v1.57.8 — 2026-12-25
 
 **The event stream of the remote MCP server ends for the client too.**
