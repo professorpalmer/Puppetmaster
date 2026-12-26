@@ -10,7 +10,7 @@ import json
 import re
 from typing import Any, Callable, Iterable, Optional, Sequence, Tuple
 
-from puppetmaster.worker_attribution import event_lines
+from puppetmaster.worker_attribution import event_lines, json_events
 
 # Canonical failure category strings (artifact payload ``failure`` field).
 NOT_AUTHENTICATED = "not_authenticated"
@@ -192,15 +192,11 @@ def json_output_diagnostic(stdout: Optional[str],
     """
     lines: list[str] = []
     for raw in event_lines(stdout):
-        if not raw.strip().startswith("{"):
+        events = json_events(raw)
+        if events:
+            lines.extend(str(part) for event in events for part in diagnosis(event) if part)
+        elif not raw.strip().startswith(("{", "[{")):  # a truncated transcript event is no diagnosis
             lines.append(raw)
-            continue
-        try:
-            event = json.loads(raw)
-        except ValueError:
-            continue  # a truncated transcript event, not a diagnosis
-        if isinstance(event, dict):
-            lines.extend(str(part) for part in diagnosis(event) if part)
     return "\n".join(lines)
 
 
