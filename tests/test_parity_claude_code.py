@@ -232,8 +232,14 @@ class LastMessageTests(unittest.TestCase):
         self.assertEqual(artifacts[0].payload["last_message"], RESULT["result"])
 
     def test_a_stream_with_no_result_has_no_last_message(self) -> None:
-        artifacts, _ = _run(_task(), _stream({"type": "system"}), returncode=1)
-        self.assertEqual(artifacts[0].payload["last_message"], "")
+        for returncode in (0, 1):
+            artifacts, _ = _run(_task(), _stream({"type": "system"}, {"type": "assistant"}), returncode=returncode)
+            self.assertEqual(artifacts[0].payload["last_message"], "")
+            self.assertNotIn('"type"', json.dumps([a.payload for a in artifacts[1:]]))
+
+    def test_plain_text_output_is_the_message(self) -> None:
+        artifacts, _ = _run(_task(output_format="text"), "Built a.py.\nVERDICT: PASS - ok")
+        self.assertIn("Built a.py.", artifacts[0].payload["last_message"])
 
 
 class ErrorResultTests(unittest.TestCase):

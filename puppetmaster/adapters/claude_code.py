@@ -497,9 +497,9 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
                 failure = BILLING_OR_QUOTA
         if task.payload.get("billing") != "api":
             record_plan_window(cwd, rate_limit, refused=bool(plan_limit), succeeded=succeeded)
-        _, result_text = cursor_result_text(result_json)
-        # Without a result event, result_json is the raw stream: not a message.
-        last_message = result_text if result_event is not None else ""
+        # A stream with no result event was cut off: its events are not a message.
+        cut_off = result_event is None and is_event_stream(completed.stdout)
+        last_message = "" if cut_off else cursor_result_text(result_json)[1]
         verification = verification_artifact(
             task=task,
             worker_id=worker_id,
@@ -549,7 +549,7 @@ class ClaudeCodeAdapter(CliWorkerAdapter):
         if succeeded:
             artifacts.extend(
                 implement_report_artifacts(
-                    task, worker_id, result_text, adapter="claude-code"
+                    task, worker_id, last_message, adapter="claude-code"
                 )
             )
         if _should_emit_patch_artifact(before, after):
@@ -656,6 +656,16 @@ def claude_session_id_from_stdout(stdout: Optional[str]) -> Optional[str]:
         if found is None and event.get("type") == "system":
             found = str(event["session_id"])
     return found
+
+
+def is_event_stream(stdout: Optional[str]) -> bool:
+    """True when ``stdout`` starts with an event of ``stream-json``."""
+    lines = str(stdout or "").strip().splitlines()
+    try:
+        first = json.loads(lines[0]) if lines else None
+    except ValueError:
+        return False
+    return isinstance(first, dict) and isinstance(first.get("type"), str)
 
 
 def claude_result_event(stdout: Optional[str]) -> Optional[dict]:
