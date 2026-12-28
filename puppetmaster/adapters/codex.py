@@ -20,6 +20,7 @@ from puppetmaster.worker_env import shell_secret_names, worker_env
 from . import codex_rollout
 
 from ._base import (
+    is_on,
     wants_web,
     CliInvocation,
     CliWorkerAdapter,
@@ -166,8 +167,8 @@ class CodexAdapter(CliWorkerAdapter):
             # write scope and criteria. Send only what changed.
             delta = str(task.payload["resume_prompt"]) if resume is not None and task.payload.get("resume_prompt") else ""
             sandbox = str(task.payload.get("sandbox")
-                          or ("read-only" if task.payload.get("read_only") else "workspace-write"))
-            bypass = bool(task.payload.get("dangerously_bypass_approvals_and_sandbox", False))
+                          or ("read-only" if is_on(task.payload.get("read_only")) else "workspace-write"))
+            bypass = is_on(task.payload.get("dangerously_bypass_approvals_and_sandbox"))
             write_capable = sandbox != "read-only" or bypass
             review_mode = not write_capable and wants_review_contract(task.payload)
             disable_codegraph = bool(task.payload.get("disable_codegraph", False))
@@ -502,6 +503,7 @@ class CodexAdapter(CliWorkerAdapter):
             config={
                 **({"shell_environment_policy.exclude": excluded} if excluded else {}),
                 **_host_config(web_search_args(task.payload)),
+                **(_host_config(task.payload.get("extra_args")) or {}),
             } or None,
             cancellation_check=cancelled,
             pending_steering=pending,
@@ -894,6 +896,8 @@ def _host_config(extra_args: object) -> Optional[dict]:
         try:
             value: Any = json.loads(raw)
         except ValueError:
+            if raw.strip()[:1] in ("[", "{"):
+                return None  # A TOML list or table that is no JSON: ``codex exec`` reads it.
             value = raw.strip("'")
         config[key.strip()] = value
         index += 2

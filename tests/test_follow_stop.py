@@ -52,9 +52,26 @@ class FollowStopTests(unittest.TestCase):
             for given in (seen, running):
                 self.assertFalse(_moved_forward(given, replace(running, generation=seen.generation + 2)))
             self.assertFalse(_moved_forward(running, replace(running, lease_id="other")))
+            self.assertTrue(_moved_forward(running, replace(running, owner=None)), "the lease ran out")
             store.save_task(replace(first, status=TaskStatus.QUEUED,
                                     generation=seen.generation + 2, lease_id=None, lease_owner=None))
             self.assertEqual(store.request_cancellation(ref, "stop", [seen], follow=True).outcome, "stale_binding")
+
+    def test_a_task_that_ended_and_was_reset_is_a_successor(self) -> None:
+        for store, job, ref, tasks in self.each_store(1):
+            first = store.claim_task(tasks[0].id, "w", 60)
+            store.complete_task(first, AgentRun(job.id, first.id, first.role, "w", status=TaskStatus.COMPLETE), [], {})
+            ended = store.get_task_by_id(first.id)
+            store.save_task(replace(ended, status=TaskStatus.QUEUED, generation=ended.generation + 1))
+            receipt = store.request_cancellation(ref, "stop", [task_binding(ended)], follow=True)
+            self.assertEqual(receipt.outcome, "stale_binding")
+
+    def test_a_claim_loses_to_a_change_after_its_precheck(self) -> None:
+        for store, job, _, tasks in self.each_store(1):
+            store.save_task(replace(tasks[0], instruction="new", updated_at="2099-01-01T00:00:00+00:00"))
+            stale = store._build_claimed_task(tasks[0], "w", 60)
+            self.assertFalse(store._atomic_claim(tasks[0].id, tasks[0], stale, worker_id="w"))
+            self.assertEqual(store.claim_task(tasks[0].id, "w", 60).instruction, "new")
 
     def test_a_stop_between_the_two_steps_of_a_claim_is_not_lost(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

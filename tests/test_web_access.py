@@ -256,6 +256,35 @@ class SearchTests(WebTestCase):
         [thread.join(60) for thread in threads]
         return found
 
+    def test_a_refusal_does_not_wait_behind_the_queue(self):
+        """A slow disk (a CI machine with Windows) let 36 searches through before the note was written."""
+        from puppetmaster import fs_permissions
+        write = fs_permissions.write_private_text
+
+        def slow(*args, **kwargs):
+            time.sleep(0.15)
+            write(*args, **kwargs)
+
+        with patch.object(fs_permissions, "write_private_text", slow):
+            self.test_one_refusal_sends_all_fifty_to_wikipedia()
+
+    def test_windows_waits_for_a_reader_of_the_file(self):
+        from puppetmaster import fs_permissions
+        calls, replace = [], os.replace
+
+        def busy(*args):
+            calls.append(args)
+            if len(calls) < 4:
+                raise PermissionError(13, "in use")
+            replace(*args)
+
+        with TemporaryDirectory() as tmp, patch.object(fs_permissions.os, "replace", busy):
+            with self.assertRaises(PermissionError), patch.object(fs_permissions, "_WINDOWS", False):
+                fs_permissions.write_private_text(Path(tmp) / "a", "x", lock=False)
+            with patch.object(fs_permissions, "_WINDOWS", True):
+                fs_permissions.write_private_text(Path(tmp) / "a", "x", lock=False)
+            self.assertEqual((Path(tmp) / "a").read_text(), "x")
+
     def test_one_refusal_sends_all_fifty_to_wikipedia(self):
         """The general site takes 3 searches and then asks for a person."""
         lock, asked = threading.Lock(), []

@@ -39,17 +39,19 @@ def task_binding(task):
                        getattr(task, "lease_id", None), getattr(task, "lease_owner", None))
 
 
-def _moved_forward(given, current):
+def _moved_forward(given, current, *, reset=False):
     """True when *current* is the same attempt as *given*, one or two steps later.
 
-    A task that was queued started, and maybe ended or went back to the queue.
-    A task that ran ended or was released. A later attempt is a successor.
+    A task that waited (no owner) started, and maybe ended. A task that ran
+    ended or was released. A later attempt is a successor: a task that ended
+    and was *reset* waits one generation later, without a lease.
     """
     if given.task_id != current.task_id or given.generation is None or current.generation is None:
         return False
-    if given.lease_id is None:
-        return current.generation in (given.generation, given.generation + 1)
-    return current.generation == given.generation and current.lease_id is None
+    if given.owner is None and current.generation == given.generation + 1:
+        return not reset
+    return (current.generation == given.generation
+            and current.lease_id in (None, given.lease_id) and current.owner in (None, given.owner))
 
 
 def _load(c, kind, ref, key):
@@ -123,8 +125,9 @@ class StoreContracts:
                 raise ValueError("cancellation target belongs to another job")
             if follow:
                 bindings = tuple(
-                    current if _moved_forward(b, current) else b
-                    for b, current in zip(bindings, map(task_binding, tasks)))
+                    task_binding(t) if _moved_forward(
+                        b, task_binding(t), reset=t.lease_id is None and not task_is_terminal(t.status)) else b
+                    for b, t in zip(bindings, tasks))
             if any(b.generation is None or task_binding(t) != b for t, b in zip(tasks, bindings)):
                 outcome = "stale_binding"
             elif is_terminal_job_status(self.get_job(job_ref.job_id).status) or all(

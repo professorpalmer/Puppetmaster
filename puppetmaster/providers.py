@@ -614,12 +614,12 @@ def is_retryable_provider_error(error: ProviderError) -> bool:
 
 
 def provider_retry_backoff_seconds(attempt: int) -> float:
-    """Jittered exponential backoff for a zero-indexed provider retry."""
+    """Between half and all of 1.5 s, 3 s, 6 s... for a zero-indexed provider retry."""
     ceiling = min(
         _PROVIDER_BACKOFF_MAX_SECONDS,
-        _PROVIDER_BACKOFF_BASE_SECONDS * (2 ** min(max(1, attempt + 1), 16)),
+        _PROVIDER_BACKOFF_BASE_SECONDS * (2 ** min(max(0, attempt), 16)),
     )
-    return random.uniform(_PROVIDER_BACKOFF_BASE_SECONDS, ceiling)
+    return random.uniform(ceiling / 2, ceiling)
 
 
 def retry_after_seconds(headers: Any) -> Optional[float]:

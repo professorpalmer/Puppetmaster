@@ -22,9 +22,10 @@ class WebForEachAdapterTests(unittest.TestCase):
     def test_claude_code_gets_a_rule_for_both_web_tools(self) -> None:
         tools = implement_allowed_tools({"allow_web": True}, write_capable=False)
         self.assertEqual(tools, ["Read", "Grep", "Glob", "WebSearch", "WebFetch"])
-        for own in ("Read, WebSearch", ["Read", "WebSearch"]):
-            self.assertEqual(implement_allowed_tools({"allow_web": True, "allowed_tools": own}, write_capable=False),
-                             ["Read", "WebSearch", "WebFetch"])
+        for own, tools in ((["Read", "WebSearch"], ["Read", "WebSearch", "WebFetch"]),
+                           ("Bash(grep 'a,b':*), WebFetch", "Bash(grep 'a,b':*), WebFetch,WebSearch"),
+                           ("", "WebSearch,WebFetch")):
+            self.assertEqual(implement_allowed_tools({"allow_web": True, "allowed_tools": own}, write_capable=False), tools)
         self.assertNotIn("WebSearch", implement_allowed_tools({"allow_web": "false"}, write_capable=False))
 
     def test_codex_searches_the_live_web_read_only_and_with_no_repository(self) -> None:
@@ -43,6 +44,8 @@ class WebForEachAdapterTests(unittest.TestCase):
 
     def test_hermes_gets_its_web_tools_also_with_an_own_list(self) -> None:
         self.assertEqual(_toolsets({"allow_web": True, "toolsets": "file"}, "file,web"), ["file", "web"])
+        for default in ("", None, "file,Web"):  # No list is the full set of Hermes.
+            self.assertEqual(_toolsets({"allow_web": True, "toolsets": default}, "file,web"), default)
         self.assertEqual(_toolsets({"toolsets": "file"}, "file,web"), "file")
 
     def test_an_adapter_with_no_web_is_refused_before_a_start(self) -> None:

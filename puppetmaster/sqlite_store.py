@@ -1316,7 +1316,12 @@ class SQLiteSwarmStore(SwarmStore):
                       AND json_extract(completions.data, '$.run.worker_id')
                           = json_extract(tasks.data, '$.lease_owner')
                 )
-                -- A Stop that came after the precheck of this claim.
+                -- The task did not change after the precheck of this claim.
+                AND status = ?
+                AND json_extract(data, '$.generation') IS ?
+                AND json_extract(data, '$.attempts') IS ?
+                AND json_extract(data, '$.updated_at') IS ?
+                -- A Stop that came after the precheck.
                 AND NOT EXISTS (
                     SELECT 1 FROM cancellation_targets AS stopped
                     WHERE stopped.job_id = tasks.job_id
@@ -1332,6 +1337,10 @@ class SQLiteSwarmStore(SwarmStore):
                     str(TaskStatus.BLOCKED),
                     str(TaskStatus.RUNNING),
                     now,
+                    str(task.status),
+                    task.generation,
+                    task.attempts,
+                    task.updated_at,
                     immutable_digest(task_binding(task)),
                 ),
             )

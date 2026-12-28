@@ -620,8 +620,10 @@ def implement_allowed_tools(payload: dict, *, write_capable: bool) -> object:
     if not wants_web(payload):
         return allowed
     # A headless run has nobody to approve a tool that has no rule.
-    names = allowed.split(",") if isinstance(allowed, str) else [str(name) for name in allowed]
-    return list(dict.fromkeys([*(name.strip() for name in names if name.strip()), *WEB_TOOLS]))
+    if isinstance(allowed, str):
+        # A rule can have commas inside its parentheses, so the text stays whole.
+        return ",".join([allowed] * bool(allowed.strip()) + [name for name in WEB_TOOLS if name not in allowed])
+    return list(dict.fromkeys([*map(str, allowed), *WEB_TOOLS]))
 
 
 def read_only_disallowed_tools(payload: dict, *, write_capable: bool) -> object:

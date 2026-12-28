@@ -18,6 +18,7 @@ from puppetmaster.redaction import redact_secrets
 from puppetmaster.usage import token_usage
 
 from ._base import (
+    is_on,
     wants_web,
     CliInvocation,
     CliWorkerAdapter,
@@ -356,7 +357,8 @@ def _toolsets(payload: dict, default: str) -> object:
     if not wants_web(payload):
         return toolsets
     names = [name.strip() for name in tool_list(toolsets or []).split(",") if name.strip()]
-    return names if "web" in names else [*names, "web"]
+    # No list means the full default set of Hermes, which has the web.
+    return toolsets if not names or "web" in map(str.lower, names) else [*names, "web"]
 
 
 class HermesAdapter(CliWorkerAdapter):
@@ -451,7 +453,7 @@ class HermesAdapter(CliWorkerAdapter):
             provider=task.payload.get("provider"),
             max_turns=task.payload.get("max_turns"),
             toolsets=_toolsets(task.payload, DEFAULT_HERMES_IMPLEMENT_TOOLSETS),
-            yolo=bool(task.payload.get("yolo", True)),
+            yolo=is_on(task.payload.get("yolo", True)),
             source=str(task.payload.get("source", "tool")),
             quiet=bool(task.payload.get("quiet", True)),
             cli=bool(task.payload.get("cli", True)),
@@ -805,7 +807,7 @@ class HermesAdapter(CliWorkerAdapter):
                     result_text = retry_completed.stdout.strip()
                     parsed_artifacts = retry_parsed
                     has_structured = True
-                    process_failed = retry_completed.returncode != 0
+                    process_failed = False  # As in the first pass: findings win over the exit code.
                     degraded = False
                     retry_recovered = True
         stdout_capture = capture_subprocess_stdout(

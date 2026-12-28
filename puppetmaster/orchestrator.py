@@ -1888,24 +1888,13 @@ class Orchestrator:
                 apply_swarm_reasoning(payload, payload, adapter=spec.adapter)
             # Optional acceptance_criteria: structured field wins; else parse an
             # explicit "Acceptance criteria:" block. Instruction text is unchanged.
-            if not payload.get("acceptance_criteria"):
-                try:
-                    from puppetmaster.acceptance_criteria import (
-                        normalize_acceptance_criteria,
-                        parse_acceptance_criteria_block,
-                    )
+            from puppetmaster.acceptance_criteria import normalize_acceptance_criteria, parse_acceptance_criteria_block
 
-                    structured = normalize_acceptance_criteria(
-                        payload.get("acceptance_criteria")
-                    )
-                    if not structured:
-                        structured = parse_acceptance_criteria_block(
-                            spec.instruction or ""
-                        )
-                    if structured:
-                        payload["acceptance_criteria"] = structured
-                except Exception:
-                    pass
+            if not normalize_acceptance_criteria(payload.get("acceptance_criteria")):
+                # A list of blank lines is no list: it must not hide the block.
+                criteria = parse_acceptance_criteria_block(spec.instruction or "")
+                if criteria:
+                    payload["acceptance_criteria"] = criteria
             from puppetmaster.worker_resume import claim_resumed_session, resolve_worker_resume
 
             resume = resolve_worker_resume(self.store, payload, spec.adapter)

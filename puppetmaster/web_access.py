@@ -534,12 +534,15 @@ def _parse_results(text: str) -> list[dict]:
     return [row for row in clean if row["url"].lower().startswith(("http://", "https://"))][:SEARCH_RESULTS]
 
 
-_MARKUP = re.compile(r"</?(?:b|i|em|strong|mark|span|code|br|p)(?:\s[^<>]*)?/?>")
+_BREAK = re.compile(r"</?(?:(?i:br)|p)(?:\s[^<>]*)?/?>")
+_MARKUP = re.compile(r"</?(?:b|i|(?i:em|strong|mark|span|code))(?:\s[^<>]*)?/?>")
+_CAPITAL_MARKUP = re.compile(r"<([BI])>(.*?)</\1>", re.DOTALL)
 
 
 def _plain(value) -> str:
     """The text of a JSON field without the marks of a search engine; ``List<String>`` stays."""
-    return html.unescape(_MARKUP.sub("", str(value or "")))
+    text = _MARKUP.sub("", _BREAK.sub(" ", str(value or "")))
+    return html.unescape(_CAPITAL_MARKUP.sub(r"\2", text))
 
 
 def _dict(value) -> dict:
@@ -562,6 +565,8 @@ def _with_query(template: str, query: str) -> str:
 
 _QUEUE_FILE = "web-search-queue.json"
 _queue_lock = threading.Lock()
+# Set while a refusal waits for the queue: many searches can stand before it.
+_refused_now = threading.Event()
 
 
 @contextlib.contextmanager
@@ -611,21 +616,27 @@ def _site_turn() -> bool:
         # The search of another worker can be refused in the meantime.
         sleep_or_cancel(min(1.0, left))
         left -= 1.0
-        if _queue_state(path)["paused_until"] > time.time():
+        if _refused_now.is_set() or _queue_state(path)["paused_until"] > time.time():
             return False
-    return True
+    return not _refused_now.is_set()
 
 
 def _site_answered(refused: bool) -> None:
     """Note the answer of the default site for all workers of this machine."""
-    with _queue() as state:
-        now = time.time()
-        if not refused:
-            state["refusals"] = 0.0
-        elif state["paused_until"] <= now:
-            # Searches that were refused together count once.
-            pause = min(SITE_PAUSE_MAX_SECONDS, SITE_PAUSE_SECONDS * 2 ** min(state["refusals"], 8))
-            state.update(refusals=state["refusals"] + 1, paused_until=now + pause, next_at=0.0)
+    if refused:
+        _refused_now.set()
+    try:
+        with _queue() as state:
+            now = time.time()
+            if not refused:
+                state["refusals"] = 0.0
+            elif state["paused_until"] <= now:
+                # Searches that were refused together count once.
+                pause = min(SITE_PAUSE_MAX_SECONDS, SITE_PAUSE_SECONDS * 2 ** min(state["refusals"], 8))
+                state.update(refusals=state["refusals"] + 1, paused_until=now + pause, next_at=0.0)
+    finally:
+        if refused:
+            _refused_now.clear()
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):

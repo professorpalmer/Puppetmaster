@@ -2163,7 +2163,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         denylist still guards every invocation, and ``allow_terminal=false``
         turns it off entirely for locked-down runs.
         """
-        return is_on(task.payload.get("allow_terminal", True))
+        return task.payload.get("allow_terminal") is None or is_on(task.payload["allow_terminal"])
 
     def _analyze_terminal_enabled(self, task: Task) -> bool:
         """Whether analyze-mode workers get read-only ``git`` via ``run_terminal``.
@@ -2171,7 +2171,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         On by default so verification against ``origin/*`` works when the live
         checkout trails upstream. ``allow_terminal=false`` still kills it.
         """
-        return is_on(task.payload.get("allow_terminal", True))
+        return task.payload.get("allow_terminal") is None or is_on(task.payload["allow_terminal"])
 
     def _browser_enabled(self, task: Task) -> bool:
         """Whether this worker gets the CDP browser toolset (navigate/snapshot/
@@ -2409,7 +2409,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         text = self._read_text_cached(path)
         lines = text.splitlines()
         start = max(1, int(args["start_line"])) if args.get("start_line") else 1
-        limit = int(args["limit"]) if args.get("limit") else len(lines)
+        limit = max(1, int(args["limit"])) if args.get("limit") else len(lines)
         chunk = lines[start - 1:start - 1 + limit]
         # Full body returns to the loop; model-facing offload/hard-cap happens
         # in ``_model_facing_tool_result`` (savings-gated spill, not blunt truncate).
@@ -2556,7 +2556,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         path = self._confine(cwd, str(args.get("path", "")))
         old = str(args.get("old_string", ""))
         new = str(args.get("new_string", ""))
-        replace_all = bool(args.get("replace_all", False))
+        replace_all = is_on(args.get("replace_all"))
         text = path.read_text(encoding="utf-8", errors="replace")
         rel = _rel(path, cwd).replace("\\", "/")
         expected_raw = args.get("expected_tag")
@@ -3111,12 +3111,12 @@ def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
     normalized: list[dict] = []
     for item in items:
         if isinstance(item, dict):
-            if not item.get("type") and not isinstance(item.get("payload"), dict):
-                named = next((kind for kind in ("finding", "risk", "decision") if item.get(kind)), "finding")
+            if not item.get("type"):
+                nested = item["payload"] if isinstance(item.get("payload"), dict) else {}
+                named = nested.get("type") or next(
+                    (kind for kind in ("finding", "risk", "decision") if item.get(kind) or nested.get(kind)), "finding")
                 # {"risk": {...}} keeps its form: the reader of the item unwraps it.
                 item = item if isinstance(item.get(named), dict) else {**item, "type": named}
-            elif not item.get("type"):
-                item = {**item, "type": item["payload"].get("type") or "finding"}
             normalized.append(dict(item))
     worker_verdict = args.get("worker_verdict")
     if isinstance(worker_verdict, dict):

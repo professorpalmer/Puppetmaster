@@ -1670,6 +1670,7 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
     * ``strict_capability`` — fail closed when no eligible model clears need
     """
     from puppetmaster.adapters import wants_web
+    from puppetmaster.platform_lock import canonicalize_adapter
 
     payload = getattr(spec, "payload", {}) or {}
     instruction = instruction_override or getattr(spec, "instruction", "") or ""
@@ -1680,7 +1681,7 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
     # frozenset('openai') == {'o','p','e','n','a','i'}.
     allowed = payload.get("allowed_adapters")
     if allowed is not None:
-        allowed_adapters: Optional[frozenset[str]] = frozenset(_coerce_str_list(allowed))
+        allowed_adapters: Optional[frozenset[str]] = frozenset(map(canonicalize_adapter, _coerce_str_list(allowed)))
     else:
         from puppetmaster.platform_lock import active_allowlist
 

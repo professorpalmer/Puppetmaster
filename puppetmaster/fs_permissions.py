@@ -10,11 +10,13 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+import time
 from pathlib import Path
 
 from puppetmaster.interprocess_lock import InterProcessFileLock
 
 _DIR_MODE = 0o700
+_WINDOWS = os.name == "nt"
 _FILE_MODE = 0o600
 
 
@@ -59,6 +61,18 @@ def open_private(path: Path, flags: int) -> int:
     return os.open(path, flags)
 
 
+def _replace(temp: Path, path: Path) -> None:
+    """``os.replace``; Windows refuses it while another process or thread reads ``path``."""
+    for left in range(40, -1, -1):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            if not _WINDOWS or not left:
+                raise
+            time.sleep(0.025)
+
+
 def write_private_text(
     path: Path,
     content: str,
@@ -97,7 +111,7 @@ def write_private_text(
         os.close(fd)
         fd = -1
         chmod_private_file(temp)
-        os.replace(temp, path)
+        _replace(temp, path)
         chmod_private_file(path)
     finally:
         if fd >= 0:
