@@ -405,8 +405,9 @@ _EASY_SIGNAL_PATTERNS = [
 
 # Vision signals. When ANY of these match the instruction, the router
 # (1) bumps the capability score (vision tasks are harder), and (2)
-# adds ``vision`` as a required tag automatically — so the picked
-# model must declare vision support in its tags. ``detailed-vision``
+# asks for a model with the tag ``vision``. The words are only a guess
+# ("take a screenshot of the page" is work for any model), so a task
+# with no such model gets the best other one. ``detailed-vision``
 # tasks (screenshots, diagrams, OCR) get an extra bump on top.
 _VISION_SIGNAL_PATTERNS = [
     (re.compile(r"\bimage\b"), 8),
@@ -671,6 +672,16 @@ VALID_POLICIES = {
 }
 
 
+def _guessed_tags(task: TaskSignals) -> set:
+    """The vision tags that the words of the instruction ask for, less those of the caller."""
+    tags = set()
+    if has_vision_signal(task.instruction):
+        tags.add("vision")
+    if has_detailed_vision_signal(task.instruction):
+        tags.add("detailed-vision")
+    return tags - set(task.required_tags)
+
+
 def _route_task_once(
     task: TaskSignals,
     registry: Iterable[ModelSpec],
@@ -680,6 +691,7 @@ def _route_task_once(
     generation_presence: Optional[Iterable[ModelSpec]] = None,
     community_observations: Optional[Iterable] = None,
     role_preferences: Optional[Mapping[str, RolePreference]] = None,
+    guess_tags: bool = True,
 ) -> RoutingDecision:
     """Pick a model for ``task`` from ``registry`` using ``policy``.
 
@@ -715,14 +727,11 @@ def _route_task_once(
     tokens_out = estimate_tokens_out(task)
     need = classify_capability_needed(task)
 
-    # Auto-add vision tags when the instruction needs vision. The user
-    # can still pin explicit tags via TaskSignals.required_tags; we
-    # union with the auto-detected ones so explicit choices stay in.
+    # Vision tags come from the words of the instruction. They join the hard
+    # tags of the caller (TaskSignals.required_tags).
     effective_required_tags = set(task.required_tags)
-    if has_vision_signal(task.instruction):
-        effective_required_tags.add("vision")
-    if has_detailed_vision_signal(task.instruction):
-        effective_required_tags.add("detailed-vision")
+    if guess_tags:
+        effective_required_tags |= _guessed_tags(task)
 
     rejected: list[tuple[ModelSpec, str]] = []
 
@@ -1440,15 +1449,28 @@ def route_task(
         task.billing_payload, model, registry=authority,
         previous_adapter=task.billing_adapter,
     )["billing"]) for model in original_models)
-    production = _route_task_once(
-        task,
-        models,
-        policy=policy,
-        local_receipts=local_receipts,
-        generation_presence=generation_presence,
-        community_observations=community_observations,
-        role_preferences=role_preferences,
-    )
+
+    def route(with_policy: Optional[str]) -> RoutingDecision:
+        def once(guess_tags: bool) -> RoutingDecision:
+            return _route_task_once(
+                task,
+                models,
+                policy=with_policy,
+                local_receipts=local_receipts,
+                generation_presence=generation_presence,
+                community_observations=community_observations,
+                role_preferences=role_preferences,
+                guess_tags=guess_tags,
+            )
+
+        try:
+            return once(True)
+        except NoEligibleModelError:
+            if not _guessed_tags(task):
+                raise
+        return once(False)
+
+    production = route(policy)
     production = replace(production, registry_billing=next(
         model.billing for model in authority if model.id == production.model.id
     ))
@@ -1458,15 +1480,7 @@ def route_task(
         raise ValueError(
             f"unknown shadow_policy {shadow_policy!r}; expected one of {VALID_POLICIES}"
         )
-    counterfactual = _route_task_once(
-        task,
-        models,
-        policy=shadow_policy,
-        local_receipts=local_receipts,
-        generation_presence=generation_presence,
-        community_observations=community_observations,
-        role_preferences=role_preferences,
-    )
+    counterfactual = route(shadow_policy)
     from puppetmaster.shadow_routing import shadow_evidence
 
     return replace(
