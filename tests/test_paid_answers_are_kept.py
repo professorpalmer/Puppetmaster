@@ -109,6 +109,17 @@ class PaidAnswerTests(unittest.TestCase):
                     post(module)("https://x.example", headers={}, body={}, timeout=1)
                 self.assertEqual(bad.exception.reason, reason)
 
+    def test_openai_names_a_slow_connect_a_timeout(self):
+        from puppetmaster.adapters.openai import OpenAIAdapter
+
+        for error, failure in ((urllib.error.URLError(socket.timeout("timed out")), "timeout"),
+                               (socket.timeout("timed out"), "timeout"),
+                               (urllib.error.URLError("refused"), "network_error")):
+            task = Task("j", "r", "look", payload={"openai_api_key": "sk-test", "disable_codegraph": True})
+            with self.subTest(error=error), patch("urllib.request.urlopen", side_effect=error):
+                receipt = OpenAIAdapter().run(task, "goal", "w")[0].payload
+            self.assertEqual((receipt["result"], receipt["failure"]), ("failed", failure))
+
     def test_openai_answers_without_text(self):
         from puppetmaster.adapters.openai import OpenAIAdapter
 

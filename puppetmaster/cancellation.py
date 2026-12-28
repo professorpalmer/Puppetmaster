@@ -6,6 +6,7 @@ A cooperative stop never proves that a remote provider or domain effect stopped.
 """
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -25,12 +26,20 @@ def cancellation_scope(store, task):
     with _lock:
         _active[key] = _active.get(key, 0) + 1
     token = _context.set((store, ref, binding))
+    stopped = False
     try:
         yield
+    except JobCancelled:
+        stopped = True
+        raise
     finally:
         try:
-            if store.cancellation_pending(ref, binding):
-                store.observe_cancellation(ref, binding, cleanup="unknown")
+            _observe_stop(store, ref, binding)
+        except sqlite3.OperationalError:
+            # A store that stays busy must not turn a Stop into another error:
+            # the worker writes its stop receipt for a ``JobCancelled`` only.
+            if not stopped:
+                raise
         finally:
             _context.reset(token)
             with _lock:
@@ -38,6 +47,19 @@ def cancellation_scope(store, task):
                 if not _active[key]:
                     del _active[key]
                     _scoped_cancelled.discard(key)
+
+
+def _observe_stop(store, ref, binding) -> None:
+    """Record that the local work of a stopped task ended; a busy store gets three tries."""
+    for left in (2, 1, 0):
+        try:
+            if store.cancellation_pending(ref, binding):
+                store.observe_cancellation(ref, binding, cleanup="unknown")
+            return
+        except sqlite3.OperationalError:
+            if not left:
+                raise
+            time.sleep(0.2)
 
 
 _lock = threading.Lock()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 
 _HERMETIC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -153,6 +154,24 @@ class StopTests(unittest.TestCase):
         self.assertEqual((receipt["tokens_in"], receipt["tokens_out"]), (200, 14), "the two calls that ended")
         self.assertEqual((receipt["usage_known"], receipt["usage_unknown_reason"]), (False, "last_call_stopped"))
         self.assertEqual(self.store.get_cancellation_receipt(self.store.job_ref(job.id), "stop").outcome, "observed_stop")
+
+    def test_a_busy_store_does_not_lose_the_stop_receipt(self):
+        real = SQLiteSwarmStore.observe_cancellation
+        for busy, outcome in ((1, "observed_stop"), (99, "requested")):
+            calls = []
+
+            def observe(store, ref, binding, **more):
+                calls.append(binding)
+                if len(calls) <= busy:
+                    raise sqlite3.OperationalError("database is locked")
+                return real(store, ref, binding, **more)
+
+            with self.subTest(busy=busy), patch.object(SQLiteSwarmStore, "observe_cancellation", observe):
+                self.server.silent = 0
+                job, _took = self.run_and_stop(1)
+                found, others = self.receipts(job)
+                self.assertEqual((len(found), others), (1, []))
+                self.assertEqual(self.store.get_cancellation_receipt(self.store.job_ref(job.id), "stop").outcome, outcome)
 
     def test_a_reply_that_stops_after_its_head_and_a_cut(self):
         self.server.head = True

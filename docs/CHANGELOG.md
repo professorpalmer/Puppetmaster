@@ -21,7 +21,7 @@
 - When the output cap cuts a long report of an agentic worker, the first part stays, and the model sees it when it goes on. Before, only the last part was kept.
 - Bedrock workers wait as long as the `Retry-After` of a 429 says. A key that the provider rejected is not tried again in the same call.
 - The `openai` adapter reports an empty answer as `degraded`, not as `passed`.
-- `request_cancellation` and `cut_task` do not fail on Windows while many workers write to the store. A caller that stops a busy job can use `store.session_job_ref(job_id)` in place of `job_ref`.
+- `request_cancellation` and `cut_task` do not fail on Windows while many workers write to the store. A stopped worker writes its receipt also when the store is busy. A caller that stops a busy job can use `store.session_job_ref(job_id)` in place of `job_ref`.
 - A refused, dropped or cut connection to a provider counts as a network error, so the retry and the next model take over. Before, some of them ended the worker.
 - With `allow_api_billing: false`, auto-routing uses a model of the plan also when only a paid model has the tag `tools`. Before, it found no model.
 

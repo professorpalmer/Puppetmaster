@@ -3,7 +3,6 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import socket
 import urllib.error
 import urllib.request
 from typing import Any
@@ -18,6 +17,7 @@ from puppetmaster.openai_security import (
     DEFAULT_OPENAI_BASE_URL,
     validate_openai_base_url_for_task,
 )
+from puppetmaster.providers import TIMEOUTS
 from puppetmaster.redaction import redact_secrets
 
 from ._base import verification_artifact
@@ -219,26 +219,10 @@ class OpenAIAdapter:
                     },
                 )
             ]
-        except (socket.timeout, TimeoutError):
-            return [
-                verification_artifact(
-                    task=task,
-                    worker_id=worker_id,
-                    adapter="openai",
-                    check=task.instruction,
-                    result="failed",
-                    confidence=0.55,
-                    evidence=evidence_base + ["timeout"],
-                    payload={
-                        "returncode": None,
-                        "model": model,
-                        "attempt_id": current_attempt(task),
-                        "failure": "timeout",
-                        "stderr": f"OpenAI request exceeded {timeout_seconds}s",
-                    },
-                )
-            ]
         except (OSError, http.client.HTTPException) as exc:
+            # A time limit of the connect comes inside a URLError.
+            slow = isinstance(exc, TIMEOUTS) or isinstance(getattr(exc, "reason", None), TIMEOUTS)
+            failure = "timeout" if slow else "network_error"
             return [
                 verification_artifact(
                     task=task,
@@ -247,13 +231,13 @@ class OpenAIAdapter:
                     check=task.instruction,
                     result="failed",
                     confidence=0.55,
-                    evidence=evidence_base + ["network_error"],
+                    evidence=evidence_base + [failure],
                     payload={
                         "returncode": None,
                         "model": model,
                         "attempt_id": current_attempt(task),
-                        "failure": "network_error",
-                        "stderr": str(exc),
+                        "failure": failure,
+                        "stderr": f"OpenAI request exceeded {timeout_seconds}s" if slow else str(exc),
                     },
                 )
             ]
