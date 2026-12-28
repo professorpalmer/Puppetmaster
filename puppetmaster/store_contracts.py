@@ -159,6 +159,14 @@ class StoreContracts:
                 (job_ref.job_id, binding.task_id, immutable_digest(binding))).fetchone()
         return bool(row)
 
+    def cancellations_pending(self, job_ref, bindings) -> set:
+        """The ones of ``bindings`` that a Stop asks to end. One read for the job."""
+        with connection(self) as c:
+            self.validate_job_ref(job_ref, connection=c, strict=True)
+            asked = {row[0] for row in c.execute(
+                "SELECT DISTINCT binding_digest FROM cancellation_targets WHERE job_id=?", (job_ref.job_id,))}
+        return {binding for binding in bindings if immutable_digest(binding) in asked} if asked else set()
+
     def observe_cancellation(self, job_ref, binding, *, cleanup="unknown"):
         """Called after local execution stops; says nothing about remote effects."""
         self.validate_job_ref(job_ref, strict=True)

@@ -925,6 +925,18 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 on_stop=_on_stop, on_submit=_on_submit, on_plan=_on_plan,
                 worker_id=worker_id, provider=provider, model=model,
             )
+        except JobCancelled as exc:
+            self._referenced_paths.pop(task.id, None)
+            after = facade("git_snapshot")(
+                cwd, base_tree=str(before.get("tree") or "") or None, base_manifest=before.get("manifest"),
+            )
+            if _should_emit_patch_artifact(before, after):
+                exc.artifacts.append(make_patch_artifact(
+                    task, worker_id, before, after, adapter="agentic",
+                    status="failed", change="Agentic worker modified files before it was stopped.",
+                    sidecar_name="agentic_implement",
+                ))
+            raise
         except ProviderError as exc:
             self._referenced_paths.pop(task.id, None)
             after = facade("git_snapshot")(
@@ -1204,10 +1216,16 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     )
                     with invocation(adapter="agentic", model=model, billing=billing,
                                     source=f"provider:{provider_slug}") as capture:
-                        if on_delta is not None:
-                            turn = provider_chat_streaming(on_delta=on_delta, **kwargs)
-                        else:
-                            turn = provider_chat(**kwargs)
+                        try:
+                            if on_delta is not None:
+                                turn = provider_chat_streaming(on_delta=on_delta, **kwargs)
+                            else:
+                                turn = provider_chat(**kwargs)
+                        except Exception:
+                            # A Stop closes the connection of the call. That is
+                            # no fault of the provider.
+                            check_cancellation()
+                            raise
                         capture.observe(
                             turn.accounting_usage if turn.accounting_usage is not None else turn.usage,
                             source=f"provider:{provider_slug}",
@@ -1381,8 +1399,10 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     raise JobCancelled(job_id)
                 _inner_delta(kind, text)
 
+        call_cut = False
         for turns in range(1, max_turns + 1):
             if job_id and is_cancelled(job_id):
+                turns -= 1  # This turn made no call.
                 stop_reason = "cancelled"
                 break
             try:
@@ -1453,7 +1473,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     rate_limit_wait=rate_limit_wait, can_fail_over=can_fail_over,
                 )
             except JobCancelled:
-                stop_reason = "cancelled"
+                stop_reason, call_cut = "cancelled", True
                 break
             selected_usage = selected_token_usage(
                 turn.accounting_usage if turn.accounting_usage is not None else turn.usage, selected_usage)
@@ -1470,6 +1490,13 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 c["name"] if c["name"] in known_names else "unknown"
                 for c in turn.tool_calls
             ])[-_RECENT_TOOL_NAMES_LIMIT:]
+            # The Stop came during the call. An answer that submits the result
+            # is paid work, so that one still counts.
+            if job_id and is_cancelled(job_id) and not any(
+                c["name"] in _SUBMIT_TOOLS for c in turn.tool_calls
+            ):
+                stop_reason = "cancelled"
+                break
 
             if not turn.tool_calls:
                 if progress_governor_fired and not mutated:
@@ -1631,6 +1658,8 @@ class AgenticAdapter(FullEditWorkerAdapter):
                         break
                     regular_calls.append(turn.tool_calls[idx])
                     idx += 1
+                if job_id and is_cancelled(job_id):
+                    break  # The next turn ends the worker.
                 segments = plan_tool_batch_segments(regular_calls)
                 for segment_kind, segment_calls in segments:
                     if segment_kind == "parallel":
@@ -1719,7 +1748,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                         rate_limit_wait=rate_limit_wait, can_fail_over=can_fail_over,
                     )
                 except JobCancelled:
-                    stop_reason = "cancelled"
+                    stop_reason, call_cut = "cancelled", True
                     break
                 except ProviderError:
                     continue
@@ -1751,7 +1780,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                         stop_reason = "submitted"
                         submit_forced_max_turns = True
                         break
-                if submit_forced_max_turns or stop_reason == "cancelled":
+                if submit_forced_max_turns:
                     break
                 # Model returned prose/tools without submit — stop retrying.
                 break
@@ -1779,6 +1808,21 @@ class AgenticAdapter(FullEditWorkerAdapter):
         # Zero is measured; a subtotal with missing turns is not a total.
         if selected_usage is not None and cost_complete:
             usage_out["real_cost_usd"] = round(usage_total["cost_usd"], 6)
+        if stop_reason == "cancelled":
+            stopped = JobCancelled(job_id)
+            # The calls that ended are measured. A call that the Stop cut can
+            # have a cost that nobody reports, so the sum is then not complete.
+            known = selected_usage is not None and usage_out["tokens_in"] is not None
+            stopped.partial = {
+                "model": model, "provider": provider, "turns": turns, "stop_reason": "cancelled",
+                "last_tool_names": last_tool_names, "total_tool_calls": total_tool_calls,
+                "stdout": (final_text or "")[-_TOOL_OUTPUT_LIMIT:],
+                **(usage_out if known else {}),
+                "usage_known": known and not call_cut,
+            }
+            if known:
+                stopped.partial["usage_unknown_reason"] = "last_call_stopped" if call_cut else None
+            raise stopped
         return final_text, usage_out, turns, mutated, stop_reason, submitted, submitted_criteria
 
     def _loop_targets(

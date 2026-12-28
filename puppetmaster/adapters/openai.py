@@ -7,6 +7,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from puppetmaster import http_pool
+from puppetmaster.cancellation import check_cancellation
 from puppetmaster.codegraph import enrich_prompt_with_codegraph
 from puppetmaster.failure import NOT_AUTHENTICATED, classify_openai_failure
 from puppetmaster.invocation import current_attempt
@@ -176,9 +178,13 @@ class OpenAIAdapter:
 
             with invocation(adapter="openai", model=model, billing="api") as capture:
                 check_external_dispatch()
-                with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+                with http_pool.urlopen(request, timeout=timeout_seconds) as response:
                     status_code = response.getcode()
-                    raw_body = response.read().decode("utf-8", errors="replace")
+                    try:
+                        raw_body = response.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        check_cancellation()  # A Stop closes the connection.
+                        raise
                 try:
                     response_data = json.loads(raw_body)
                 except ValueError:

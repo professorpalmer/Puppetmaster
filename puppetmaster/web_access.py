@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 from typing import Iterator, Optional
 
-from puppetmaster import http_pool
+from puppetmaster import http_pool, stoppable_net
 from puppetmaster.cancellation import check_cancellation, sleep_or_cancel
 
 SEARCH_URL_ENV = "PUPPETMASTER_WEB_SEARCH_URL"
@@ -200,7 +200,7 @@ class _Route:
         failure: Optional[OSError] = None
         for address in self.addresses:
             try:
-                return socket.create_connection((address, port), timeout)
+                return stoppable_net.open_connection((address, port), timeout)
             except OSError as exc:
                 failure = exc
         raise failure or OSError("no address")
@@ -220,6 +220,7 @@ class _HTTPSConnection(http.client.HTTPSConnection):
         raw = self.route.dial(self.port, self.timeout)
         try:
             self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+            stoppable_net.watch(self.sock)
         except BaseException:
             raw.close()
             raise
@@ -536,15 +537,19 @@ def _parse_results(text: str) -> list[dict]:
 
 _BREAK = re.compile(r"</?(?:(?i:br)|p)(?:\s[^<>]*)?/?>")
 _MARKUP = re.compile(r"</?(?:b|i|(?i:em|strong|mark|span|code))(?:\s[^<>]*)?/?>")
-_CLOSED = re.compile(r"</([BIP])>")
+# The innermost pair of capital marks. A lone <B> can be a type name, as in List<B>.
+_CAPITAL_PAIR = re.compile(r"<([BIP])(?:\s[^<>]*)?>((?:(?!<\1[\s>]).)*?)</\1>", re.DOTALL)
+_CLOSED = re.compile(r"</[BIP]>")
 
 
 def _plain(value) -> str:
     """The text of a JSON field without the marks of a search engine; ``List<String>`` stays."""
-    text = _MARKUP.sub("", _BREAK.sub(" ", str(value or "")))
-    for letter in _CLOSED.findall(text):  # A lone <B> can be a type name, as in List<B>.
-        text = re.sub(rf"</?{letter}(?:\s[^<>]*)?>", " " if letter == "P" else "", text)
-    return html.unescape(text)
+    text = _MARKUP.sub("", _BREAK.sub(" ", "" if value is None else str(value)))
+    for _depth in range(8):
+        text, found = _CAPITAL_PAIR.subn(lambda pair: f" {pair[2]} " if pair[1] == "P" else pair[2], text)
+        if not found:
+            break
+    return html.unescape(_CLOSED.sub("", text))
 
 
 def _dict(value) -> dict:

@@ -34,6 +34,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Optional
 
+from puppetmaster import cancellation, stoppable_net
+
 _ORIGINAL_URLOPEN = urllib.request.urlopen
 _IDLE_MAX_S = 45.0
 _IDLE_PER_ORIGIN = 4
@@ -134,6 +136,7 @@ class _PooledResponse(http.client.HTTPResponse):
         if conn is None:
             return
         if finished:
+            stoppable_net.release(conn.sock)
             _checkin(self._pool_key, conn)
         else:
             conn.close()
@@ -157,6 +160,13 @@ def _request_headers(req: urllib.request.Request) -> dict:
     return headers
 
 
+def _plain_urlopen(req: urllib.request.Request, timeout: Optional[float]) -> Any:
+    """urllib with its proxies and redirects; inside a worker, a Stop ends it."""
+    if cancellation.current_scope() is None or not req.full_url.lower().startswith(("http:", "https:")):
+        return _ORIGINAL_URLOPEN(req, timeout=timeout)
+    return stoppable_net.open_url(req, timeout, _context())
+
+
 def urlopen(req: urllib.request.Request, timeout: Optional[float] = None) -> Any:
     """``urllib.request.urlopen`` over reusable connections (see module doc)."""
     if urllib.request.urlopen is not _ORIGINAL_URLOPEN:
@@ -165,7 +175,7 @@ def urlopen(req: urllib.request.Request, timeout: Optional[float] = None) -> Any
     scheme = parts.scheme.lower()
     host = parts.hostname or ""
     if scheme not in ("http", "https") or not host or _proxied(scheme, host):
-        return _ORIGINAL_URLOPEN(req, timeout=timeout)
+        return _plain_urlopen(req, timeout)
     port = parts.port or (443 if scheme == "https" else 80)
     key = (scheme, host, port)
     path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
@@ -173,12 +183,13 @@ def urlopen(req: urllib.request.Request, timeout: Optional[float] = None) -> Any
     conn = _checkout(key)
     if conn is not None:
         conn.sock.settimeout(timeout)
+        stoppable_net.watch(conn.sock)
         reused = True
     else:
         if scheme == "https":
-            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=_context())
+            conn = stoppable_net.StoppableHTTPSConnection(host, port, timeout=timeout, context=_context())
         else:
-            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn = stoppable_net.StoppableHTTPConnection(host, port, timeout=timeout)
         reused = False
     conn.response_class = _PooledResponse
     try:
@@ -196,7 +207,7 @@ def urlopen(req: urllib.request.Request, timeout: Optional[float] = None) -> Any
     if 300 <= resp.status < 400:
         resp.read()
         resp.close()
-        return _ORIGINAL_URLOPEN(req, timeout=timeout)
+        return _plain_urlopen(req, timeout)
     if resp.status >= 400:
         body = resp.read()
         resp.close()

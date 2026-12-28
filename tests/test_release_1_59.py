@@ -184,6 +184,7 @@ class PathTokenTests(unittest.TestCase):
             ("FOO='a b.txt' run --out='c d.txt' --log=e.txt", ["a b.txt", "c d.txt", "e.txt"]),
             ("echo 'open a.py b", ["a.py"]),
             ("cat 'a b.txt'>out.txt '[id]/page.tsx' [c.py]", ["a b.txt", "out.txt", "[id]/page.tsx", "c.py"]),
+            ("(cat a.py) '[id]/[slug]' (app)/page.tsx {b.py,", ["a.py", "[id]/[slug]", "(app)/page.tsx", "b.py"]),
         ):
             with self.subTest(command=command):
                 self.assertEqual(path_tokens(command), tokens)

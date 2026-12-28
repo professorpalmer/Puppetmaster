@@ -60,6 +60,8 @@ class JobCancelled(Exception):
         # log, elapsed seconds and the single observed session id. The stream
         # layer fills it so the stop receipt keeps the attempt's linkage.
         self.partial: dict = {}
+        # Results that the worker had before the stop. The runtime saves them.
+        self.artifacts: list = []
 
 
 def request_cancel(job_id: str) -> None:
@@ -98,6 +100,47 @@ def clear_cancel(job_id: str) -> None:
         jid = (job_id or "").strip()
         _cancelled.discard(jid)
         _scoped_cancelled.difference_update([key for key in _scoped_cancelled if key[0].job_id == jid])
+
+
+def current_scope():
+    """``(store, job ref, task binding)`` of the task that this context runs, else None."""
+    return _context.get()
+
+
+def note_stops(waiting) -> list:
+    """The ``(job ref, binding)`` keys of ``waiting`` that a Stop asks to end.
+
+    ``waiting`` is a list of ``(store, job ref, binding)``. One read for each
+    job, for all its workers in this process. A key that this returns counts
+    as cancelled from now on, with no more read of the store.
+    """
+    jobs: dict = {}
+    for store, ref, binding in waiting:
+        jobs.setdefault((id(store.root), ref), (store, []))[1].append(binding)
+    stopped = []
+    for (_root, ref), (store, bindings) in jobs.items():
+        try:
+            asked = store.cancellations_pending(ref, bindings)
+        except Exception:
+            asked = set()  # A busy store: the next look asks again.
+        with _lock:
+            for binding in bindings:
+                key = (ref, binding)
+                if binding in asked and key in _active:
+                    _scoped_cancelled.add(key)
+                if key in _scoped_cancelled:
+                    stopped.append(key)
+    return stopped
+
+
+def check_seen() -> None:
+    """``check_cancellation`` for a Stop that this process already saw; it reads no store."""
+    scoped = _context.get()
+    if scoped is not None:
+        with _lock:
+            seen = (scoped[1], scoped[2]) in _scoped_cancelled
+        if seen:
+            raise JobCancelled(scoped[1].job_id)
 
 
 def scoped_job_dir():

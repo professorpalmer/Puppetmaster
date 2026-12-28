@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
+from puppetmaster import http_pool
 from puppetmaster.invocation import check_external_dispatch
 
 
@@ -590,7 +591,7 @@ def _post_bedrock(
     )
     try:
         check_external_dispatch()
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with http_pool.urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         err_body = ""
@@ -627,7 +628,7 @@ def _get_bedrock(
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
         check_external_dispatch()
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with http_pool.urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         err_body = ""
@@ -1045,7 +1046,7 @@ def _open_bedrock_event_stream(
     )
     try:
         check_external_dispatch()
-        return urllib.request.urlopen(request, timeout=timeout)
+        return http_pool.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:

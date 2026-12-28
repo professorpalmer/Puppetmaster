@@ -545,7 +545,8 @@ class WorkerRuntime:
         """Write the stop receipt: a cancelled turn, never a completed one.
 
         It keeps the cut attempt's dispatch and capture linkage and the one
-        observed session id. Usage is unknown (NULL), with a reason.
+        observed session id. Usage is unknown (NULL), with a reason, unless the
+        worker measured it (``partial``).
         """
         from puppetmaster.adapters import verification_artifact
 
@@ -553,6 +554,11 @@ class WorkerRuntime:
         evidence = ["cancellation:stopped"]
         if partial.get("dispatch_receipt"):
             evidence.append(f"dispatch:{partial['dispatch_receipt']}")
+        for artifact in getattr(exc, "artifacts", None) or []:
+            try:
+                self.store.save_artifact(artifact)
+            except Exception:
+                pass
         try:
             self.store.save_artifact(verification_artifact(
                 task=task,

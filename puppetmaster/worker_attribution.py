@@ -73,12 +73,37 @@ def path_tokens(command: object) -> list[str]:
     return found + _plain_tokens(text[start:])
 
 
+_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+
+
 def _bare(word: str) -> str:
-    """The word without shell punctuation around it; the brackets of ``[id]/page.tsx`` stay."""
-    bare = word.strip(_TOKEN_EDGES.replace("[", "").replace("]", ""))
-    if re.search(r"\[[^][]+\]", bare) and not (bare.startswith("[") and bare.endswith("]")):
-        return bare
-    return word.strip(_TOKEN_EDGES)
+    """The word without shell punctuation around it; ``[id]/[slug]`` and ``(app)/page.tsx`` stay."""
+    if len(word) > 4096:  # longer than a path can be
+        return word.strip(_TOKEN_EDGES)
+    edges = _TOKEN_EDGES.translate({ord(mark): None for mark in "()[]{}"})
+    while True:
+        word = word.strip(edges)
+        if word[:1] in _BRACKETS:
+            opener, closer, depth = word[0], _BRACKETS[word[0]], 0
+            for end, mark in enumerate(word):
+                depth += (mark == opener) - (mark == closer)
+                if not depth:
+                    break
+            if depth:  # never closed
+                word = word[1:]
+                continue
+            if end == len(word) - 1:  # around the whole word
+                word = word[1:-1]
+                continue
+        elif word[:1] in _BRACKETS.values():
+            word = word[1:]
+            continue
+        if word[-1:] in _BRACKETS or any(
+            word.endswith(closer) and word.count(closer) > word.count(opener) for opener, closer in _BRACKETS.items()
+        ):
+            word = word[:-1]
+            continue
+        return word
 
 
 def _plain_tokens(text: str) -> list[str]:

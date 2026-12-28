@@ -16,6 +16,8 @@
 - A key pool in which one key has a rate limit and the last key is rejected waits for the first key. Before, the worker failed. A task with `failover_models` goes to the next model at the first 429, and a 429 that means "no credit left" fails at once.
 - A second thread that reads a file store during its first start no longer gets "no such table: projection_meta".
 - An agentic worker that edits a file with Windows line ends keeps them. Before, one edit changed each line of the file. A file that is not UTF-8 is refused; before, its other characters were damaged.
+- A Stop ends an agentic worker that waits for a model. One thread of the process looks once a second, with one read for each job, and closes the connections of the stopped workers. Before, a silent provider could hold a Stop until the timeout of the call. The lookup of a host name is the one part that cannot be cut.
+- A stopped agentic worker counts as stopped, as a stopped CLI worker does. It has one receipt (`check: cancellation`) with the tokens of the calls that ended, and an editor keeps its patch. `usage_unknown_reason: last_call_stopped` says that the cost of the cut call is not known. Before, the task was `complete`, with a RISK about missing findings.
 - With `allow_api_billing: false`, auto-routing uses a model of the plan also when only a paid model has the tag `tools`. Before, it found no model.
 
 ## v1.58.0 — 2026-12-27
