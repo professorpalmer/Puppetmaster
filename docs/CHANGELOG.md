@@ -22,6 +22,7 @@
 - Bedrock workers wait as long as the `Retry-After` of a 429 says. A key that the provider rejected is not tried again in the same call.
 - The `openai` adapter reports an empty answer as `degraded`, not as `passed`.
 - `cut_task` does not fail on Windows while a worker writes to the store. A caller that stops a busy job can use `store.session_job_ref(job_id)` in place of `job_ref`.
+- A refused, dropped or cut connection to a provider counts as a network error, so the retry and the next model take over. Before, some of them ended the worker.
 - With `allow_api_billing: false`, auto-routing uses a model of the plan also when only a paid model has the tag `tools`. Before, it found no model.
 
 ## v1.58.0 — 2026-12-27

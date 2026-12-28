@@ -13,6 +13,7 @@ import copy
 import datetime as _dt
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import socket
@@ -608,8 +609,8 @@ def _post_bedrock(
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(str(exc), reason="network_error") from exc
+    except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -646,8 +647,8 @@ def _get_bedrock(
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(str(exc), reason="network_error") from exc
+    except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -1064,8 +1065,8 @@ def _open_bedrock_event_stream(
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(str(exc), reason="network_error") from exc
+    except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
 
 
 def _iter_converse_stream_events(byte_source) -> Iterator[dict]:

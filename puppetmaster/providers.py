@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -737,8 +738,8 @@ def _post_json(url: str, *, headers: dict, body: dict, timeout: int) -> dict:
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(str(exc), reason="network_error") from exc
+    except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -1258,13 +1259,22 @@ def _open_stream(url: str, *, headers: dict, body: dict, timeout: int):
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(str(exc), reason="network_error") from exc
+    except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
 
 
 def _iter_sse_data(response) -> "Any":
     """Yield the payload of each ``data:`` SSE line from a streaming response."""
-    for raw in response:
+    lines = iter(response)
+    while True:
+        try:
+            raw = next(lines, None)
+        except (socket.timeout, TimeoutError) as exc:
+            raise ProviderError("request timed out", reason="timeout") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
+        if raw is None:
+            return
         line = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else str(raw).strip()
         if not line or not line.startswith("data:"):
             continue

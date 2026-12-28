@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -189,6 +190,8 @@ class OpenAIAdapter:
                     response_data = json.loads(raw_body)
                 except ValueError:
                     response_data = {}
+                if not isinstance(response_data, dict):
+                    response_data = {}
                 capture.observe(response_data.get("usage"), cost_basis=(
                     "api_equivalent" if capture.billing == "plan"
                     else capture.billing or "unknown"), final=True)
@@ -235,7 +238,7 @@ class OpenAIAdapter:
                     },
                 )
             ]
-        except urllib.error.URLError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             return [
                 verification_artifact(
                     task=task,
@@ -257,6 +260,8 @@ class OpenAIAdapter:
 
         try:
             data = json.loads(raw_body)
+            if not isinstance(data, dict):
+                raise ValueError("the answer is no JSON object")
         except json.JSONDecodeError:
             return [
                 verification_artifact(

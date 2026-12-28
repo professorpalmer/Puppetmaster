@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import io
+import socket
 import tempfile
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
-from puppetmaster import bedrock
+from puppetmaster import bedrock, providers
 from puppetmaster.adapters import agentic
 from puppetmaster.models import Task
 from puppetmaster.provider_waits import _is_spent_quota
@@ -61,6 +63,36 @@ class PaidAnswerTests(unittest.TestCase):
             with patch("urllib.request.urlopen", side_effect=error), self.assertRaises(ProviderError) as refused:
                 call()
             self.assertEqual(refused.exception.retry_after, 7)
+
+    def test_a_lost_connection_is_a_provider_error(self):
+        """So the retry and the next model can take over."""
+        def reads(_response):
+            yield b"data: {}\n"
+            raise ConnectionResetError("reset")
+
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+
+            def drop():
+                for _call in range(3):
+                    listener.accept()[0].close()
+
+            threading.Thread(target=drop, daemon=True).start()
+            dropped = [url, url, url]
+            calls = [lambda u: providers._post_json(u, headers={}, body={}, timeout=5),
+                     lambda u: providers._open_stream(u, headers={}, body={}, timeout=5),
+                     lambda u: bedrock._post_bedrock(u, headers={}, body={}, timeout=5)]
+            for call, address in zip(calls, dropped):
+                with self.assertRaises(ProviderError) as lost:
+                    call(address)
+                self.assertEqual(lost.exception.reason, "network_error")
+        for call in calls:
+            with self.assertRaises(ProviderError) as refused:
+                call(url)  # nobody listens now
+            self.assertEqual(refused.exception.reason, "network_error")
+        with self.assertRaises(ProviderError) as lost:
+            list(providers._iter_sse_data(reads(None)))
+        self.assertEqual(lost.exception.reason, "network_error")
 
     def test_a_limit_for_a_short_time_is_no_spent_quota(self):
         for text, spent in (("quota: 5 per 1.5 seconds", False), ("quota: 5 per 60s", False),

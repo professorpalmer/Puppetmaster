@@ -2257,6 +2257,14 @@ class SwarmStore(StoreContracts):
                 }
                 self.save_task(replace(task, payload={**task.payload, "failure_cut": marker}))
             receipt = self.request_cancellation(self.session_job_ref(job_id), rid, [binding])
+            if receipt.outcome == "conflict" and marker is not existing:
+                # Another cut used this request id. The mark must not stay: it
+                # would stop each later cut of the task.
+                current = self.get_task_by_id(task_id)
+                self.save_task(replace(current, payload={
+                    key: value for key, value in current.payload.items() if key != "failure_cut"}))
+                return {"job_id": job_id, "task_id": task_id, "outcome": "conflict",
+                        "binding": marker["binding"], "request_id": rid, "cancellation_outcome": "conflict"}
         finally:
             self.release_lock(lock_name, owner=owner)
         if task.status != TaskStatus.RUNNING and receipt.outcome == "requested":

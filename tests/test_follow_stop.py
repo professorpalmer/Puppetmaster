@@ -79,6 +79,13 @@ class FollowStopTests(unittest.TestCase):
             self.assertEqual(store.cut_task(job.id, tasks[0].id)["binding"]["generation"], now.generation)
             self.assertTrue(store.cancellation_pending(store.session_job_ref(job.id), now))
 
+    def test_a_request_id_of_another_cut_leaves_no_mark(self) -> None:
+        for store, job, _ref, tasks in self.each_store(2):
+            store.cut_task(job.id, tasks[0].id, request_id="same")
+            self.assertEqual(store.cut_task(job.id, tasks[1].id, request_id="same")["outcome"], "conflict")
+            self.assertEqual(store.cut_task(job.id, tasks[1].id)["outcome"], "observed")
+            self.assertEqual(store.get_task_by_id(tasks[1].id).status, TaskStatus.SKIPPED)
+
     def test_a_task_that_ended_and_was_reset_is_a_successor(self) -> None:
         for store, job, ref, tasks in self.each_store(1):
             first = store.claim_task(tasks[0].id, "w", 60)
