@@ -23,6 +23,7 @@ from puppetmaster.providers import ProviderError, is_retryable_provider_error, p
 RATE_LIMIT_WAIT_ENV = "PUPPETMASTER_RATE_LIMIT_WAIT_SECONDS"
 DEFAULT_RATE_LIMIT_WAIT_SECONDS = 900.0
 _PROBE_POLL_SECONDS = 1.0
+_REFUSED_MAX_SECONDS = 30.0
 # Many workers get the same Retry-After; they must not come back together.
 _SPREAD_MAX_SECONDS = 10.0
 
@@ -84,7 +85,7 @@ class ProviderWaits:
         if error.body == CIRCUIT_OPEN_BODY:
             return self._spend(random.uniform(0.5, 1.5) * _PROBE_POLL_SECONDS)
         if asked is None:
-            wait = provider_retry_backoff_seconds(self.refusals)
+            wait = random.uniform(0.5, min(_REFUSED_MAX_SECONDS, 3.0 * 2 ** min(self.refusals, 8)))
         elif asked > self.rate_limit_left:
             # The provider says that it will refuse longer than this call can wait.
             return None
@@ -112,5 +113,7 @@ def _is_spent_quota(error: ProviderError) -> bool:
     if "per minute" in body or "per second" in body or "per_minute" in body or "perminute" in body:
         return False
     return "insufficient_quota" in body or (
-        not re.search(r"(?<![a-z])rate", body) and classify_adapter_failure("openai", body) == BILLING_OR_QUOTA
+        not re.search(r"(?<![a-z])rate", body)
+        # The status in the text would be read as a rate limit.
+        and classify_adapter_failure("openai", re.sub(r"\b429\b", "", body)) == BILLING_OR_QUOTA
     )

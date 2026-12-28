@@ -40,7 +40,7 @@ TRUNCATED_KEY = "worker_references_truncated"
 _MAX_REFERENCED_PATHS = 2000
 
 # Shell punctuation around an argument: `>>log.txt`, `'cat`, `foo.py;`.
-_TOKEN_EDGES = "\"'`()[]{}<>;|&,:=$*"
+_TOKEN_EDGES = "\"'`()[]{}<>;|&,:="
 
 
 def path_tokens(command: object) -> list[str]:
@@ -55,7 +55,7 @@ def path_tokens(command: object) -> list[str]:
     if not text:
         return []
     found: list[str] = []
-    for raw in re.split(r"[\s<>]+", text):  # a redirect needs no space before its file
+    for raw in re.split(r"(?:[\s<>]|\$\()+", text):  # a redirect needs no space before its file
         token = raw.strip(_TOKEN_EDGES)
         if not token or token.startswith("-"):
             continue

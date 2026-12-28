@@ -56,6 +56,7 @@ SEARCH_RESULTS = 8
 SITE_PAUSE_SECONDS = 600.0
 SITE_PAUSE_MAX_SECONDS = 3600.0
 _RETRY_MAX_SECONDS = 20.0
+_CONNECTION_RETRIES = 3
 _SEARCH_CACHE_SECONDS = 600.0
 _SEARCH_CACHE_MAX = 256
 # DuckDuckGo answers a refused search with 202 and a check for a person.
@@ -307,7 +308,7 @@ def _charset(data: bytes, headers) -> str:
     for mark, name in _BYTE_ORDER_MARKS:
         if data.startswith(mark):
             return name
-    meta = re.search(rb"<meta[^>]{0,200}charset=[\"']?([A-Za-z0-9_-]{2,40})", data[:4096], re.IGNORECASE)
+    meta = re.search(rb"<meta[^>]{0,200}charset\s*=\s*[\"']?([A-Za-z0-9_-]{2,40})", data[:4096], re.IGNORECASE)
     for named, wide in ((headers.get_content_charset(), True), (meta and meta.group(1).decode("ascii"), False)):
         try:
             name = codecs.lookup(named).name.replace("_", "-") if named else ""
@@ -399,7 +400,7 @@ def _pdf_text(data: bytes) -> str:
                 break
     except Exception as exc:  # noqa: BLE001 - a damaged file can raise nearly each type
         if not pages:
-            return f"error: this PDF cannot be read: {exc or type(exc).__name__}"
+            return f"error: this PDF cannot be read: {str(exc) or type(exc).__name__}"
     return "\n".join(pages)
 
 
@@ -447,7 +448,7 @@ def _plain_error(exc: BaseException) -> str:
     if isinstance(exc, urllib.error.URLError):
         exc = exc.reason if isinstance(exc.reason, BaseException) else exc
     text = str(exc) or type(exc).__name__
-    return re.sub(r"(:/+)[^/\s]*@", r"\1", text)
+    return re.sub(r"(:/+)[^/?#\s]*@", r"\1", text)
 
 
 def web_fetch(url: str) -> str:
@@ -485,7 +486,7 @@ class _ResultPage(html.parser.HTMLParser):
             self.results.append({"title": "", "url": "", "snippet": "", "ad": "result--ad" in classes})
         elif tag == "a" and "result__a" in classes and self.results:
             href = values.get("href", "")
-            link = re.match(r"(?:https?:)?(?://(?:[\w-]+\.)*duckduckgo\.com)?/l/\?(.*)", href)
+            link = re.match(r"(?:https?:)?(?://(?:[\w-]+\.)*duckduckgo\.com)?/l/\?(.*)", href, re.IGNORECASE)
             if link:  # The site counts the click and sends the browser on.
                 href = urllib.parse.parse_qs(link.group(1)).get("uddg", [href])[0]
             self.results[-1]["url"] = href
@@ -517,8 +518,8 @@ def _parse_results(text: str) -> list[dict]:
         found = articles or answer.get("results") or _dict(answer.get("web")).get("results")
         rows = [
             {
-                "title": item.get("title"),
-                "url": _article_url(item.get("title")) if articles else item.get("url"),
+                "title": page_text(str(item.get("title") or "")),
+                "url": _article_url(str(item.get("title") or "")) if articles else item.get("url"),
                 "snippet": page_text(str(item.get("content") or item.get("description") or item.get("snippet") or "")),
             }
             for item in (found if isinstance(found, list) else []) if isinstance(item, dict)
@@ -536,8 +537,9 @@ def _dict(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _article_url(title) -> str:
-    return "https://en.wikipedia.org/wiki/" + urllib.parse.quote(str(title or "").replace(" ", "_"))
+def _article_url(title: str) -> str:
+    name = "_".join(title.split())
+    return "https://en.wikipedia.org/wiki/" + urllib.parse.quote(name) if name else ""
 
 
 def _with_query(template: str, query: str) -> str:
@@ -546,7 +548,7 @@ def _with_query(template: str, query: str) -> str:
         if not template.endswith(("?q=", "&q=")):
             template += ("&" if "?" in template else "?") + "q="
         template += "{query}"
-    return template.replace("{query}", urllib.parse.quote_plus(query))
+    return template.replace("{query}", urllib.parse.quote(query, safe=""))
 
 
 _QUEUE_FILE = "web-search-queue.json"
@@ -577,7 +579,7 @@ def _queue_state(path) -> dict:
         stored = json.loads(path.read_text(encoding="utf-8"))
         state.update({key: float(stored[key]) for key in state if key in stored})
         # A clock that was set back must not stop each search for hours.
-        if all(0 <= value <= time.time() + 2 * SITE_PAUSE_MAX_SECONDS for value in state.values()):
+        if all(0 <= value <= time.time() + SITE_PAUSE_MAX_SECONDS for value in state.values()):
             return state
     except (OSError, ValueError, TypeError, OverflowError):
         pass
@@ -648,9 +650,19 @@ def _ask(url: str, *, own: bool = False) -> "tuple[int, str]":
 def _ask_until_served(url: str, *, own: bool = False) -> str:
     """Ask a server that is open to programs; when it has no room, wait and ask again."""
     left, longest = SEARCH_WAIT_SECONDS, 2.0
+    failures = 0
     while True:
-        status, text = _ask(url, own=own)
-        if status not in _REFUSED_STATUSES:
+        try:
+            status, text = _ask(url, own=own)
+        except urllib.error.HTTPError:
+            raise
+        except (OSError, http.client.HTTPException):
+            # A small server also closes connections when many come at once.
+            failures += 1
+            if failures > _CONNECTION_RETRIES:
+                raise
+            status = 0
+        if status and status not in _REFUSED_STATUSES:
             return text
         pause = random.uniform(0.5, longest)
         left, longest = left - pause, min(_RETRY_MAX_SECONDS, longest * 2)

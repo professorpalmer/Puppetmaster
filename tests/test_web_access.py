@@ -2,6 +2,7 @@
 
 import http.client
 import io
+import json
 import os
 import socket
 import sys
@@ -59,7 +60,7 @@ class WebTestCase(unittest.TestCase):
     def site(self, answer):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Site)
         server.answer, server.seen, server.daemon_threads = answer, [], True
-        server.request_queue_size = 128
+        server.socket.listen(128)  # Windows refuses what the queue cannot hold.
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -183,15 +184,15 @@ class SearchTests(WebTestCase):
         os.environ[web_access.SEARCH_URL_ENV] = f"http://127.0.0.1:{server.server_port}/s?format=json&q={{query}}"
         self.assertEqual(web_access.web_search("a  b&c"), "1. One\n   https://one.example/\n   about one")
         self.assertEqual(web_access.web_search("a b&c"), "1. One\n   https://one.example/\n   about one")
-        self.assertEqual(server.seen, ["/s?format=json&q=a+b%26c"])
+        self.assertEqual(server.seen, ["/s?format=json&q=a%20b%26c"])
         self.assertEqual(web_access.web_search("  "), "error: the query is empty")
 
     def test_the_query_goes_into_each_form_of_an_address(self):
         for template, expected in {
-            "http://s/?q={query}&f=json": "http://s/?q=a+b&f=json",
-            "http://s/search": "http://s/search?q=a+b",
-            "http://s/search?f=json#top": "http://s/search?f=json&q=a+b",
-            "http://s/search?f=json&q=": "http://s/search?f=json&q=a+b",
+            "http://s/?q={query}&f=json": "http://s/?q=a%20b&f=json",
+            "http://s/search": "http://s/search?q=a%20b",
+            "http://s/search?f=json#top": "http://s/search?f=json&q=a%20b",
+            "http://s/search?f=json&q=": "http://s/search?f=json&q=a%20b",
         }.items():
             self.assertEqual(web_access._with_query(template, "a b"), expected)
 
@@ -200,6 +201,20 @@ class SearchTests(WebTestCase):
             <a class="result__snippet">first<br>second</a></div>"""
         self.assertEqual(web_access._parse_results(page), [
             {"title": "One two", "url": "HTTPS://a.example/?uddg=1", "snippet": "first second"}])
+
+    def test_a_closed_connection_is_tried_again(self):
+        os.environ[web_access.SEARCH_URL_ENV] = "http://127.0.0.1:1/"
+        for failures, expected in ((3, "No results. Try other words."), (4, "error: the search failed: closed")):
+            answers = [urllib.error.URLError(ConnectionResetError("closed"))] * failures + [(200, "")]
+            with patch.object(web_access, "_ask", side_effect=answers), patch.object(web_access, "sleep_or_cancel"):
+                self.assertEqual(web_access.web_search(f"q{failures}"), expected)
+
+    def test_articles_and_marked_titles(self):
+        answer = {"query": {"search": [{"title": ""}, {"title": " A  b "}]}}
+        self.assertEqual([row["url"] for row in web_access._parse_results(json.dumps(answer))],
+                         ["https://en.wikipedia.org/wiki/A_b"])
+        answer = {"web": {"results": [{"title": "<strong>A</strong> &amp; b", "url": "https://x.example/"}]}}
+        self.assertEqual(web_access._parse_results(json.dumps(answer))[0]["title"], "A & b")
 
     def test_own_server_with_a_key(self):
         body = b'{"web": {"results": [{"title": "B", "url": "https://b.example/", "description": "a <strong>b</strong>"}]}}'
@@ -334,6 +349,7 @@ class PageFormTests(unittest.TestCase):
             ("\u00e9".encode("latin-1"), "latin-1", "\u00e9"),
             ("\u00e9".encode("utf-8"), "no-such", "\u00e9"),
             *(((meta % name).encode("utf-8"), None, meta % name) for name in ("unicode_escape", "utf-16", "idna", "hex")),
+            (b"<meta charset = 'latin-1'>\xe9", None, "<meta charset = 'latin-1'>\u00e9"),
         ):
             self.assertEqual(web_access._decode(data, headers(charset)), expected, (data, charset))
 
@@ -341,6 +357,8 @@ class PageFormTests(unittest.TestCase):
         fake = types.SimpleNamespace(PdfReader=Mock(side_effect=RuntimeError("no end mark")))
         with patch.dict(sys.modules, {"pypdf": fake}):
             self.assertEqual(web_access._pdf_text(b"%PDF-"), "error: this PDF cannot be read: no end mark")
+            fake.PdfReader.side_effect = RuntimeError
+            self.assertEqual(web_access._pdf_text(b"%PDF-"), "error: this PDF cannot be read: RuntimeError")
 
     def test_more_addresses(self):
         self.assertTrue(web_access.is_public_address("64:ff9b::808:808"))
@@ -353,6 +371,7 @@ class PageFormTests(unittest.TestCase):
     def test_an_error_text_hides_the_password_only(self):
         self.assertEqual(web_access._plain_error(OSError("no https://x.com/@a/page")), "no https://x.com/@a/page")
         self.assertEqual(web_access._plain_error(OSError("no https://u:p@x.com/a")), "no https://x.com/a")
+        self.assertEqual(web_access._plain_error(OSError("no https://x.com?a=b@c")), "no https://x.com?a=b@c")
 
 
 if __name__ == "__main__":

@@ -93,7 +93,7 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     if code is not None:
         return isinstance(code, int) and (code & 0xff) in (5, 6)
     # Python 3.9 and 3.10 give no code. "no such table: blocked_jobs" is no lock.
-    return re.search(r"\b(locked|busy)\b", str(exc).lower()) is not None
+    return re.search(r"\bis (locked|busy)\b", str(exc).lower()) is not None
 
 
 def _chunked(values: Iterable[str], size: int = _SQLITE_IN_CHUNK) -> list[list[str]]:

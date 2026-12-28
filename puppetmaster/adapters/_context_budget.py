@@ -453,7 +453,10 @@ def compress_history(
     if mutable_start < len(messages) and is_promotion_note(messages[mutable_start]):
         mutable_start += 1
     # Never touch the prefix or promotion note; keep the trailing window verbatim.
-    cutoff = max(mutable_start, len(messages) - max(0, keep_recent))
+    # The model did not read the results after its last message yet.
+    unread = next((index for index in range(len(messages) - 1, -1, -1)
+                   if messages[index].get("role") == "assistant"), len(messages))
+    cutoff = max(mutable_start, min(unread, len(messages) - max(0, keep_recent)))
     for index in range(mutable_start, cutoff):
         message = messages[index]
         if message.get("role") != "tool":

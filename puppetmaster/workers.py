@@ -136,6 +136,8 @@ def normalize_role_specs(roles: Optional[list[object]], goal: str) -> tuple[list
         if name:
             legacy_count += 1
             structured.append(RoleSpec(name, goal))
+    if not structured:
+        return [RoleSpec("analysis", goal)], False
     return structured, legacy_count > 1 and len(structured) > 1
 
 

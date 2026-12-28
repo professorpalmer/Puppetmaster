@@ -119,7 +119,7 @@ def reset_at(value: Any, *, now: Optional[float] = None) -> Optional[float]:
     absolute timestamps.
     """
     clock = time.time() if now is None else float(now)
-    text = str(value or "").strip()
+    text = "" if value is None else str(value).strip()
     if not text:
         return None
 

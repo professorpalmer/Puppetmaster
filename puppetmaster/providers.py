@@ -617,7 +617,7 @@ def provider_retry_backoff_seconds(attempt: int) -> float:
     """Jittered exponential backoff for a zero-indexed provider retry."""
     ceiling = min(
         _PROVIDER_BACKOFF_MAX_SECONDS,
-        _PROVIDER_BACKOFF_BASE_SECONDS * (2 ** max(0, attempt)),
+        _PROVIDER_BACKOFF_BASE_SECONDS * (2 ** min(max(0, attempt), 16)),
     )
     return random.uniform(_PROVIDER_BACKOFF_BASE_SECONDS, ceiling)
 
@@ -651,7 +651,7 @@ def _is_opencode_host(url: Optional[str]) -> bool:
 
     text = (url or "").strip()
     try:
-        host = (urlsplit(text if "://" in text else f"//{text}").hostname or "").rstrip(".")
+        host = (urlsplit(text if re.match(r"[A-Za-z][\w+.-]*://", text) else f"//{text}").hostname or "").rstrip(".")
     except ValueError:
         return False
     return host == "opencode.ai" or host.endswith(".opencode.ai")

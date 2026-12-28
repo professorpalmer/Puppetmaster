@@ -393,8 +393,8 @@ def cleanup_owned_process(process: subprocess.Popen, owner: str, deadline: float
                 if pid in current:
                     try:
                         os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    except OSError:
+                        pass  # Gone, or not ours to end; go on with the others.
             descendant_outcome = "partial"
         except (OSError, subprocess.SubprocessError):
             pass  # The outcome of the group and of the tree stays.

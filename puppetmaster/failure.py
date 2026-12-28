@@ -333,6 +333,8 @@ def classify_provider_failure(
         except ValueError:
             pass
 
+    if http_status == 429:
+        return RATE_LIMIT
     # Relay 401 "blocked by upstream" is not a rejected local key — classify
     # as a retryable server/upstream failure so health state does not
     # disconnect a valid subscription credential.
@@ -349,8 +351,6 @@ def classify_provider_failure(
         return MODEL_UNAVAILABLE
     if http_status == 408:
         return TIMEOUT
-    if http_status == 429:
-        return RATE_LIMIT
     if http_status is not None and 500 <= http_status < 600:
         return SERVER_ERROR
     if http_status is not None and 400 <= http_status < 500:

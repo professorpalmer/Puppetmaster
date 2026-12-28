@@ -177,10 +177,17 @@ class RateLimitWaitTests(unittest.TestCase):
         self.assertIs(turn, done)
         self.assertEqual((len(slept), keys), (1, [None, "k2", None]))
 
+    def test_the_waits_differ_and_never_overflow(self):
+        self.assertGreater(len({ProviderWaits(0, 900).next_wait(_refused()) for _ in range(20)}), 1)
+        waits = ProviderWaits(0, 1e9)
+        waits.refusals = 5000
+        self.assertLessEqual(waits.next_wait(_refused()), 30)
+
     def test_when_a_rate_limit_fails_at_once(self):
         self.assertIsNone(ProviderWaits(3, 0).next_wait(_refused()))
         self.assertIsNotNone(ProviderWaits(3, None).next_wait(_refused()))
-        for body in ("insufficient_quota", "You exceeded your current quota. Generate a new key in billing."):
+        for body in ("insufficient_quota", "You exceeded your current quota. Generate a new key in billing.",
+                     "429: credits exhausted, check your plan and billing"):
             for limit in (None, 900):
                 spent = ProviderError("x", reason="http_status:429", status=429, body=body)
                 self.assertIsNone(ProviderWaits(3, limit).next_wait(spent), body)

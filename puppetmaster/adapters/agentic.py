@@ -1981,7 +1981,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 {"command": {"type": "string"}},
                 ["command"],
             ))
-        if bool(task.payload.get("allow_web", False)):
+        if _is_on(task.payload.get("allow_web")):
             tools.append(fn("web_search", "Search the web. Returns titles, addresses and snippets. "
                             "Read the pages that matter with web_fetch.",
                             {"query": {"type": "string"}}, ["query"]))
@@ -2181,7 +2181,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         the Hermes adapter / agent-browser CLI.
         """
         payload = task.payload or {}
-        if payload.get("allow_browser"):
+        if _is_on(payload.get("allow_browser")):
             return True
         toolsets = payload.get("toolsets")
         if isinstance(toolsets, str):
@@ -2262,7 +2262,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     return self._tool_run_terminal(args, cwd, analyze_readonly=False)
                 if (not implement) and self._analyze_terminal_enabled(task):
                     return self._tool_run_terminal(args, cwd, analyze_readonly=True)
-            if name in ("web_search", "web_fetch") and bool(task.payload.get("allow_web", False)):
+            if name in ("web_search", "web_fetch") and _is_on(task.payload.get("allow_web")):
                 from puppetmaster import web_access
 
                 if name == "web_search":
@@ -3084,6 +3084,13 @@ def _promote_unstructured_analysis(
     return _items_to_artifacts(task, worker_id, items)
 
 
+def _is_on(value: object) -> bool:
+    """A switch of the payload; a text such as "false" or "off" is no yes."""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "off", "no", "none")
+    return bool(value)
+
+
 def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
     """Normalize a ``submit_findings`` tool payload into artifact items and
     optional acceptance-criterion status rows.
@@ -3108,8 +3115,13 @@ def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
     normalized: list[dict] = []
     for item in items:
         if isinstance(item, dict):
-            named = next((kind for kind in ("finding", "risk", "decision") if item.get(kind)), "finding")
-            normalized.append({**item, "type": item.get("type") or named})
+            if not item.get("type") and not isinstance(item.get("payload"), dict):
+                named = next((kind for kind in ("finding", "risk", "decision") if item.get(kind)), "finding")
+                # {"risk": {...}} keeps its form: the reader of the item unwraps it.
+                item = item if isinstance(item.get(named), dict) else {**item, "type": named}
+            elif not item.get("type"):
+                item = {**item, "type": item["payload"].get("type") or "finding"}
+            normalized.append(dict(item))
     worker_verdict = args.get("worker_verdict")
     if isinstance(worker_verdict, dict):
         normalized.append({"type": "worker_verdict", **worker_verdict})

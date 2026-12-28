@@ -1831,6 +1831,14 @@ class Orchestrator:
         if tasks is None:
             tasks = self.store.list_tasks(job.id)
         by_id = {t.id: t for t in tasks}
+
+        def stuck(task: Task, seen: frozenset = frozenset()) -> bool:
+            """Blocked behind a failed task, maybe with other blocked tasks between."""
+            return task.status == TaskStatus.BLOCKED and task.id not in seen and any(
+                by_id[d].status == TaskStatus.FAILED or stuck(by_id[d], seen | {task.id})
+                for d in task.depends_on if d in by_id
+            )
+
         for task in by_id.values():
             if task.id not in allowed_task_ids:
                 continue
@@ -1839,7 +1847,7 @@ class Orchestrator:
             if task.status == TaskStatus.BLOCKED:
                 deps = [by_id[d] for d in task.depends_on if d in by_id]
                 if any(
-                    d.status in {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.BLOCKED}
+                    d.status in {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.BLOCKED} and not stuck(d)
                     for d in deps
                 ):
                     return False
@@ -1921,11 +1929,12 @@ class Orchestrator:
         for spec, base in zip(specs, created):
             # A job can start with a part of the known roles, so a role that it
             # does not have is no dependency.
-            depends_on = [
+            depends_on = list(dict.fromkeys(
                 task.id
                 for role in spec.depends_on_roles
                 for task in tasks_by_role.get(role, ())
-            ]
+                if task is not base or len(tasks_by_role[role]) == 1
+            ))
             initial_status = self._initial_task_status(depends_on)
             tasks.append(
                 Task(

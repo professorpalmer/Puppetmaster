@@ -4789,7 +4789,7 @@ def require_string(args: JsonObject, name: str) -> str:
 def require_job_id(args: JsonObject) -> str:
     value = args.get("job_id")
     ref = args.get("job_ref")
-    if isinstance(ref, dict) and value is not None and value != ref.get("job_id"):
+    if isinstance(ref, dict) and value and value != ref.get("job_id"):
         raise ValueError("job_id conflicts with job_ref.job_id")
     if not value and isinstance(args.get("job_ref"), dict):
         value = args["job_ref"].get("job_id")
