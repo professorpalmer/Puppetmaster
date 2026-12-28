@@ -101,7 +101,7 @@ def _estimate_drift(artifacts: list[Artifact], measured_tokens: int) -> dict[str
 
 
 def _delivery(store: Any, job_id: str, tasks: list[Any], artifacts: list[Artifact]) -> dict[str, Any]:
-    from puppetmaster.delivery import delivery_verdict
+    from puppetmaster.delivery import delivery_verdict, unfinished_work
     from puppetmaster.quality import assess_run_quality
 
     quality = assess_run_quality(artifacts)
@@ -110,7 +110,7 @@ def _delivery(store: Any, job_id: str, tasks: list[Any], artifacts: list[Artifac
         store.get_job(job_id).status,
         quality=quality.get("quality"),
         stale_tasks=stale,
-        incomplete_tasks=any(not task_is_satisfied(task.status) for task in tasks),
+        **unfinished_work(tasks),
         required_artifacts=bool(artifacts),
     )
 

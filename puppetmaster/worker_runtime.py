@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Optional
 
 from puppetmaster.cancellation import JobCancelled
-from puppetmaster.models import AgentRun, ArtifactType, JobStatus, TaskStatus, now_iso
+from puppetmaster.models import AgentRun, ArtifactType, JobStatus, TaskStatus, now_iso, task_is_satisfied
 from puppetmaster.session_lease import forget_claim, hold_claim
 from puppetmaster.state import resolve_state_dir
 from puppetmaster.store_factory import create_store, create_worker_store
@@ -810,15 +810,27 @@ class WorkerRuntime:
             time.sleep(self.poll_seconds)
 
     def _has_role_work(self, *, running_peers: bool = True) -> bool:
-        for task in self.store.list_tasks(self.job_id):
+        queued = []
+        tasks = self.store.list_tasks(self.job_id)
+        behind: set[str] = set()
+        while True:  # Each task that failed, and each one behind it.
+            more = {task.id for task in tasks if task.id not in behind and (
+                task.status == TaskStatus.FAILED or (
+                    not task_is_satisfied(task.status) and not behind.isdisjoint(task.depends_on)))}
+            if not more:
+                break
+            behind |= more
+        for task in tasks:
             if self.role is not None and task.role != self.role:
                 continue
-            if task.status == TaskStatus.QUEUED:
-                return True
+            # A follow-up behind a failed task waits for the supervisor, not for a worker.
+            if task.status == TaskStatus.QUEUED and task.id not in behind:
+                queued.append(task)
             # The own task stays RUNNING while its completion is not published.
             if task.status == TaskStatus.RUNNING and (running_peers or task.lease_owner == self.worker_id):
                 return True
-        return False
+        # Nobody can start a waiting task that a Stop named.
+        return bool(queued) and len(self.store.stopped_tasks(self.job_id, queued)) < len(queued)
 
 
 class WorkerDaemon:

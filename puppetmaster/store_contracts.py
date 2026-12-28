@@ -13,6 +13,7 @@ from puppetmaster.models import (
     JobRef,
     TaskStatus,
     is_terminal_job_status,
+    task_is_satisfied,
     task_is_terminal,
     to_jsonable,
 )
@@ -176,6 +177,18 @@ class StoreContracts:
             asked = {row[0] for row in c.execute(
                 "SELECT DISTINCT binding_digest FROM cancellation_targets WHERE job_id=?", (job_ref.job_id,))}
         return {binding for binding in bindings if immutable_digest(binding) in asked} if asked else set()
+
+    def stopped_tasks(self, job_id, tasks) -> set:
+        """The ids of ``tasks`` that a Stop ended, or keeps from a start.
+
+        A task that already ended when the Stop came is not one of them: its
+        target has no lease and counts as observed from the start.
+        """
+        with connection(self) as c:
+            asked = {(row[0], row[1]) for row in c.execute(
+                """SELECT DISTINCT task_id, generation FROM cancellation_targets
+                WHERE job_id=? AND (lease_id<>'' OR observed=0)""", (job_id,))}
+        return {task.id for task in tasks if not task_is_satisfied(task.status) and (task.id, task.generation) in asked}
 
     def observe_cancellation(self, job_ref, binding, *, cleanup="unknown"):
         """Called after local execution stops; says nothing about remote effects."""

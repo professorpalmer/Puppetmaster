@@ -1,3 +1,16 @@
+## v1.60.0 — 2026-12-28
+
+**One failed worker no longer fails the swarm, and a stopped job reads `cancelled`.**
+
+- A job in which one worker fails and the others complete is `complete`, with the summary of what the others found. Its delivery verdict is `degraded`, and the command names each failed worker with the reason. Before, the job was `failed` and had no summary. The job is still `failed` when nothing completed, when a task waits for the failed one, when the failed task has `on_fail: abort`, or when a review refused its work.
+- The same rule covers a worker process that dies while it holds its task, and a job with daemon workers, which now waits for the others.
+- A job that you stop is `cancelled`, not `failed`. It keeps a summary of the workers that finished, and no fallback or repair starts after the Stop. A job in which each open task was cut and none completed is `cancelled` too.
+- A Stop ends a job in which tasks still wait for a free worker (`PUPPETMASTER_INLINE_WORKERS`). Before, the job waited for these tasks and did not end.
+- `RunResult.unfinished_tasks` has one text for each task that did not complete.
+- A follow-up task counts as ready only when its parent is complete, and one behind a failed parent no longer holds a worker.
+- An `on_fail` edge that was applied is final. A provider fallback no longer starts the task again.
+- Each worker that can edit files needs its own verdict. Before, a PASS of one worker could hide the FAIL or the missing verdict of another.
+
 ## v1.59.1 — 2026-12-28
 
 **A word in a task no longer stops its worker.**

@@ -3500,7 +3500,7 @@ class SwarmStore(StoreContracts):
         }
 
     def _delivery_signals(self, job: Job, tasks: list[Task], artifacts: list[Any]) -> dict[str, Any]:
-        from puppetmaster.delivery import delivery_verdict
+        from puppetmaster.delivery import delivery_verdict, unfinished_work
         from puppetmaster.quality import assess_run_quality
 
         quality = assess_run_quality(artifacts)
@@ -3509,7 +3509,7 @@ class SwarmStore(StoreContracts):
             job.status,
             quality=quality.get("quality"),
             stale_tasks=stale,
-            incomplete_tasks=any(not task_is_satisfied(task.status) for task in tasks),
+            **unfinished_work(tasks),
             required_artifacts=bool(artifacts),
         )
 

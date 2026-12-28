@@ -47,7 +47,6 @@ class StaleFallbackFailureTests(unittest.TestCase):
                                     status=TaskStatus.FAILED))
             orch = Orchestrator(store)
             self.assertEqual(orch._recoverable_failure_by_task(job), {})
-            self.assertTrue(orch._has_hard_failure(job, {task.id}))
             self.assertTrue(orch._should_fail_closed(job, {task.id}))
 
     def test_hard_failure_after_requeue_with_marker(self) -> None:
@@ -59,7 +58,7 @@ class StaleFallbackFailureTests(unittest.TestCase):
                                     status=TaskStatus.FAILED))
             orch = Orchestrator(store)
             self.assertEqual(orch._recoverable_failure_by_task(job), {})
-            self.assertTrue(orch._has_hard_failure(job, {task.id}))
+            self.assertTrue(orch._should_fail_closed(job, {task.id}))
 
     def test_new_recoverable_failure_after_requeue_still_counts(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -71,14 +70,13 @@ class StaleFallbackFailureTests(unittest.TestCase):
             store.save_artifact(_auth_failure(job.id, task.id, "artifact_000000000003"))
             orch = Orchestrator(store)
             self.assertEqual(orch._recoverable_failure_by_task(job), {task.id: "auth"})
-            self.assertFalse(orch._has_hard_failure(job, {task.id}))
+            self.assertFalse(orch._should_fail_closed(job, {task.id}))
 
     def test_first_attempt_failure_unchanged(self) -> None:
         with TemporaryDirectory() as tmp:
             store, job, task = self._setup(tmp)
             orch = Orchestrator(store)
             self.assertEqual(orch._recoverable_failure_by_task(job), {task.id: "auth"})
-            self.assertFalse(orch._has_hard_failure(job, {task.id}))
             self.assertFalse(orch._should_fail_closed(job, {task.id}))
 
 

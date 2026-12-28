@@ -20059,12 +20059,10 @@ class AutoFallbackTests(unittest.TestCase):
             ))
             orch = Orchestrator(store)
             allowed = {hard.id, soft.id}
-            self.assertTrue(orch._has_hard_failure(job, allowed))  # hard task is non-recoverable
             self.assertTrue(orch._should_fail_closed(job, allowed))
 
             # With only the soft (recoverable) task, neither should fail closed.
             store.update_task_status(hard, TaskStatus.COMPLETE)
-            self.assertFalse(orch._has_hard_failure(job, allowed))
             self.assertFalse(orch._should_fail_closed(job, allowed))
 
 class CommandProbeResolutionTests(unittest.TestCase):
