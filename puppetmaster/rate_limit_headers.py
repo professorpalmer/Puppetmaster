@@ -146,9 +146,9 @@ def reset_at(value: Any, *, now: Optional[float] = None) -> Optional[float]:
         return clock + delta
 
     # Anthropic sends RFC 3339 resets. Python 3.9 fromisoformat does not take "Z".
-    try:
-        from datetime import datetime, timezone
+    from datetime import datetime, timezone
 
+    try:
         iso = datetime.fromisoformat(re.sub(r"[zZ]$", "+00:00", text))
         if iso.tzinfo is None:
             iso = iso.replace(tzinfo=timezone.utc)
@@ -161,7 +161,8 @@ def reset_at(value: Any, *, now: Optional[float] = None) -> Optional[float]:
 
         parsed = parsedate_to_datetime(text)
         if parsed is not None:
-            return parsed.timestamp()
+            # "-0000" is UTC and gives a time with no zone.
+            return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
     except Exception:
         pass
     return None

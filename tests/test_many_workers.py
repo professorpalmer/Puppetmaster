@@ -151,7 +151,8 @@ class RateLimitWaitTests(unittest.TestCase):
 
     def test_a_worker_passes_twenty_refusals(self):
         done = AssistantTurn(text="done", tool_calls=[], raw={}, usage={}, finish_reason="stop")
-        turn, slept, _keys = self._call([_refused() for _ in range(20)] + [done], max_retries=2, key_pool=["k1"])
+        turn, slept, _keys = self._call([_refused() for _ in range(20)] + [done], max_retries=2,
+                                         key_pool=["k1"], rate_limit_wait=900)
         self.assertIs(turn, done)
         self.assertEqual(len(slept), 20)
 
@@ -165,9 +166,24 @@ class RateLimitWaitTests(unittest.TestCase):
         self.assertEqual(keys[1:], ["k2", "k2", "k2"])
 
     def test_another_model_takes_the_task_instead_of_a_wait(self):
-        turn, slept, _keys = self._call([_refused()], max_retries=0, key_pool=["k1"], can_fail_over=True)
+        turn, slept, _keys = self._call([_refused()], max_retries=3, key_pool=["k1"], can_fail_over=True)
         self.assertIsInstance(turn, ProviderError)
         self.assertEqual(slept, [])
+
+    def test_a_key_that_must_wait_is_used_after_the_last_key_was_rejected(self):
+        done = AssistantTurn(text="done", tool_calls=[], raw={}, usage={}, finish_reason="stop")
+        rejected = ProviderError("bad", reason="http_status:401", status=401)
+        turn, slept, keys = self._call([_refused(), rejected, done], max_retries=2, key_pool=["k1", "k2"])
+        self.assertIs(turn, done)
+        self.assertEqual((len(slept), keys), (1, [None, "k2", None]))
+
+    def test_when_a_rate_limit_fails_at_once(self):
+        self.assertIsNone(ProviderWaits(3, 0).next_wait(_refused()))
+        self.assertIsNotNone(ProviderWaits(3, None).next_wait(_refused()))
+        for body in ("insufficient_quota", "You exceeded your current quota. Generate a new key in billing."):
+            for limit in (None, 900):
+                spent = ProviderError("x", reason="http_status:429", status=429, body=body)
+                self.assertIsNone(ProviderWaits(3, limit).next_wait(spent), body)
 
     def test_a_cancel_ends_the_wait(self):
         checks = iter([None, None, JobCancelled("job")])

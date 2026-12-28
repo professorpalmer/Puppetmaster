@@ -2246,7 +2246,7 @@ class JobNodeExecutor:
                     break
                 if status in TERMINAL_STATUSES or child_id in live:
                     continue
-                if spawns.get(child_id, 0) >= 4:
+                if spawns.get(child_id, 0) > 4:
                     _fail_unwalked(self.state_dir, child_id, "the item walker kept exiting")
                     continue
                 spawns[child_id] = spawns.get(child_id, 0) + 1

@@ -647,13 +647,14 @@ def _harvest_response_headers(headers: Any, *, http_status: Optional[int] = None
 
 def _is_opencode_host(url: Optional[str]) -> bool:
     """True when *url* points at OpenCode Go/Zen (opencode.ai)."""
-    try:
-        from urllib.parse import urlparse
+    from urllib.parse import urlsplit
 
-        host = urlparse(url or "").netloc.lower()
-    except Exception:
-        host = (url or "").lower()
-    return host == "opencode.ai" or host.endswith(".opencode.ai") or "opencode.ai" in (url or "").lower()
+    text = (url or "").strip()
+    try:
+        host = (urlsplit(text if "://" in text else f"//{text}").hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return host == "opencode.ai" or host.endswith(".opencode.ai")
 
 
 def _resolve_opencode_session_id(

@@ -261,7 +261,7 @@ def write_analysis_swarm_config(
     config_dir = Path(state_dir) / "mcp-configs"
     role_specs, duplicated_legacy_roles = normalize_role_specs(roles, goal)
     # A playbook can bring its own roles; those have no scope from the caller.
-    scopes: list[Optional[RoleSpec]] = (
+    scopes = (
         list(role_specs) if [r.name for r in role_specs] == [s.role for s in specs] else [None] * len(specs)
     )
     workers = [
@@ -282,7 +282,7 @@ def write_analysis_swarm_config(
             {
                 "lease_seconds": lease_seconds,
                 "workers": workers,
-                "warnings": ([{"type": "duplicate_legacy_roles", "fan_out_multiplier": len(specs)}]
+                "warnings": ([{"kind": "duplicate_legacy_roles", "fan_out_multiplier": len(specs)}]
                               if duplicated_legacy_roles else []),
             },
             indent=2,

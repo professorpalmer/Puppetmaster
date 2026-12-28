@@ -19,6 +19,7 @@ when it needs a key, for example ``X-Subscription-Token: ...``.
 """
 from __future__ import annotations
 
+import codecs
 import contextlib
 import html.parser
 import http.client
@@ -87,8 +88,8 @@ _BLOCKED_HOSTS = frozenset({"localhost", "ip6-localhost", "ip6-loopback", "metad
 # RFC 6598 carrier-grade NAT, with the metadata service of Alibaba Cloud in it.
 # Python does not call it private.
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _LAST_32_BITS = (
-    ipaddress.ip_network("64:ff9b::/96"),  # NAT64
     ipaddress.ip_network("::/96"),  # IPv4-compatible
     ipaddress.ip_network("::ffff:0:0:0/96"),  # SIIT, RFC 2765
 )
@@ -101,8 +102,11 @@ def _with_embedded(ip) -> list:
     if not isinstance(ip, ipaddress.IPv6Address):
         return found
     if ip.ipv4_mapped is not None:
-        # The outer form is reserved in each case; only the inner address counts.
         return [ip.ipv4_mapped]
+    if ip in _NAT64:
+        # An IPv6-only network gives this form for each IPv4 host. It is
+        # reserved, so only the inner address counts.
+        return [ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)]
     if ip.sixtofour is not None:
         found.append(ip.sixtofour)
     if ip.teredo is not None:
@@ -120,7 +124,7 @@ def _with_embedded(ip) -> list:
 def is_public_address(text: str) -> bool:
     """True for an address of the public internet."""
     try:
-        ip = ipaddress.ip_address(text.split("%")[0])
+        ip = ipaddress.ip_address(text)
     except ValueError:
         return False
     return not any(
@@ -152,6 +156,8 @@ def check_address(url: str) -> "tuple[str, tuple[str, ...]]":
     # http://10.0.0.1\@example.com/ names two hosts.
     if "\\" in parts.netloc:
         raise UnsafeAddress("the host has a backslash")
+    if "@" in parts.netloc:
+        raise UnsafeAddress("an address with a user name or password cannot be read")
     host = (parts.hostname or "").rstrip(".")
     if not host:
         raise UnsafeAddress("the address has no host")
@@ -172,7 +178,6 @@ def check_address(url: str) -> "tuple[str, tuple[str, ...]]":
     netloc = f"[{ascii_host}]" if ":" in ascii_host else ascii_host
     if port is not None:
         netloc += f":{port}"
-    # The user and password of the address, if any, stay here.
     return urllib.parse.urlunsplit((
         parts.scheme.lower(), netloc,
         urllib.parse.quote(parts.path, safe="/%:@!$&'()*+,;=~-._"),
@@ -288,23 +293,46 @@ def _read(response, limit: int) -> "tuple[bytes, bool]":
     return data[:limit], size > limit
 
 
+_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"),
+)
+_WIDE_CHARSETS = ("utf-16", "utf-32")
+# Python calls these text encodings, but they rewrite the text of a page.
+_NOT_PAGE_CHARSETS = frozenset({"unicode-escape", "raw-unicode-escape", "utf-7", "idna", "punycode", "undefined"})
+
+
+def _charset(data: bytes, headers) -> str:
+    """The Python name of the encoding of a page: its byte order mark, its header, its meta tag, or UTF-8."""
+    for mark, name in _BYTE_ORDER_MARKS:
+        if data.startswith(mark):
+            return name
+    meta = re.search(rb"<meta[^>]{0,200}charset=[\"']?([A-Za-z0-9_-]{2,40})", data[:4096], re.IGNORECASE)
+    for named, wide in ((headers.get_content_charset(), True), (meta and meta.group(1).decode("ascii"), False)):
+        try:
+            name = codecs.lookup(named).name.replace("_", "-") if named else ""
+            "".encode(name or "undefined")  # Raises for a codec that is not for text.
+        except (LookupError, UnicodeError, ValueError):
+            continue
+        # A meta tag that can be read as ASCII is not in a wide encoding.
+        if name not in _NOT_PAGE_CHARSETS and (wide or not name.startswith(_WIDE_CHARSETS)):
+            return name
+    return "utf-8"
+
+
 def _decode(data: bytes, headers) -> str:
-    charset = headers.get_content_charset() if hasattr(headers, "get_content_charset") else None
-    if not charset:
-        named = re.search(rb"<meta[^>]{0,200}charset=[\"']?([A-Za-z0-9_-]{2,40})", data[:4096], re.IGNORECASE)
-        charset = named.group(1).decode("ascii") if named else "utf-8"
-    try:
-        return data.decode(charset, errors="replace")
-    except LookupError:
-        return data.decode("utf-8", errors="replace")
+    return data.decode(_charset(data, headers), errors="replace")
 
 
 # -- page text -----------------------------------------------------------------
 
 _LINE_TAGS = frozenset({
     "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "li", "dt", "dd", "caption", "option", "section", "article",
+    "address", "aside", "blockquote", "body", "br", "details", "dl", "fieldset", "figcaption", "figure", "footer", "form",
+    "header", "hr", "legend", "main", "nav", "ol", "optgroup", "pre", "search", "select", "summary", "table", "tbody",
+    "tfoot", "thead", "ul",
 })
-_HIDDEN_TAGS = frozenset({"script", "style", "head", "noscript", "iframe", "template"})
+_HIDDEN_TAGS = frozenset({"script", "style", "head", "title", "noscript", "iframe", "template"})
 _HEAD_TAGS = frozenset({"title", "base", "link", "meta", "script", "style", "noscript", "template"})
 
 
@@ -321,11 +349,11 @@ class _PageText(html.parser.HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         self._end_open_head(tag)
-        if tag in _HIDDEN_TAGS or (tag == "title" and self.hidden):
+        if tag in _HIDDEN_TAGS:
             self.hidden.append(tag)
         elif self.hidden:
             return
-        elif tag in _LINE_TAGS or tag == "br":
+        elif tag in _LINE_TAGS:
             self.parts.append("\n")
         elif tag in ("td", "th"):
             self.parts.append(" ")
@@ -337,8 +365,10 @@ class _PageText(html.parser.HTMLParser):
             self.parts.append(data)
 
     def handle_endtag(self, tag):
-        if self.hidden and self.hidden[-1] == tag:
-            self.hidden.pop()
+        if tag in self.hidden:
+            # The end of a hidden part also ends the parts in it that have no end.
+            while self.hidden.pop() != tag:
+                pass
             return
         self._end_open_head(tag)
         if tag in _LINE_TAGS and not self.hidden:
@@ -361,11 +391,15 @@ def _pdf_text(data: bytes) -> str:
         return "error: this address is a PDF, and this machine has no pypdf to read it. Look for an HTML version."
     pages: list[str] = []
     size = 0
-    for page in pypdf.PdfReader(io.BytesIO(data)).pages:
-        pages.append(page.extract_text() or "")
-        size += len(pages[-1])
-        if size > FETCH_CHAR_LIMIT:
-            break
+    try:
+        for page in pypdf.PdfReader(io.BytesIO(data)).pages:
+            pages.append(page.extract_text() or "")
+            size += len(pages[-1])
+            if size > FETCH_CHAR_LIMIT:
+                break
+    except Exception as exc:  # noqa: BLE001 - a damaged file can raise nearly each type
+        if not pages:
+            return f"error: this PDF cannot be read: {exc or type(exc).__name__}"
     return "\n".join(pages)
 
 
@@ -393,7 +427,8 @@ def _fetch_one(url: str) -> str:
         if more:
             return f"error: the PDF is larger than {FETCH_MAX_BYTES // 1024 // 1024} MiB"
         text = _pdf_text(data)
-    elif kind.split("/")[0] in ("image", "audio", "video", "font") or b"\x00" in data[:2048]:
+    elif kind.split("/")[0] in ("image", "audio", "video", "font") or (
+            b"\x00" in data[:2048] and not _charset(data, headers).startswith(_WIDE_CHARSETS)):
         return f"error: this address is not text ({kind})"
     else:
         text = _decode(data, headers)
@@ -412,7 +447,7 @@ def _plain_error(exc: BaseException) -> str:
     if isinstance(exc, urllib.error.URLError):
         exc = exc.reason if isinstance(exc.reason, BaseException) else exc
     text = str(exc) or type(exc).__name__
-    return re.sub(r"(:/+)\S*@", r"\1", text)
+    return re.sub(r"(:/+)[^/\s]*@", r"\1", text)
 
 
 def web_fetch(url: str) -> str:
@@ -443,14 +478,16 @@ class _ResultPage(html.parser.HTMLParser):
     def handle_starttag(self, tag, attrs):
         values = {name: value or "" for name, value in attrs}
         classes = frozenset(values.get("class", "").split())
+        if tag == "br":
+            self.handle_data(" ")
         self.stack.append((tag, classes))
         if tag == "div" and "result" in classes:
             self.results.append({"title": "", "url": "", "snippet": "", "ad": "result--ad" in classes})
         elif tag == "a" and "result__a" in classes and self.results:
             href = values.get("href", "")
-            if "uddg=" in href:
-                named = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query).get("uddg")
-                href = named[0] if named else href
+            link = re.match(r"(?:https?:)?(?://(?:[\w-]+\.)*duckduckgo\.com)?/l/\?(.*)", href)
+            if link:  # The site counts the click and sends the browser on.
+                href = urllib.parse.parse_qs(link.group(1)).get("uddg", [href])[0]
             self.results[-1]["url"] = href
 
     def handle_data(self, data):
@@ -492,7 +529,7 @@ def _parse_results(text: str) -> list[dict]:
         parser.close()
         rows = [row for row in parser.results if not row["ad"]]
     clean = [{key: " ".join(str(row.get(key) or "").split()) for key in ("title", "url", "snippet")} for row in rows]
-    return [row for row in clean if row["url"].startswith(("http://", "https://"))][:SEARCH_RESULTS]
+    return [row for row in clean if row["url"].lower().startswith(("http://", "https://"))][:SEARCH_RESULTS]
 
 
 def _dict(value) -> dict:
@@ -505,7 +542,10 @@ def _article_url(title) -> str:
 
 def _with_query(template: str, query: str) -> str:
     if "{query}" not in template:
-        template += ("&" if "?" in template else "?") + "q={query}"
+        template = template.partition("#")[0]
+        if not template.endswith(("?q=", "&q=")):
+            template += ("&" if "?" in template else "?") + "q="
+        template += "{query}"
     return template.replace("{query}", urllib.parse.quote_plus(query))
 
 
@@ -599,9 +639,9 @@ def _ask(url: str, *, own: bool = False) -> "tuple[int, str]":
                 return response.status, ""
             return response.status, _decode(_read(response, FETCH_MAX_BYTES)[0], response.headers)
     except urllib.error.HTTPError as exc:
-        with exc:
-            if exc.code in _REFUSED_STATUSES:
-                return exc.code, ""
+        exc.close()
+        if exc.code in _REFUSED_STATUSES:
+            return exc.code, ""
         raise
 
 

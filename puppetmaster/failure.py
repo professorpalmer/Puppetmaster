@@ -347,6 +347,8 @@ def classify_provider_failure(
         return FORBIDDEN
     if http_status == 404:
         return MODEL_UNAVAILABLE
+    if http_status == 408:
+        return TIMEOUT
     if http_status == 429:
         return RATE_LIMIT
     if http_status is not None and 500 <= http_status < 600:

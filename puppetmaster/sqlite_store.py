@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import random
 import sqlite3
 import threading
@@ -91,8 +92,8 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     code = getattr(exc, "sqlite_errorcode", None)
     if code is not None:
         return isinstance(code, int) and (code & 0xff) in (5, 6)
-    message = str(exc).lower()
-    return "locked" in message or "busy" in message
+    # Python 3.9 and 3.10 give no code. "no such table: blocked_jobs" is no lock.
+    return re.search(r"\b(locked|busy)\b", str(exc).lower()) is not None
 
 
 def _chunked(values: Iterable[str], size: int = _SQLITE_IN_CHUNK) -> list[list[str]]:
@@ -124,7 +125,7 @@ if hasattr(os, "register_at_fork"):
 @contextmanager
 def _writer_turn(db_path: Path, seconds: float, *, required: bool = False) -> "Iterator[None]":
     with _writer_turns_guard:
-        turn = _writer_turns.setdefault(str(db_path), threading.Lock())
+        turn = _writer_turns.setdefault(os.path.realpath(db_path), threading.Lock())
     held = turn.acquire(timeout=seconds)
     if required and not held:
         raise sqlite3.OperationalError("database is locked")

@@ -1139,12 +1139,12 @@ class AgenticAdapter(FullEditWorkerAdapter):
         key_index = 0
         # A key that the provider rejected is not tried again in this call.
         rejected: set[int] = set()
+        throttled: Optional[ProviderError] = None
 
         def next_key(start: int) -> Optional[int]:
             return next((i for i in range(start, len(keys)) if i not in rejected), None)
 
-        if rate_limit_wait is None:
-            rate_limit_wait = rate_limit_wait_seconds()
+        # The next model is a better answer to a rate limit than a wait.
         waits = ProviderWaits(max_retries, 0.0 if can_fail_over else rate_limit_wait)
         breaker = get_provider_circuit_breaker()
         call_extra = dict(extra)
@@ -1171,7 +1171,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 if exc.status == 429 and following is not None:
                     key_index = following
                     continue
-                wait = None if can_fail_over else waits.next_wait(exc)
+                wait = waits.next_wait(exc)
                 if wait is None:
                     raise
                 wait_for_provider(wait, exc)
@@ -1238,16 +1238,21 @@ class AgenticAdapter(FullEditWorkerAdapter):
                         f"{exc} {getattr(exc, 'body', '') or ''}"
                     )
                     if exc.status in (401, 403, 429) and not upstream_block:
-                        if exc.status != 429:
+                        if exc.status == 429:
+                            throttled = exc
+                        else:
                             rejected.add(key_index)
                         following = next_key(key_index + 1)
                         if following is not None:
                             key_index = following
                             continue
-                    wait = waits.next_wait(exc)
+                    # The last key can be a rejected one while an earlier key
+                    # only has to wait.
+                    refusal = throttled if key_index in rejected and throttled is not None else exc
+                    wait = waits.next_wait(refusal)
                     if wait is None:
                         raise
-                    wait_for_provider(wait, exc)
+                    wait_for_provider(wait, refusal)
                     key_index = next_key(0) or 0
             finally:
                 if not recorded:
@@ -1292,7 +1297,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         max_retries = int(task.payload.get("provider_max_retries", DEFAULT_PROVIDER_MAX_RETRIES))
         # A count of retries from the caller holds for a rate limit too, unless
         # the caller also says how long a rate limit can take.
-        rate_limit_wait = 0.0 if (
+        rate_limit_wait = None if (
             "provider_max_retries" in task.payload and "rate_limit_wait_seconds" not in task.payload
         ) else rate_limit_wait_seconds(task.payload)
         key_pool = provider_key_pool(provider)
@@ -2180,8 +2185,8 @@ class AgenticAdapter(FullEditWorkerAdapter):
             return True
         toolsets = payload.get("toolsets")
         if isinstance(toolsets, str):
-            return "browser" in {p.strip() for p in toolsets.split(",")}
-        return False
+            toolsets = toolsets.split(",")
+        return isinstance(toolsets, list) and "browser" in {str(name).strip() for name in toolsets}
 
     def _resolve_verify_command(self, task: Task, cwd: Path) -> Optional[str]:
         """The command that verifies an implement change (tests/typecheck/lint).
@@ -3103,7 +3108,8 @@ def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
     normalized: list[dict] = []
     for item in items:
         if isinstance(item, dict):
-            normalized.append({**item, "type": item.get("type") or "finding"})
+            named = next((kind for kind in ("finding", "risk", "decision") if item.get(kind)), "finding")
+            normalized.append({**item, "type": item.get("type") or named})
     worker_verdict = args.get("worker_verdict")
     if isinstance(worker_verdict, dict):
         normalized.append({"type": "worker_verdict", **worker_verdict})

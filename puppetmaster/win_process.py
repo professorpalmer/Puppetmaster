@@ -397,7 +397,7 @@ def cleanup_owned_process(process: subprocess.Popen, owner: str, deadline: float
                         pass
             descendant_outcome = "partial"
         except (OSError, subprocess.SubprocessError):
-            descendant_outcome = "unknown"
+            pass  # The outcome of the group and of the tree stays.
     try:
         # Popen owns its process handle and guards against a reaped PID.
         if process.poll() is None:

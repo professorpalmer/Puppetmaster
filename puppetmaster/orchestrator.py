@@ -1879,7 +1879,7 @@ class Orchestrator:
                 apply_swarm_reasoning(payload, payload, adapter=spec.adapter)
             # Optional acceptance_criteria: structured field wins; else parse an
             # explicit "Acceptance criteria:" block. Instruction text is unchanged.
-            if "acceptance_criteria" not in payload:
+            if not payload.get("acceptance_criteria"):
                 try:
                     from puppetmaster.acceptance_criteria import (
                         normalize_acceptance_criteria,
@@ -1919,6 +1919,8 @@ class Orchestrator:
 
         tasks = []
         for spec, base in zip(specs, created):
+            # A job can start with a part of the known roles, so a role that it
+            # does not have is no dependency.
             depends_on = [
                 task.id
                 for role in spec.depends_on_roles
@@ -2122,8 +2124,11 @@ class Orchestrator:
         for role, artifact_payload in routing_decisions:
             same_role = waiting.get(role) or []
             revision = artifact_payload.get("route_revision")
+            model_id = artifact_payload.get("model_id")
             task = next((task for task in same_role
-                         if task.payload.get("route_revision") == revision), None)
+                         if task.payload.get("route_revision") == revision
+                         and task.payload.get("router_model_id")
+                         and model_id in (None, task.payload["router_model_id"])), None)
             if task is None:
                 continue
             same_role.remove(task)
@@ -2760,7 +2765,8 @@ class Orchestrator:
         if worker_mode != "subprocess":
             raise ValueError(f"unsupported worker mode: {worker_mode}")
 
-        allowed_task_ids = allowed_task_ids or {task.id for task in tasks}
+        if allowed_task_ids is None:
+            allowed_task_ids = {task.id for task in tasks}
         tasks = [
             task
             for task in self.store.list_tasks(job.id)
@@ -2854,7 +2860,8 @@ class Orchestrator:
         lease_seconds: int = 5,
         allowed_task_ids: Optional[set[str]] = None,
     ) -> None:
-        allowed_task_ids = allowed_task_ids or {task.id for task in tasks}
+        if allowed_task_ids is None:
+            allowed_task_ids = {task.id for task in tasks}
         with bind_state_dir(self.store.root):
             while True:
                 record_orchestrator_heartbeat(self.store, job.id)
@@ -2946,7 +2953,8 @@ class Orchestrator:
         tasks: list[Task],
         allowed_task_ids: Optional[set[str]] = None,
     ) -> None:
-        allowed_task_ids = allowed_task_ids or {task.id for task in tasks}
+        if allowed_task_ids is None:
+            allowed_task_ids = {task.id for task in tasks}
         timeout_seconds = self._worker_wait_timeout(tasks)
         deadline = time.monotonic() + timeout_seconds
         self.store.emit(
@@ -2983,10 +2991,15 @@ class Orchestrator:
         target_role: str,
         lease_seconds: int = 5,
     ) -> None:
-        target = next((task for task in tasks if task.role == target_role), None)
-        if target is None or not target.depends_on:
+        # Tasks can share a role name; each one needs its own prerequisites.
+        needed = {
+            dependency.id: dependency
+            for target in tasks if target.role == target_role
+            for dependency in self._dependency_closure(tasks, target.id)
+        }
+        if not needed:
             return
-        dependencies = self._dependency_closure(tasks, target.id)
+        dependencies = list(needed.values())
         roles = sorted(task.role for task in dependencies)
         self._ensure_store_schema()
         processes = [

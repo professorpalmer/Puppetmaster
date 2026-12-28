@@ -1417,7 +1417,7 @@ def _build_tools() -> list[McpTool]:
             name="puppetmaster_doctor",
             description=(
                 "Check Puppetmaster runtime, SQLite state, and provider adapter setup. "
-                "Replies with counts and only the checks that are not ok; pass "
+                "Replies with counts and only the checks that need attention; pass "
                 "compact=false for every check."
             ),
             input_schema=compact_schema(base_schema()),

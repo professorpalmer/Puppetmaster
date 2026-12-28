@@ -10,6 +10,8 @@
 - Many workers on one key: a 429 answer no longer opens the circuit breaker, and it no longer ends a worker after two retries. The worker waits for `Retry-After`, or for a random time that grows, for up to 900 s (`payload.rate_limit_wait_seconds`). A cancel ends the wait within a second. The event `provider.waiting` shows a long wait.
 - An inline job with many workers uses far less processor time for its state. The workers keep their database connections open while the job runs, and threads of one process take turns to write. With 50 workers on a test provider: 48 s of processor time before, 5 s now, and no more "database is locked".
 - On macOS, a child in its own session ends with its command at the time limit also when it is a program of the system, such as `/bin/sleep`. macOS hides the environment of those programs, so the owner mark was not found. (Issue 343.)
+- A key pool in which one key has a rate limit and the last key is rejected waits for the first key. Before, the worker failed. A task with `failover_models` goes to the next model at the first 429, and a 429 that means "no credit left" fails at once.
+- A second thread that reads a file store during its first start no longer gets "no such table: projection_meta".
 
 ## v1.58.0 — 2026-12-27
 

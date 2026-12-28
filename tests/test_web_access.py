@@ -1,16 +1,20 @@
 """Web search and page reading for agentic workers, with no real site."""
 
+import http.client
+import io
 import os
 import socket
+import sys
 import threading
 import time
+import types
 import unittest
 import urllib.error
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from puppetmaster import web_access
 from puppetmaster.cancellation import JobCancelled
@@ -182,6 +186,21 @@ class SearchTests(WebTestCase):
         self.assertEqual(server.seen, ["/s?format=json&q=a+b%26c"])
         self.assertEqual(web_access.web_search("  "), "error: the query is empty")
 
+    def test_the_query_goes_into_each_form_of_an_address(self):
+        for template, expected in {
+            "http://s/?q={query}&f=json": "http://s/?q=a+b&f=json",
+            "http://s/search": "http://s/search?q=a+b",
+            "http://s/search?f=json#top": "http://s/search?f=json&q=a+b",
+            "http://s/search?f=json&q=": "http://s/search?f=json&q=a+b",
+        }.items():
+            self.assertEqual(web_access._with_query(template, "a b"), expected)
+
+    def test_links_and_line_breaks_of_results(self):
+        page = """<div class="result"><a class="result__a" href="HTTPS://a.example/?uddg=1">One<br>two</a>
+            <a class="result__snippet">first<br>second</a></div>"""
+        self.assertEqual(web_access._parse_results(page), [
+            {"title": "One two", "url": "HTTPS://a.example/?uddg=1", "snippet": "first second"}])
+
     def test_own_server_with_a_key(self):
         body = b'{"web": {"results": [{"title": "B", "url": "https://b.example/", "description": "a <strong>b</strong>"}]}}'
         headers = []
@@ -287,9 +306,53 @@ class SearchTests(WebTestCase):
                 web_access.web_search("x")
 
     def test_an_error_of_the_site_is_a_message(self):
-        error = urllib.error.HTTPError("http://x/", 500, "Down", Message(), None)
+        error = urllib.error.HTTPError("http://x/", 500, "Down", Message(), io.BytesIO())
         with patch.object(web_access, "_open", side_effect=error):
             self.assertEqual(web_access.web_search("x"), "error: the search failed: HTTP 500 Down")
+
+
+class PageFormTests(unittest.TestCase):
+    def test_blocks_titles_and_heads(self):
+        for markup, expected in {
+            "<header>Site</header><nav>Home</nav><main>Body</main><blockquote>Q</blockquote>x": "Site\nHome\nBody\nQ\nx",
+            "<title>Name</title><p>Body": "Body",
+            "<head><noscript><link></head><body><p>Body": "Body",
+        }.items():
+            self.assertEqual(web_access.page_text(markup), expected, markup)
+
+    def test_encodings(self):
+        def headers(charset=None):
+            message = http.client.HTTPMessage()
+            message["Content-Type"] = "text/html" + (f"; charset={charset}" if charset else "")
+            return message
+
+        meta = "<meta charset='%s'>\\u0041 \u00e9"
+        for data, charset, expected in (
+            ("\ufeffhi".encode("utf-8"), None, "hi"),
+            ("hi".encode("utf-16"), None, "hi"),
+            ("hi".encode("utf-16-le"), "utf-16le", "hi"),
+            ("\u00e9".encode("latin-1"), "latin-1", "\u00e9"),
+            ("\u00e9".encode("utf-8"), "no-such", "\u00e9"),
+            *(((meta % name).encode("utf-8"), None, meta % name) for name in ("unicode_escape", "utf-16", "idna", "hex")),
+        ):
+            self.assertEqual(web_access._decode(data, headers(charset)), expected, (data, charset))
+
+    def test_a_damaged_pdf(self):
+        fake = types.SimpleNamespace(PdfReader=Mock(side_effect=RuntimeError("no end mark")))
+        with patch.dict(sys.modules, {"pypdf": fake}):
+            self.assertEqual(web_access._pdf_text(b"%PDF-"), "error: this PDF cannot be read: no end mark")
+
+    def test_more_addresses(self):
+        self.assertTrue(web_access.is_public_address("64:ff9b::808:808"))
+        self.assertFalse(web_access.is_public_address("64:ff9b::a00:1"))
+        self.assertFalse(web_access.is_public_address("8.8.8.8%eth0"))
+        self.assertFalse(web_access.is_public_address("fe80::1%en0"))
+        self.assertEqual(web_access.web_fetch("http://user:pw@8.8.8.8/x"),
+                         "error: an address with a user name or password cannot be read")
+
+    def test_an_error_text_hides_the_password_only(self):
+        self.assertEqual(web_access._plain_error(OSError("no https://x.com/@a/page")), "no https://x.com/@a/page")
+        self.assertEqual(web_access._plain_error(OSError("no https://u:p@x.com/a")), "no https://x.com/a")
 
 
 if __name__ == "__main__":
