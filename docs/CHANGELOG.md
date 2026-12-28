@@ -1,3 +1,9 @@
+## v1.58.0 — 2026-12-27
+
+**You can set how many inline workers run at once.**
+
+- `PUPPETMASTER_INLINE_WORKERS` sets how many workers of one job run at once in the worker mode `inline`. The default stays 8. Before, 8 was a fixed limit, and the ninth worker waited until another one ended.
+
 ## v1.57.9 — 2026-12-26
 
 **A Claude Code worker on the plan uses the plan sign-in.**

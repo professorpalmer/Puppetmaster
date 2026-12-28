@@ -57,9 +57,9 @@ _LATE_WAKE_SECONDS = 5.0
 # forever (and can't quietly run up a frontier-model bill).
 _MAX_ESCALATION_ATTEMPTS = 2
 
-# Cap concurrent in-process role workers; matches the subprocess path's
-# "all roles at once" shape while bounding thread count on wide swarms.
-_INLINE_ROLE_WORKER_POOL_CAP = 8
+# How many workers of one job run at once as threads (worker mode inline).
+_INLINE_WORKERS_ENV = "PUPPETMASTER_INLINE_WORKERS"
+_DEFAULT_INLINE_WORKERS = 8
 
 # Roles that judge or verify the system should not inherit prior promoted
 # conclusions — that would circularly feed audits their own past claims.
@@ -2901,7 +2901,8 @@ class Orchestrator:
                     f"inline worker {role!r} aborted: {type(exc).__name__}: {exc}"
                 ) from exc
 
-        pool_size = min(len(roles), _INLINE_ROLE_WORKER_POOL_CAP)
+        limit = max(1, _env_int(_INLINE_WORKERS_ENV, _DEFAULT_INLINE_WORKERS))
+        pool_size = min(len(roles), limit)
         with ThreadPoolExecutor(max_workers=pool_size) as executor:
             futures = [executor.submit(copy_context().run, _run_role, role) for role in roles]
             completed = 0
