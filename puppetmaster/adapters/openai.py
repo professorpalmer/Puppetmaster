@@ -324,7 +324,7 @@ class OpenAIAdapter:
                 "model": model,
                 "attempt_id": current_attempt(task),
                 "finish_reason": finish_reason,
-                "stdout": result_text[-_STDOUT_TAIL_CHARS:],
+                "stdout": (redact_secrets(result_text) or "")[-_STDOUT_TAIL_CHARS:],
                 "stderr": "",
                 "stdout_capture": stdout_capture,
                 "tokens_in": prompt_tokens,
@@ -357,7 +357,7 @@ class OpenAIAdapter:
                             "Treat this swarm as degraded; rerun with a stricter prompt or "
                             "inspect the repo directly before implementation."
                         ),
-                        "stdout_excerpt": result_text[:_STDOUT_HEAD_CHARS],
+                        "stdout_excerpt": (redact_secrets(result_text) or "")[:_STDOUT_HEAD_CHARS],
                         "stdout_capture": stdout_capture,
                     },
                 )

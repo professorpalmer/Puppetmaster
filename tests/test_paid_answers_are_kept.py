@@ -31,7 +31,8 @@ class PaidAnswerTests(unittest.TestCase):
     def test_a_report_that_the_output_cap_cuts_stays_whole(self):
         out, seen = self.loop([AssistantTurn(text="one, ", finish_reason="length"),
                                AssistantTurn(text="two, ", finish_reason="length"),
-                               AssistantTurn(text="three", finish_reason="stop")])
+                               AssistantTurn(text="three", finish_reason="stop"),
+                               AssistantTurn(text="\n", finish_reason="stop")])
         self.assertEqual((out[0], out[4]), ("one, two, three", "model_stopped"))
         self.assertIn(("assistant", "one, "), seen[1])
         self.assertIn(("assistant", "two, "), seen[2])
@@ -63,7 +64,7 @@ class PaidAnswerTests(unittest.TestCase):
 
     def test_a_limit_for_a_short_time_is_no_spent_quota(self):
         for text, spent in (("quota: 5 per 1.5 seconds", False), ("quota: 5 per 60s", False),
-                            ("quota per 5-minute window", False), ("quota exceeded for this month", True)):
+                            ("quota per 5-minute window", False), ("quota: 2 per 1M tokens", True), ("quota exceeded for this month", True)):
             with self.subTest(text=text):
                 self.assertIs(_is_spent_quota(ProviderError("x", reason="r", status=429, body=text)), spent)
 

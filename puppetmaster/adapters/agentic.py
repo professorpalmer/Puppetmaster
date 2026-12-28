@@ -1485,7 +1485,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     usage_total[key] += float(turn.usage.get(key, 0.0) or 0.0)
                 else:
                     usage_total[key] += int(turn.usage.get(key, 0) or 0)
-            if turn.text:
+            if (turn.text or "").strip():
                 final_text = cut_text + turn.text
             cut_text = ""
             total_tool_calls += len(turn.tool_calls)

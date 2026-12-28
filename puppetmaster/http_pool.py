@@ -204,8 +204,8 @@ def urlopen(req: urllib.request.Request, timeout: Optional[float] = None) -> Any
     resp._pool_conn = conn
     resp.url = req.full_url
     resp.msg = resp.reason
-    followed = {301, 302, 303} | ({307, 308} if req.get_method() in ("GET", "HEAD") else set())
-    if resp.status in followed:
+    # A POST is not sent again, so a redirect of one is an error with its status.
+    if resp.status in (301, 302, 303, 307, 308) and req.get_method() in ("GET", "HEAD"):
         resp.read()
         resp.close()
         return _plain_urlopen(req, timeout)

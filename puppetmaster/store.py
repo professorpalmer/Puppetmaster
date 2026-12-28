@@ -2236,7 +2236,8 @@ class SwarmStore(StoreContracts):
             if expected_binding is not None and expected_binding != binding:
                 return {"outcome": "stale_binding", "binding": asdict(binding)}
             existing = (task.payload or {}).get("failure_cut")
-            if isinstance(existing, dict):
+            # A mark of an earlier try of the task says nothing about this one.
+            if isinstance(existing, dict) and (existing.get("binding") or {}).get("generation") == task.generation:
                 # The marker is saved before the cancellation request. If that
                 # request failed (a busy store), a retry must finish it: an
                 # early return here left the worker uncancelled for good.
