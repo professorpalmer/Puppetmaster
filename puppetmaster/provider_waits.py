@@ -110,10 +110,12 @@ def _is_spent_quota(error: ProviderError) -> bool:
     if error.retry_after is not None:
         return False
     body = (error.body or "").lower()
+    if "insufficient_quota" in body:
+        return True
     if re.search(r"(?<![a-z])per[\s_-]*(?:min|sec)(?:ute|ond)?s?(?![a-z])", body):
         return False
-    return "insufficient_quota" in body or (
-        not re.search(r"(?<![a-z])rate", body)
+    return (
+        not re.search(r"(?<![a-z])rate(?:[\s_-]*limit|(?![a-z]))", body)
         # The status in the text would be read as a rate limit.
         and classify_adapter_failure("openai", re.sub(r"\b429\b", "", body)) == BILLING_OR_QUOTA
     )

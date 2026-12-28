@@ -542,7 +542,9 @@ _CAPITAL_MARKUP = re.compile(r"<([BI])>(.*?)</\1>", re.DOTALL)
 def _plain(value) -> str:
     """The text of a JSON field without the marks of a search engine; ``List<String>`` stays."""
     text = _MARKUP.sub("", _BREAK.sub(" ", str(value or "")))
-    return html.unescape(_CAPITAL_MARKUP.sub(r"\2", text))
+    while _CAPITAL_MARKUP.search(text):
+        text = _CAPITAL_MARKUP.sub(r"\2", text)
+    return html.unescape(text)
 
 
 def _dict(value) -> dict:

@@ -356,6 +356,8 @@ def _toolsets(payload: dict, default: str) -> object:
     toolsets = payload.get("toolsets", default)
     if not wants_web(payload):
         return toolsets
+    if isinstance(toolsets, (tuple, set, frozenset)):
+        toolsets = list(toolsets)
     names = [name.strip() for name in tool_list(toolsets or []).split(",") if name.strip()]
     # No list means the full default set of Hermes, which has the web.
     return toolsets if not names or "web" in map(str.lower, names) else [*names, "web"]
@@ -442,7 +444,7 @@ class HermesAdapter(CliWorkerAdapter):
             ),
             task_description=task.payload.get("codegraph_task") or task.instruction or goal,
             cwd=cwd,
-            disabled=bool(task.payload.get("disable_codegraph", False)),
+            disabled=is_on(task.payload.get("disable_codegraph", False)),
         )
         executable = task.payload.get("executable") or os.environ.get("HERMES_COMMAND") or "hermes"
         command_base = command_parts(executable)
@@ -455,10 +457,10 @@ class HermesAdapter(CliWorkerAdapter):
             toolsets=_toolsets(task.payload, DEFAULT_HERMES_IMPLEMENT_TOOLSETS),
             yolo=is_on(task.payload.get("yolo", True)),
             source=str(task.payload.get("source", "tool")),
-            quiet=bool(task.payload.get("quiet", True)),
-            cli=bool(task.payload.get("cli", True)),
-            ignore_rules=bool(task.payload.get("ignore_rules", True)),
-            safe_mode=bool(task.payload.get("safe_mode", False)),
+            quiet=is_on(task.payload.get("quiet", True)),
+            cli=is_on(task.payload.get("cli", True)),
+            ignore_rules=is_on(task.payload.get("ignore_rules", True)),
+            safe_mode=is_on(task.payload.get("safe_mode", False)),
             extra_args=task.payload.get("extra_args", []),
         )
         return CliInvocation(
@@ -671,7 +673,7 @@ class HermesAdapter(CliWorkerAdapter):
             ),
             task_description=task.payload.get("codegraph_task") or task.instruction or goal,
             cwd=cwd,
-            disabled=bool(task.payload.get("disable_codegraph", False)),
+            disabled=is_on(task.payload.get("disable_codegraph", False)),
         )
         timeout_seconds = self.timeout_for(task)
         executable = task.payload.get("executable") or os.environ.get("HERMES_COMMAND") or "hermes"
@@ -699,10 +701,10 @@ class HermesAdapter(CliWorkerAdapter):
                 toolsets=_toolsets(task.payload, DEFAULT_HERMES_ANALYZE_TOOLSETS),
                 yolo=False,
                 source=str(task.payload.get("source", "tool")),
-                quiet=bool(task.payload.get("quiet", True)),
-                cli=bool(task.payload.get("cli", True)),
-                ignore_rules=bool(task.payload.get("ignore_rules", True)),
-                safe_mode=bool(task.payload.get("safe_mode", False)),
+                quiet=is_on(task.payload.get("quiet", True)),
+                cli=is_on(task.payload.get("cli", True)),
+                ignore_rules=is_on(task.payload.get("ignore_rules", True)),
+                safe_mode=is_on(task.payload.get("safe_mode", False)),
                 extra_args=task.payload.get("extra_args", []),
             )
             # Hermes spawns a foreign Python interpreter; scrub the parent's
@@ -795,11 +797,14 @@ class HermesAdapter(CliWorkerAdapter):
         # (default on); never retries a process failure or a timeout.
         retry_recovered = False
         retry_attempted = False
-        if degraded and bool(task.payload.get("analyze_retry", True)):
+        if degraded and is_on(task.payload.get("analyze_retry", True)):
             retry_attempted = True
             retry_completed = _invoke_hermes(
                 prompt + _ANALYZE_JSON_ONLY_RETRY, "hermes_analyze_retry"
             )
+            blocked = output_limit_artifact(task, worker_id, "hermes", retry_completed)
+            if blocked is not None:
+                return [blocked]
             if not retry_completed.timed_out:
                 retry_parsed = _parse(retry_completed)
                 if retry_parsed:

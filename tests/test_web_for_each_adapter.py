@@ -24,6 +24,9 @@ class WebForEachAdapterTests(unittest.TestCase):
         self.assertEqual(tools, ["Read", "Grep", "Glob", "WebSearch", "WebFetch"])
         for own, tools in ((["Read", "WebSearch"], ["Read", "WebSearch", "WebFetch"]),
                            ("Bash(grep 'a,b':*), WebFetch", "Bash(grep 'a,b':*), WebFetch,WebSearch"),
+                           ("Read,Bash(echo (x) WebFetch),mcp__a__WebSearch",
+                            "Read,Bash(echo (x) WebFetch),mcp__a__WebSearch,WebSearch,WebFetch"),
+                           (["WebFetch(domain:a.example)"], ["WebFetch(domain:a.example)", "WebSearch"]),
                            ("", "WebSearch,WebFetch")):
             self.assertEqual(implement_allowed_tools({"allow_web": True, "allowed_tools": own}, write_capable=False), tools)
         self.assertNotIn("WebSearch", implement_allowed_tools({"allow_web": "false"}, write_capable=False))

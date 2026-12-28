@@ -2407,7 +2407,8 @@ class AgenticAdapter(FullEditWorkerAdapter):
         if _looks_binary(path):
             return "error: refusing to read an apparent binary file as text"
         text = self._read_text_cached(path)
-        lines = text.splitlines()
+        # Not splitlines(): a form feed is no line for the hashline tags.
+        lines = text.removesuffix("\n").split("\n") if text else []
         start = max(1, int(args["start_line"])) if args.get("start_line") else 1
         limit = max(1, int(args["limit"])) if args.get("limit") else len(lines)
         chunk = lines[start - 1:start - 1 + limit]
@@ -2557,7 +2558,11 @@ class AgenticAdapter(FullEditWorkerAdapter):
         old = str(args.get("old_string", ""))
         new = str(args.get("new_string", ""))
         replace_all = is_on(args.get("replace_all"))
-        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            raw = path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            return "error: this file is not UTF-8 text, and an edit here would damage it"
+        text = normalize_text(raw)
         rel = _rel(path, cwd).replace("\\", "/")
         expected_raw = args.get("expected_tag")
         if (
@@ -2572,7 +2577,9 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     f"error: StaleTagError: {rel}#{expected}: stale expected_tag — "
                     f"live file is #{live_tag}; re-read before editing"
                 )
-        count = text.count(old)
+        # The edit works on the real text, so each other line keeps its line end.
+        pattern = re.compile(re.escape(normalize_text(old)).replace("\\\n", r"(?:\r\n|\r|\n)"))
+        count = len(pattern.findall(raw))
         if count == 0:
             return "error: old_string not found (must match exactly)" + _near_miss_hint(text, old)
         if count > 1 and not replace_all:
@@ -2580,8 +2587,10 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 "error: old_string is not unique; add more surrounding context "
                 "or set replace_all=true"
             )
-        updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-        path.write_text(updated, encoding="utf-8")
+        if raw.count("\r\n") * 2 > raw.count("\n"):
+            new = normalize_text(new).replace("\n", "\r\n")
+        updated = pattern.sub(lambda _match: new, raw, count=0 if replace_all else 1)
+        path.write_bytes(updated.encode("utf-8"))
         self._invalidate_fs_cache(path)
         n = count if replace_all else 1
         if hashline_enabled():
@@ -3113,7 +3122,8 @@ def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
         if isinstance(item, dict):
             if not item.get("type"):
                 nested = item["payload"] if isinstance(item.get("payload"), dict) else {}
-                named = nested.get("type") or next(
+                claimed = "finding" if item.get("claim") or nested.get("claim") else None
+                named = nested.get("type") or claimed or next(
                     (kind for kind in ("finding", "risk", "decision") if item.get(kind) or nested.get(kind)), "finding")
                 # {"risk": {...}} keeps its form: the reader of the item unwraps it.
                 item = item if isinstance(item.get(named), dict) else {**item, "type": named}

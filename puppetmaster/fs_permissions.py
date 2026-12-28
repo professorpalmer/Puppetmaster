@@ -48,8 +48,14 @@ def chmod_private_file(path: os.PathLike[str] | str) -> None:
 
 def mkdir_private(path: Path, *, parents: bool = True, exist_ok: bool = True) -> None:
     if supports_posix_modes():
+        made = [path]
+        for parent in path.parents if parents else ():
+            if parent.exists():
+                break
+            made.append(parent)
         path.mkdir(mode=_DIR_MODE, parents=parents, exist_ok=exist_ok)
-        chmod_private_dir(path)
+        for folder in made:
+            chmod_private_dir(folder)
     else:
         path.mkdir(parents=parents, exist_ok=exist_ok)
 
@@ -92,7 +98,7 @@ def write_private_text(
             write_private_text(path, content, encoding=encoding, lock=False)
         return
     mkdir_private(path.parent)
-    temp = path.parent / ("." + path.name + "." + secrets.token_hex(12) + ".tmp")
+    temp = path.parent / ("." + secrets.token_hex(12) + ".tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
     if supports_posix_modes():
         fd = os.open(temp, flags, _FILE_MODE)

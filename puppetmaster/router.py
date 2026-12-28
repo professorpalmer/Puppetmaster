@@ -902,24 +902,6 @@ def _route_task_once(
             "No model in registry fits the cost budget for this task."
         )
 
-    # Soft tools preference for agentic tool-loop roles: when *any* eligible
-    # candidate carries the ``tools`` tag, require it and drop untagged
-    # (often reasoning-only) models. Fail-open when nothing is tagged so
-    # untagged registries keep prior behavior.
-    if task_needs_tool_calling(task):
-        tools_capable = [s for s in after_cost if TOOLS_TAG in set(s.tags)]
-        if tools_capable:
-            for spec in after_cost:
-                if TOOLS_TAG not in set(spec.tags):
-                    rejected.append(
-                        (
-                            spec,
-                            f"missing required tag {TOOLS_TAG!r} for "
-                            f"agentic tool-loop role {task.role!r}",
-                        )
-                    )
-            after_cost = tools_capable
-
     # Billing gate: when the caller forbids out-of-pocket API spend, drop every
     # model that isn't covered by a subscription the user already pays for.
     # ``unknown``-billing models are treated as not-plan here (we don't bill an
@@ -946,6 +928,24 @@ def _route_task_once(
                 "lower the task's capability need."
             )
         after_cost = after_billing
+
+    # Soft tools preference for agentic tool-loop roles: when *any* eligible
+    # candidate (after the hard gates) carries the ``tools`` tag, require it and drop untagged
+    # (often reasoning-only) models. Fail-open when nothing is tagged so
+    # untagged registries keep prior behavior.
+    if task_needs_tool_calling(task):
+        tools_capable = [s for s in after_cost if TOOLS_TAG in set(s.tags)]
+        if tools_capable:
+            for spec in after_cost:
+                if TOOLS_TAG not in set(spec.tags):
+                    rejected.append(
+                        (
+                            spec,
+                            f"missing required tag {TOOLS_TAG!r} for "
+                            f"agentic tool-loop role {task.role!r}",
+                        )
+                    )
+            after_cost = tools_capable
 
     # Same-lane prior-generation skip (issue #107). Cursor GPT-5.6 Sol must
     # not retire a Codex or agentic-codex GPT-5 row. Fail-open per lane.
@@ -1681,7 +1681,8 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
     # frozenset('openai') == {'o','p','e','n','a','i'}.
     allowed = payload.get("allowed_adapters")
     if allowed is not None:
-        allowed_adapters: Optional[frozenset[str]] = frozenset(map(canonicalize_adapter, _coerce_str_list(allowed)))
+        allowed_adapters: Optional[frozenset[str]] = frozenset(
+            canonicalize_adapter(name.strip()) for name in _coerce_str_list(allowed) if name.strip())
     else:
         from puppetmaster.platform_lock import active_allowlist
 

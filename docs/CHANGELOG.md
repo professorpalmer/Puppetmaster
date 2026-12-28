@@ -15,6 +15,8 @@
 - On macOS, a child in its own session ends with its command at the time limit also when it is a program of the system, such as `/bin/sleep`. macOS hides the environment of those programs, so the owner mark was not found. (Issue 343.)
 - A key pool in which one key has a rate limit and the last key is rejected waits for the first key. Before, the worker failed. A task with `failover_models` goes to the next model at the first 429, and a 429 that means "no credit left" fails at once.
 - A second thread that reads a file store during its first start no longer gets "no such table: projection_meta".
+- An agentic worker that edits a file with Windows line ends keeps them. Before, one edit changed each line of the file. A file that is not UTF-8 is refused; before, its other characters were damaged.
+- With `allow_api_billing: false`, auto-routing uses a model of the plan also when only a paid model has the tag `tools`. Before, it found no model.
 
 ## v1.58.0 — 2026-12-27
 

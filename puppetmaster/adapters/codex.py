@@ -217,7 +217,7 @@ class CodexAdapter(CliWorkerAdapter):
             model = str(task.payload.get("model") or _codex_home().configured_model())
             approval_policy = str(task.payload.get("approval_policy") or "never")
             ephemeral, ephemeral_source = worker_ephemeral(task.payload or {}, resumed=resume is not None)
-            skip_git_repo_check = bool(task.payload.get("skip_git_repo_check", True))
+            skip_git_repo_check = is_on(task.payload.get("skip_git_repo_check", True))
             if resume is not None:
                 command = build_codex_resume_command(
                     executable=command_base,
@@ -893,10 +893,11 @@ def _host_config(extra_args: object) -> Optional[dict]:
         if parts[index] != "-c" or index + 1 >= len(parts) or "=" not in parts[index + 1]:
             return None
         key, raw = parts[index + 1].split("=", 1)
+        raw = raw.strip()
         try:
-            value: Any = json.loads(raw)
+            value: Any = json.loads(raw) if raw not in ("NaN", "Infinity", "-Infinity") else raw
         except ValueError:
-            if raw.strip()[:1] in ("[", "{"):
+            if raw[:1] in ("[", "{"):
                 return None  # A TOML list or table that is no JSON: ``codex exec`` reads it.
             value = raw.strip("'")
         config[key.strip()] = value
@@ -1062,7 +1063,7 @@ def worker_ephemeral(payload: Mapping[str, Any], *, resumed: bool,
     if resumed:
         return False, "resume"
     if payload.get("ephemeral") is not None:
-        return bool(payload["ephemeral"]), "payload"
+        return is_on(payload["ephemeral"]), "payload"
     if payload.get("review_loop"):
         return False, "review_loop"
     raw = ((os.environ if env is None else env).get(CODEX_EPHEMERAL_ENV) or "").strip().lower()
