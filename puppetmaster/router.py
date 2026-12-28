@@ -405,31 +405,32 @@ _EASY_SIGNAL_PATTERNS = [
 
 # Vision signals. When ANY of these match the instruction, the router
 # (1) bumps the capability score (vision tasks are harder), and (2)
-# adds ``vision`` as a required tag automatically — so the picked
-# model must declare vision support in its tags. ``detailed-vision``
+# asks for a model with the tag ``vision``. The words are only a guess
+# ("take a screenshot of the page" is work for any model), so a task
+# with no such model gets the best other one. ``detailed-vision``
 # tasks (screenshots, diagrams, OCR) get an extra bump on top.
 _VISION_SIGNAL_PATTERNS = [
     (re.compile(r"\bimage\b"), 8),
     (re.compile(r"\bimages\b"), 8),
     (re.compile(r"\bphotos?\b"), 8),
-    (re.compile(r"\bvisual(ly)?\b"), 8),
+    (re.compile(r"\bvisual(ly|s)?\b"), 8),
     (re.compile(r"\bvision\b"), 10),
     (re.compile(r"\bscreenshots?\b"), 10),
     (re.compile(r"\bdiagrams?\b"), 10),
-    (re.compile(r"\bui mock(up)?\b"), 10),
+    (re.compile(r"\bui mock(up)?s?\b"), 10),
     (re.compile(r"\bocr\b"), 12),
     (re.compile(r"\bcharts?\b"), 6),
 ]
 
 _DETAILED_VISION_PATTERNS = [
-    re.compile(r"\bdetailed (image|visual|vision|diagram|chart|screenshot)\b"),
+    re.compile(r"\bdetailed (images?|visuals?|vision|diagrams?|charts?|screenshots?)\b"),
     re.compile(r"\bocr\b"),
-    re.compile(r"\bread (the|this) (screenshot|image|diagram|chart|ui mock(up)?)\b"),
+    re.compile(r"\bread (the|this|these|those) (screenshots?|images?|diagrams?|charts?|ui mock(up)?s?)\b"),
     re.compile(
-        r"\b(extract|describe) (every|all) (element|detail)s? in (the|this) (image|screenshot|diagram)\b"
+        r"\b(extract|describe) (every|all) (element|detail)s? in (the|this|these|those) (images?|screenshots?|diagrams?)\b"
     ),
     re.compile(
-        r"\b(every|all) (element|detail)s? (in|of) (the|this) (image|screenshot|diagram)\b"
+        r"\b(every|all) (element|detail)s? (in|of) (the|this|these|those) (images?|screenshots?|diagrams?)\b"
     ),
     re.compile(r"\bocr every (detail|element)\b"),
 ]
@@ -671,6 +672,16 @@ VALID_POLICIES = {
 }
 
 
+def _guessed_tags(task: TaskSignals) -> frozenset:
+    """The vision tags that the words of the instruction ask for, less those of the caller."""
+    tags = set()
+    if has_detailed_vision_signal(task.instruction):
+        tags |= {"vision", "detailed-vision"}
+    elif has_vision_signal(task.instruction):
+        tags.add("vision")
+    return frozenset(tags - set(task.required_tags))
+
+
 def _route_task_once(
     task: TaskSignals,
     registry: Iterable[ModelSpec],
@@ -680,6 +691,7 @@ def _route_task_once(
     generation_presence: Optional[Iterable[ModelSpec]] = None,
     community_observations: Optional[Iterable] = None,
     role_preferences: Optional[Mapping[str, RolePreference]] = None,
+    guessed_tags: frozenset = frozenset(),
 ) -> RoutingDecision:
     """Pick a model for ``task`` from ``registry`` using ``policy``.
 
@@ -715,14 +727,9 @@ def _route_task_once(
     tokens_out = estimate_tokens_out(task)
     need = classify_capability_needed(task)
 
-    # Auto-add vision tags when the instruction needs vision. The user
-    # can still pin explicit tags via TaskSignals.required_tags; we
-    # union with the auto-detected ones so explicit choices stay in.
-    effective_required_tags = set(task.required_tags)
-    if has_vision_signal(task.instruction):
-        effective_required_tags.add("vision")
-    if has_detailed_vision_signal(task.instruction):
-        effective_required_tags.add("detailed-vision")
+    # Vision tags come from the words of the instruction. They join the hard
+    # tags of the caller (TaskSignals.required_tags).
+    effective_required_tags = set(task.required_tags) | guessed_tags
 
     rejected: list[tuple[ModelSpec, str]] = []
 
@@ -967,14 +974,6 @@ def _route_task_once(
             "No model in registry remains after prior-generation filtering."
         )
 
-    # Snapshot the savings baseline from the strongest model that was *actually
-    # eligible for this task* — i.e. the final candidate set the pick is drawn
-    # from, after every hard constraint (platform lock, required tags, cost cap,
-    # billing gate). Computing it from the same set the pick comes from is what
-    # keeps the ledger honest: a constrained run can't be credited against (or
-    # penalised by) a model it could never have run. Stored on the decision so
-    # the ledger compares like-for-like later instead of recomputing against a
-    # possibly-changed registry.
     receipts = tuple(local_receipts or ())
 
     def _authority(spec: ModelSpec):
@@ -1009,16 +1008,6 @@ def _route_task_once(
             receipt_quality_tuple(auth),
             1 if spec.is_plan_billed else 0,
         )
-
-    _baseline_model = max(after_cost, key=_cap)
-    _baseline_tokens_in = base_tokens_in
-    _baseline_cost = _baseline_model.marginal_cost_usd(
-        _baseline_tokens_in, tokens_out
-    )
-    _baseline_nominal = _baseline_model.estimate_cost_usd(
-        _baseline_tokens_in, tokens_out
-    )
-    _baseline_id = _baseline_model.id
 
     # Tie-break helper: when ``prefer_plan_billed`` is on, a subscription-covered
     # model sorts ahead of an out-of-pocket one at equal cost/capability, so
@@ -1067,6 +1056,24 @@ def _route_task_once(
                 "Strict role preference left no model that meets capability "
                 f"{need} for role {canonical_role!r}."
             )
+
+    # Snapshot the savings baseline from the strongest model that was *actually
+    # eligible for this task* — i.e. the final candidate set the pick is drawn
+    # from, after every hard constraint (platform lock, required tags, cost cap,
+    # billing gate, strict role preference). Computing it from the same set the pick comes from is what
+    # keeps the ledger honest: a constrained run can't be credited against (or
+    # penalised by) a model it could never have run. Stored on the decision so
+    # the ledger compares like-for-like later instead of recomputing against a
+    # possibly-changed registry.
+    _baseline_model = max(after_cost, key=_cap)
+    _baseline_tokens_in = base_tokens_in
+    _baseline_cost = _baseline_model.marginal_cost_usd(
+        _baseline_tokens_in, tokens_out
+    )
+    _baseline_nominal = _baseline_model.estimate_cost_usd(
+        _baseline_tokens_in, tokens_out
+    )
+    _baseline_id = _baseline_model.id
 
     try:
         run_effort = operator_effort_profile().resolve(task.reasoning_effort)[0]
@@ -1372,6 +1379,10 @@ def _route_task_once(
                                 f"(${spec_cost:.4f} vs ${pick_cost:.4f})",
                             )
                         )
+                    elif _stale(spec) > _stale(pick):
+                        rejected.append((spec, f"older data than {pick.id}"))
+                    elif _plan_rank(spec) > _plan_rank(pick):
+                        rejected.append((spec, f"not on a plan; {pick.id} is"))
                     else:
                         # Same estimated cost as the pick — the tie-break is
                         # capability right-sizing: prefer the lower
@@ -1440,15 +1451,32 @@ def route_task(
         task.billing_payload, model, registry=authority,
         previous_adapter=task.billing_adapter,
     )["billing"]) for model in original_models)
-    production = _route_task_once(
-        task,
-        models,
-        policy=policy,
-        local_receipts=local_receipts,
-        generation_presence=generation_presence,
-        community_observations=community_observations,
-        role_preferences=role_preferences,
-    )
+
+    def route(with_policy: Optional[str]) -> RoutingDecision:
+        # The guessed tags give way one at a time, the finest one first.
+        guesses = [_guessed_tags(task)]
+        if "detailed-vision" in guesses[0]:
+            guesses.append(guesses[0] - {"detailed-vision"})
+        if guesses[-1]:
+            guesses.append(frozenset())
+        for guessed in guesses:
+            try:
+                return _route_task_once(
+                    task,
+                    models,
+                    policy=with_policy,
+                    local_receipts=local_receipts,
+                    generation_presence=generation_presence,
+                    community_observations=community_observations,
+                    role_preferences=role_preferences,
+                    guessed_tags=guessed,
+                )
+            except NoEligibleModelError:
+                if not guessed:
+                    raise
+        raise AssertionError("the last try has no guessed tag")
+
+    production = route(policy)
     production = replace(production, registry_billing=next(
         model.billing for model in authority if model.id == production.model.id
     ))
@@ -1458,15 +1486,7 @@ def route_task(
         raise ValueError(
             f"unknown shadow_policy {shadow_policy!r}; expected one of {VALID_POLICIES}"
         )
-    counterfactual = _route_task_once(
-        task,
-        models,
-        policy=shadow_policy,
-        local_receipts=local_receipts,
-        generation_presence=generation_presence,
-        community_observations=community_observations,
-        role_preferences=role_preferences,
-    )
+    counterfactual = route(shadow_policy)
     from puppetmaster.shadow_routing import shadow_evidence
 
     return replace(

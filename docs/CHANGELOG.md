@@ -1,3 +1,11 @@
+## v1.59.1 — 2026-12-28
+
+**A word in a task no longer stops its worker.**
+
+- Words such as "screenshot", "image" or "chart" in a task ask for a model with the tag `vision`. When no model that can run has the tag, auto-routing now picks the best other model. Before, the worker failed with "No model in registry has all required tags ['vision']". A tag that the caller sets in `required_tags` stays a hard rule.
+- A task with a word for a detailed view ("OCR", "read the screenshots") takes a plain vision model when no model has the tag `detailed-vision`. The plural forms of these words count now.
+- With a strict role preference, the savings reference is a model that the preference allows. A model that lost only because it is not on a plan says so in the routing record.
+
 ## v1.59.0 — 2026-12-27
 
 **No limit on the number of workers, web search for agentic workers, and 50 workers on one key.**
