@@ -280,7 +280,9 @@ class CodegraphIndexLogIsolationTests(unittest.TestCase):
             process.poll.return_value = None
             return process
 
+        released = []
         lock = MagicMock()
+        lock.release = lambda: released.append(1)
         with TemporaryDirectory() as tmp:
             args = {"cwd": tmp, "state_dir": ".pm-test"}
             with patch(
@@ -312,7 +314,8 @@ class CodegraphIndexLogIsolationTests(unittest.TestCase):
             self.assertEqual(len(stderr_paths), len(set(stderr_paths)))
             for run_id in run_ids:
                 _assert_prefixed_run_id(self, run_id, "codegraph_index")
-            self.assertEqual(lock.release.call_count, 16)
+            # Not ``call_count``: the counter of a mock loses calls that come at the same time.
+            self.assertEqual(len(released), 16)
 
 
 class SwarmLaunchLogIsolationTests(unittest.TestCase):
