@@ -58,7 +58,7 @@ _LATE_WAKE_SECONDS = 5.0
 # forever (and can't quietly run up a frontier-model bill).
 _MAX_ESCALATION_ATTEMPTS = 2
 # A task behind a failed one waits, or the store ended it with that failure.
-_WAITS_BEHIND = (TaskStatus.BLOCKED, TaskStatus.FAILED)
+_WAITS_BEHIND = (TaskStatus.BLOCKED, TaskStatus.QUEUED, TaskStatus.FAILED)
 
 # Limits how many workers of one job run at once as threads (worker mode
 # inline). Not set: no limit, each ready worker runs.
@@ -1737,7 +1737,12 @@ class Orchestrator:
         artifacts: Optional[list[Artifact]] = None,
     ) -> dict[str, str]:
         """Map task_id -> recoverable failure class of the task's current attempt."""
-        return self.store.recoverable_failures(job.id, artifacts=artifacts)
+        # An ``on_fail`` edge that was applied is final: no fallback multiplies it.
+        settled = {task.id for task in self.store.list_tasks(job.id)
+                   if task.status == TaskStatus.FAILED and task_failure_policy(task.payload) is not None
+                   and not failure_policy_pending(task)}
+        return {task_id: failure for task_id, failure
+                in self.store.recoverable_failures(job.id, artifacts=artifacts).items() if task_id not in settled}
 
     def _incomplete_tasks_error(self, job: Job, allowed_task_ids: set[str]) -> RuntimeError:
         message = "swarm exited with incomplete tasks"
@@ -1764,7 +1769,7 @@ class Orchestrator:
             pass
         return [
             f"{task.role} {task.id} {task.status.value}"
-            + (f" ({reasons[task.id]})" if task.id in reasons else "")
+            + (f" ({reasons[task.id]})" if task.status == TaskStatus.FAILED and task.id in reasons else "")
             for task in self.store.list_tasks(job.id)
             if task.status not in SATISFIED_TASK_STATUSES
             and (allowed_task_ids is None or task.id in allowed_task_ids)
@@ -1773,12 +1778,14 @@ class Orchestrator:
     def _ready_tasks(self, job: Job, allowed_task_ids: set[str]) -> list[Task]:
         """The tasks that a worker can take or has. A Stop keeps a waiting task from its start."""
         tasks = self.store.list_tasks(job.id)
+        by_id = {task.id: task for task in tasks}
         stopped = self.store.stopped_tasks(job.id, tasks)
         return [
             task for task in tasks
             if task.id in allowed_task_ids and (
                 task.status == TaskStatus.RUNNING
-                or (task.status == TaskStatus.QUEUED and task.id not in stopped))
+                or (task.status == TaskStatus.QUEUED and task.id not in stopped
+                    and self.store.dependencies_complete(task, by_id)))
         ]
 
     def _settle_end(self, job: Job, allowed_task_ids: set[str]) -> None:
@@ -1831,7 +1838,7 @@ class Orchestrator:
             seen.add(task.id)
             for dep_id in task.depends_on:
                 dep = by_id.get(dep_id)
-                if dep is None:
+                if dep is None or dep.status in SATISFIED_TASK_STATUSES:
                     continue
                 if dep.id in recoverable:
                     return True

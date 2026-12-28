@@ -811,10 +811,13 @@ class WorkerRuntime:
 
     def _has_role_work(self, *, running_peers: bool = True) -> bool:
         queued = []
-        for task in self.store.list_tasks(self.job_id):
+        tasks = self.store.list_tasks(self.job_id)
+        failed = {task.id for task in tasks if task.status == TaskStatus.FAILED}
+        for task in tasks:
             if self.role is not None and task.role != self.role:
                 continue
-            if task.status == TaskStatus.QUEUED:
+            # A follow-up behind a failed task waits for the supervisor, not for a worker.
+            if task.status == TaskStatus.QUEUED and failed.isdisjoint(task.depends_on):
                 queued.append(task)
             # The own task stays RUNNING while its completion is not published.
             if task.status == TaskStatus.RUNNING and (running_peers or task.lease_owner == self.worker_id):

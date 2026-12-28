@@ -257,14 +257,16 @@ def _write_run_unfinished(artifacts: list[Artifact]) -> str:
                 and "worker_diff_present" in _payload(a)]
     if not any(_write_capable(p) for p in receipts):
         return ""
-    verdicts = [_payload(a) for a in artifacts if a.type == ArtifactType.VERIFICATION
-                and _payload(a).get("kind") == "worker_verdict"]
+    # The last verdict of each task: a good one does not hide the FAIL of another worker.
+    verdicts = {a.task_id: _payload(a) for a in artifacts if a.type == ArtifactType.VERIFICATION
+                and _payload(a).get("kind") == "worker_verdict"}
     if not verdicts:
         return "unverified: the edit worker did not report whether it finished (no VERDICT)"
-    verdict = str(verdicts[-1].get("verdict") or "").upper()
-    if verdict in ("FAIL", "PARTIAL"):
-        reason = str(verdicts[-1].get("reason") or "").strip()
-        return f"worker reported {verdict}" + (f": {reason[:200]}" if reason else "")
+    for payload in verdicts.values():
+        verdict = str(payload.get("verdict") or "").upper()
+        if verdict in ("FAIL", "PARTIAL"):
+            reason = str(payload.get("reason") or "").strip()
+            return f"worker reported {verdict}" + (f": {reason[:200]}" if reason else "")
     return ""
 
 

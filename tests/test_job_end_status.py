@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -14,11 +15,13 @@ from unittest import mock
 
 from puppetmaster.cli.helpers import finalize_cli_run
 from puppetmaster.delivery import delivery_verdict, unfinished_work
-from puppetmaster.models import JobStatus, Task, TaskStatus
+from puppetmaster.models import Artifact, ArtifactType, JobStatus, Task, TaskStatus
 from puppetmaster.orchestrator import Orchestrator
+from puppetmaster.quality import assess_run_quality
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.store import SwarmStore
 from puppetmaster.store_contracts import task_binding
+from puppetmaster.worker_runtime import WorkerRuntime
 from puppetmaster.workers import WorkerSpec
 
 GOOD, BAD, SLOW = "print('ok')", "import sys; sys.exit(3)", "import time; time.sleep(60)"
@@ -136,6 +139,8 @@ class PartialFailureTests(_Job):
 
         self.assertEqual(verdict(TaskStatus.COMPLETE, TaskStatus.FAILED), "degraded")
         self.assertEqual(verdict(TaskStatus.COMPLETE, TaskStatus.BLOCKED), "blocked")
+        self.assertEqual(verdict(TaskStatus.FAILED), "blocked")
+        self.assertEqual(delivery_verdict("unheard-of", quality="ok")["verdict"], "blocked")
         self.assertEqual(verdict(TaskStatus.COMPLETE, TaskStatus.SKIPPED), "delivered")
         result = SimpleNamespace(
             job=SimpleNamespace(id="j", status=JobStatus.COMPLETE), artifacts=[], summary_path=self.root,
@@ -158,6 +163,53 @@ class PartialFailureTests(_Job):
             run, [self.spec("good", GOOD), self.spec("bad", BAD)], "key", "goal")
         self.assertEqual(store.get_job(job_id).status, JobStatus.COMPLETE)
         self.assertRegex(error, r"^bad task_\w+ failed \(.+\)$")
+
+
+    def test_a_follow_up_waits_for_its_parent_and_does_not_hold_the_job(self) -> None:
+        for backend in (SQLiteSwarmStore, SwarmStore):
+            with self.subTest(backend.__name__):
+                store = backend(self.root / backend.__name__)
+                job = store.create_job("goal")
+                parent, child = Task(job.id, "p", "x"), Task(job.id, "c", "x")
+                child.depends_on.append(parent.id)
+                store.save_tasks([parent, child])
+                orchestrator, both = Orchestrator(store), {parent.id, child.id}
+                running = store.claim_task(parent.id, "w", 60)
+                self.assertEqual([t.id for t in orchestrator._ready_tasks(job, both)], [parent.id])
+                store.update_task_status(running, TaskStatus.FAILED, worker_id="w")
+                self.assertEqual(orchestrator._ready_tasks(job, both), [])
+                self.assertFalse(WorkerRuntime(store, job.id, "c", "w2")._has_role_work())
+                self.assertTrue(orchestrator._should_fail_closed(job, both))
+
+    def test_an_abort_with_a_quota_failure_is_final(self) -> None:
+        store = SwarmStore(self.root / "state")
+        job = store.create_job("goal")
+        good = Task(job.id, "good", "x", status=TaskStatus.COMPLETE)
+        bad = Task(job.id, "bad", "x", status=TaskStatus.FAILED, payload={"failure_policy": "abort"})
+        store.save_tasks([good, bad])
+        store.save_artifact(Artifact(
+            job_id=job.id, task_id=bad.id, type=ArtifactType.VERIFICATION, created_by="w", confidence=1.0,
+            evidence=["e"], payload={"check": "run", "result": "blocked", "failure": "billing_or_quota"}))
+        orchestrator = Orchestrator(store)
+        self.assertFalse(orchestrator._should_fail_closed(job, {good.id, bad.id}), "the edge is not applied yet")
+        store.save_task(replace(bad, payload={**bad.payload, "failure_policy_handled_generation": bad.generation}))
+        self.assertEqual(orchestrator._recoverable_failure_by_task(job), {})
+        self.assertTrue(orchestrator._should_fail_closed(job, {good.id, bad.id}))
+
+    def test_a_good_verdict_does_not_hide_a_bad_one(self) -> None:
+        def artifact(task, **payload):
+            return Artifact(job_id="j", task_id=task, type=ArtifactType.VERIFICATION, created_by="w",
+                            confidence=1.0, evidence=[], payload=payload)
+
+        def quality(*verdicts):
+            finding = Artifact(job_id="j", task_id="a", type=ArtifactType.FINDING, created_by="w",
+                               confidence=1.0, evidence=[], payload={"claim": "c"})
+            edit = artifact("a", write_capable=True, worker_diff_present=True)
+            return assess_run_quality([finding, edit] + [
+                artifact(task, kind="worker_verdict", verdict=verdict) for task, verdict in verdicts])["quality"]
+
+        self.assertEqual(quality(("a", "FAIL"), ("b", "PASS")), "degraded")
+        self.assertEqual(quality(("a", "FAIL"), ("a", "PASS")), "ok", "a repair that passed")
 
 
 class StoppedJobTests(_Job):

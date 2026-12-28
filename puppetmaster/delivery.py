@@ -9,9 +9,10 @@ from puppetmaster.models import DeliveryVerdict, JobStatus, TaskStatus, task_is_
 
 def unfinished_work(tasks: Iterable[Any]) -> dict[str, bool]:
     """The ``incomplete_tasks`` and ``partial`` facts of a job's tasks."""
-    unfinished = [task.status for task in tasks if not task_is_satisfied(task.status)]
+    statuses = [task.status for task in tasks]
+    unfinished = {status for status in statuses if not task_is_satisfied(status)}
     return {"incomplete_tasks": bool(unfinished),
-            "partial": all(status == TaskStatus.FAILED for status in unfinished)}
+            "partial": unfinished == {TaskStatus.FAILED} and TaskStatus.COMPLETE in statuses}
 
 
 def delivery_verdict(
@@ -25,13 +26,13 @@ def delivery_verdict(
 ) -> dict[str, Any]:
     """Return one conservative operator verdict without hiding raw status.
 
-    ``partial``: each unfinished task failed, so the others' results are all there is.
+    ``partial``: each unfinished task failed, and another one completed.
     """
     raw = str(status)
     stale = list(stale_tasks)
     if raw in {str(JobStatus.QUEUED), str(JobStatus.RUNNING), str(JobStatus.STITCHING)}:
         verdict = DeliveryVerdict.PENDING
-    elif raw in {str(JobStatus.FAILED), str(JobStatus.STALLED), str(JobStatus.CANCELLED)}:
+    elif raw != str(JobStatus.COMPLETE):
         verdict = DeliveryVerdict.BLOCKED
     elif (
         stale
