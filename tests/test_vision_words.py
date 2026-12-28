@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from puppetmaster.model_registry import ModelSpec
-from puppetmaster.router import NoEligibleModelError, TaskSignals, route_task
+from puppetmaster.router import NoEligibleModelError, TaskSignals, has_detailed_vision_signal, route_task
 
 TASK = "Redesign the landing page. Read this screenshot and check the chart."
 
@@ -40,3 +40,14 @@ class VisionWordTests(unittest.TestCase):
     def test_a_tag_of_the_caller_stays_hard(self) -> None:
         with self.assertRaises(NoEligibleModelError):
             self._route([_model("text")], required_tags=["vision"])
+
+    def test_a_vision_model_with_no_detail_tag_still_wins(self) -> None:
+        models = [_model("text", cost=0.01), _model("eyes", "vision")]
+        for text in ("Describe the screenshot.", "Read these screenshots.", "OCR the screenshot."):
+            task = TaskSignals(instruction=text, role="implement")
+            self.assertEqual(route_task(task, models, policy="balanced").model.id, "eyes", text)
+
+    def test_more_than_one_picture_counts_as_detail(self) -> None:
+        for text in ("describe the detailed diagrams", "read the screenshots", "all details in these images"):
+            self.assertTrue(has_detailed_vision_signal(text), text)
+        self.assertFalse(has_detailed_vision_signal("take screenshots of the page"))

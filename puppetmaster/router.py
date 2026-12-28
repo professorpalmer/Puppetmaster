@@ -423,14 +423,14 @@ _VISION_SIGNAL_PATTERNS = [
 ]
 
 _DETAILED_VISION_PATTERNS = [
-    re.compile(r"\bdetailed (image|visual|vision|diagram|chart|screenshot)\b"),
+    re.compile(r"\bdetailed (images?|visuals?|vision|diagrams?|charts?|screenshots?)\b"),
     re.compile(r"\bocr\b"),
-    re.compile(r"\bread (the|this) (screenshot|image|diagram|chart|ui mock(up)?)\b"),
+    re.compile(r"\bread (the|this|these|those) (screenshots?|images?|diagrams?|charts?|ui mock(up)?s?)\b"),
     re.compile(
-        r"\b(extract|describe) (every|all) (element|detail)s? in (the|this) (image|screenshot|diagram)\b"
+        r"\b(extract|describe) (every|all) (element|detail)s? in (the|this|these|those) (images?|screenshots?|diagrams?)\b"
     ),
     re.compile(
-        r"\b(every|all) (element|detail)s? (in|of) (the|this) (image|screenshot|diagram)\b"
+        r"\b(every|all) (element|detail)s? (in|of) (the|this|these|those) (images?|screenshots?|diagrams?)\b"
     ),
     re.compile(r"\bocr every (detail|element)\b"),
 ]
@@ -672,14 +672,14 @@ VALID_POLICIES = {
 }
 
 
-def _guessed_tags(task: TaskSignals) -> set:
+def _guessed_tags(task: TaskSignals) -> frozenset:
     """The vision tags that the words of the instruction ask for, less those of the caller."""
     tags = set()
     if has_vision_signal(task.instruction):
         tags.add("vision")
     if has_detailed_vision_signal(task.instruction):
         tags.add("detailed-vision")
-    return tags - set(task.required_tags)
+    return frozenset(tags - set(task.required_tags))
 
 
 def _route_task_once(
@@ -691,7 +691,7 @@ def _route_task_once(
     generation_presence: Optional[Iterable[ModelSpec]] = None,
     community_observations: Optional[Iterable] = None,
     role_preferences: Optional[Mapping[str, RolePreference]] = None,
-    guess_tags: bool = True,
+    guessed_tags: frozenset = frozenset(),
 ) -> RoutingDecision:
     """Pick a model for ``task`` from ``registry`` using ``policy``.
 
@@ -729,9 +729,7 @@ def _route_task_once(
 
     # Vision tags come from the words of the instruction. They join the hard
     # tags of the caller (TaskSignals.required_tags).
-    effective_required_tags = set(task.required_tags)
-    if guess_tags:
-        effective_required_tags |= _guessed_tags(task)
+    effective_required_tags = set(task.required_tags) | guessed_tags
 
     rejected: list[tuple[ModelSpec, str]] = []
 
@@ -1451,24 +1449,28 @@ def route_task(
     )["billing"]) for model in original_models)
 
     def route(with_policy: Optional[str]) -> RoutingDecision:
-        def once(guess_tags: bool) -> RoutingDecision:
-            return _route_task_once(
-                task,
-                models,
-                policy=with_policy,
-                local_receipts=local_receipts,
-                generation_presence=generation_presence,
-                community_observations=community_observations,
-                role_preferences=role_preferences,
-                guess_tags=guess_tags,
-            )
-
-        try:
-            return once(True)
-        except NoEligibleModelError:
-            if not _guessed_tags(task):
-                raise
-        return once(False)
+        # The guessed tags give way one at a time, the finest one first.
+        guesses = [_guessed_tags(task)]
+        if "detailed-vision" in guesses[0]:
+            guesses.append(guesses[0] - {"detailed-vision"})
+        if guesses[-1]:
+            guesses.append(frozenset())
+        for guessed in guesses:
+            try:
+                return _route_task_once(
+                    task,
+                    models,
+                    policy=with_policy,
+                    local_receipts=local_receipts,
+                    generation_presence=generation_presence,
+                    community_observations=community_observations,
+                    role_preferences=role_preferences,
+                    guessed_tags=guessed,
+                )
+            except NoEligibleModelError:
+                if not guessed:
+                    raise
+        raise AssertionError("the last try has no guessed tag")
 
     production = route(policy)
     production = replace(production, registry_billing=next(

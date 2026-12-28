@@ -3,6 +3,7 @@
 **A word in a task no longer stops its worker.**
 
 - Words such as "screenshot", "image" or "chart" in a task ask for a model with the tag `vision`. When no model that can run has the tag, auto-routing now picks the best other model. Before, the worker failed with "No model in registry has all required tags ['vision']". A tag that the caller sets in `required_tags` stays a hard rule.
+- A task with a word for a detailed view ("OCR", "read the screenshots") takes a plain vision model when no model has the tag `detailed-vision`. The plural forms of these words count now.
 
 ## v1.59.0 — 2026-12-27
 
