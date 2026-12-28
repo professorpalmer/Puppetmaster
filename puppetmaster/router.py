@@ -359,6 +359,8 @@ class TaskSignals:
     # is the default for unlocked users. Populated from ``platform_lock`` by
     # the signal builders so the restriction applies everywhere routing runs.
     allowed_adapters: Optional[frozenset[str]] = None
+    # The task must search the web, so only an adapter that can do it is eligible.
+    needs_web: bool = False
     # Explicit allowlist of model identities for auto-routing. Accepts registry
     # ids (``cursor/grok-4-5``), adapter model names (``grok-4.5``), and
     # slug-equivalent forms. ``None`` means unrestricted; an explicit empty
@@ -409,14 +411,14 @@ _EASY_SIGNAL_PATTERNS = [
 _VISION_SIGNAL_PATTERNS = [
     (re.compile(r"\bimage\b"), 8),
     (re.compile(r"\bimages\b"), 8),
-    (re.compile(r"\bphoto\b"), 8),
+    (re.compile(r"\bphotos?\b"), 8),
     (re.compile(r"\bvisual(ly)?\b"), 8),
     (re.compile(r"\bvision\b"), 10),
-    (re.compile(r"\bscreenshot\b"), 10),
-    (re.compile(r"\bdiagram\b"), 10),
+    (re.compile(r"\bscreenshots?\b"), 10),
+    (re.compile(r"\bdiagrams?\b"), 10),
     (re.compile(r"\bui mock(up)?\b"), 10),
     (re.compile(r"\bocr\b"), 12),
-    (re.compile(r"\bchart\b"), 6),
+    (re.compile(r"\bcharts?\b"), 6),
 ]
 
 _DETAILED_VISION_PATTERNS = [
@@ -785,6 +787,18 @@ def _route_task_once(
             )
         candidates = after_platform
 
+    if task.needs_web:
+        from puppetmaster.adapters.registry import has_web_access, no_web_access_reason
+
+        rejected.extend((spec, no_web_access_reason(spec.adapter))
+                        for spec in candidates if not has_web_access(spec.adapter))
+        candidates = [spec for spec in candidates if has_web_access(spec.adapter)]
+        if not candidates:
+            raise NoEligibleModelError(
+                "No enabled model can search the web, and the task has payload.allow_web. "
+                "Enable a model of an adapter with web access: agentic, claude-code, codex or hermes."
+            )
+
     # Key-aware filter for standalone (agentic) models: a direct-API model can
     # only run if its stamped provider actually has a usable credential right
     # now. This is the direct-API analogue of the platform lock -- it drops a
@@ -888,24 +902,6 @@ def _route_task_once(
             "No model in registry fits the cost budget for this task."
         )
 
-    # Soft tools preference for agentic tool-loop roles: when *any* eligible
-    # candidate carries the ``tools`` tag, require it and drop untagged
-    # (often reasoning-only) models. Fail-open when nothing is tagged so
-    # untagged registries keep prior behavior.
-    if task_needs_tool_calling(task):
-        tools_capable = [s for s in after_cost if TOOLS_TAG in set(s.tags)]
-        if tools_capable:
-            for spec in after_cost:
-                if TOOLS_TAG not in set(spec.tags):
-                    rejected.append(
-                        (
-                            spec,
-                            f"missing required tag {TOOLS_TAG!r} for "
-                            f"agentic tool-loop role {task.role!r}",
-                        )
-                    )
-            after_cost = tools_capable
-
     # Billing gate: when the caller forbids out-of-pocket API spend, drop every
     # model that isn't covered by a subscription the user already pays for.
     # ``unknown``-billing models are treated as not-plan here (we don't bill an
@@ -932,6 +928,24 @@ def _route_task_once(
                 "lower the task's capability need."
             )
         after_cost = after_billing
+
+    # Soft tools preference for agentic tool-loop roles: when *any* eligible
+    # candidate (after the hard gates) carries the ``tools`` tag, require it and drop untagged
+    # (often reasoning-only) models. Fail-open when nothing is tagged so
+    # untagged registries keep prior behavior.
+    if task_needs_tool_calling(task):
+        tools_capable = [s for s in after_cost if TOOLS_TAG in set(s.tags)]
+        if tools_capable:
+            for spec in after_cost:
+                if TOOLS_TAG not in set(spec.tags):
+                    rejected.append(
+                        (
+                            spec,
+                            f"missing required tag {TOOLS_TAG!r} for "
+                            f"agentic tool-loop role {task.role!r}",
+                        )
+                    )
+            after_cost = tools_capable
 
     # Same-lane prior-generation skip (issue #107). Cursor GPT-5.6 Sol must
     # not retire a Codex or agentic-codex GPT-5 row. Fail-open per lane.
@@ -1655,6 +1669,9 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
     * ``adapter_enrichment_tokens`` — exact additive adapter prompt overhead
     * ``strict_capability`` — fail closed when no eligible model clears need
     """
+    from puppetmaster.adapters import wants_web
+    from puppetmaster.platform_lock import canonicalize_adapter
+
     payload = getattr(spec, "payload", {}) or {}
     instruction = instruction_override or getattr(spec, "instruction", "") or ""
     payload_size_chars = _nested_payload_string_chars(payload)
@@ -1664,7 +1681,8 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
     # frozenset('openai') == {'o','p','e','n','a','i'}.
     allowed = payload.get("allowed_adapters")
     if allowed is not None:
-        allowed_adapters: Optional[frozenset[str]] = frozenset(_coerce_str_list(allowed))
+        allowed_adapters: Optional[frozenset[str]] = frozenset(
+            canonicalize_adapter(name.strip()) for name in _coerce_str_list(allowed) if name.strip())
     else:
         from puppetmaster.platform_lock import active_allowlist
 
@@ -1703,6 +1721,7 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
         prefer_plan_billed=_coerce_bool(payload.get("prefer_plan_billed"), True),
         allow_api_billing=_coerce_bool(payload.get("allow_api_billing"), True),
         allowed_adapters=allowed_adapters,
+        needs_web=wants_web(payload),
         allowed_model_ids=allowed_model_ids,
         prefer_model_id=(
             str(payload.get("prefer_model_id") or "").strip() or None

@@ -58,12 +58,14 @@ from ._base import (
     dirty_worktree_guard,
     dirty_worktree_paths_note,
     failure_verification,
+    is_on,
     make_patch_artifact,
     missing_cli_artifact,
     resolve_command,
     snapshot_has_diff,
     tool_list,
     verification_artifact,
+    wants_web,
 )
 from puppetmaster.ports import apply_worktree_ports
 

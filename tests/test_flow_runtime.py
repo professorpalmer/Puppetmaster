@@ -791,6 +791,17 @@ class MapTests(Base):
         self.assertEqual(second["verdict"], "PASS")
         self.assertEqual(run.outputs["regions"].splitlines()[0], "map regions: 4/4 items passed")
 
+    def test_all_items_run_at_once_without_a_limit(self):
+        all_run = threading.Barrier(20)
+
+        def item_execute(node, run, prev):
+            all_run.wait(30)  # Raises when fewer than all items run at once.
+            return NodeOutcome(ok=True, verdict="PASS")
+
+        run = self.start(graph([{"id": "m", "kind": "map", "items": [f"r{n}" for n in range(20)],
+                                 "node": {"kind": "judge", "task": "check {{item}}"}}]), self.map_executor(item_execute))
+        self.assertEqual(run.status, "done", run.reason)
+
     def test_items_learn_their_peers_scopes_and_the_reason_names_failures(self):
         g = graph([{"id": "m", "kind": "map", "items": ["a1", "b2"],
                     "node": {"kind": "agent", "task": "build {{item}}", "files": ["src/{{item}}.py"]}}])

@@ -1193,11 +1193,13 @@ class AgenticLoopTests(unittest.TestCase):
             payload={"cwd": tmp.name, "provider": "anthropic", "model": "m", "disable_codegraph": True},
         )
         with mock.patch.object(agentic, "provider_chat", side_effect=fake_chat):
-            arts = self.adapter().run(task, task.instruction, "w1")
+            with self.assertRaises(cancellation.JobCancelled) as stopped:
+                self.adapter().run(task, task.instruction, "w1")
 
         self.assertEqual(calls["n"], 1)
-        verif = next(a for a in arts if a.type == ArtifactType.VERIFICATION)
-        self.assertEqual(verif.payload["stop_reason"], "cancelled")
+        partial = stopped.exception.partial
+        self.assertEqual((partial["stop_reason"], partial["turns"], partial["tokens_in"]), ("cancelled", 1, 1))
+        self.assertTrue(partial["usage_known"], "no call was cut")
 
     def test_cancelled_delta_sink_aborts_stream(self) -> None:
         from puppetmaster import cancellation

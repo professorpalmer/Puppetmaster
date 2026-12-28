@@ -123,9 +123,9 @@ _BASE_RULES: Tuple[Rule, ...] = (
     (_any("not authenticated", "please login", "hermes login", "missing credentials"), NOT_AUTHENTICATED),
     (_any("cursor_api_key"), NOT_AUTHENTICATED),
     (_matches(_AUTH_DIAGNOSIS), NOT_AUTHENTICATED),
-    (_any("context length", "maximum context", "context window"), CONTEXT_LENGTH_EXCEEDED),
+    (_any("context length", "context_length", "maximum context", "context window"), CONTEXT_LENGTH_EXCEEDED),
     (_any("rate limit"), RATE_LIMIT),
-    (_matches(r"(?<![\w.])429(?![\w.])"), RATE_LIMIT),
+    (_matches(r"(?<![\w.])429(?!\.?\w)"), RATE_LIMIT),
     (_any("billing", "quota", "credit"), BILLING_OR_QUOTA),
     (_any("model_not_found"), MODEL_UNAVAILABLE),
     (_model_unavailable, MODEL_UNAVAILABLE),
@@ -333,6 +333,8 @@ def classify_provider_failure(
         except ValueError:
             pass
 
+    if http_status == 429:
+        return RATE_LIMIT
     # Relay 401 "blocked by upstream" is not a rejected local key — classify
     # as a retryable server/upstream failure so health state does not
     # disconnect a valid subscription credential.
@@ -347,8 +349,8 @@ def classify_provider_failure(
         return FORBIDDEN
     if http_status == 404:
         return MODEL_UNAVAILABLE
-    if http_status == 429:
-        return RATE_LIMIT
+    if http_status == 408:
+        return TIMEOUT
     if http_status is not None and 500 <= http_status < 600:
         return SERVER_ERROR
     if http_status is not None and 400 <= http_status < 500:

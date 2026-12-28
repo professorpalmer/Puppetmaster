@@ -363,7 +363,7 @@ class BudgetRuntimeContract:
         self.configure(BudgetPolicy(max_attempts=1))
         with mock.patch('puppetmaster.adapters.agentic.provider_chat',
                         side_effect=ProviderError('retry', status=500, reason='server_error')) as call, \
-                mock.patch('puppetmaster.adapters.agentic.time.sleep'), \
+                mock.patch('time.sleep'), \
                 mock.patch('puppetmaster.adapters.agentic.provider_key_pool', return_value=['test']):
             self.run_adapter(ProviderAdapter())
         self.assertEqual(call.call_count, 1)
@@ -374,7 +374,7 @@ class BudgetRuntimeContract:
         error = ProviderError('retry', status=500, reason='http_status:500')
         turn = AssistantTurn(text='ok', tool_calls=[], usage={'prompt_tokens': 2})
         with mock.patch('puppetmaster.adapters.agentic.provider_chat', side_effect=[error, turn]) as call, \
-                mock.patch('puppetmaster.adapters.agentic.time.sleep'), \
+                mock.patch('time.sleep'), \
                 mock.patch('puppetmaster.adapters.agentic.get_provider_circuit_breaker'), \
                 mock.patch('puppetmaster.rate_limit_state.admit_or_raise'):
             self.run_adapter(ProviderAdapter())

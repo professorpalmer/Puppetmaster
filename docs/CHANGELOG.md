@@ -1,3 +1,30 @@
+## v1.59.0 — 2026-12-27
+
+**No limit on the number of workers, web search for agentic workers, and 50 workers on one key.**
+
+- An inline job runs all its ready workers at once. Before, it ran 8. `PUPPETMASTER_INLINE_WORKERS` still sets a limit when you want one. A flow `map` runs all its items at once; before, 8 without a `concurrency`. Workers that write the same files still wait for each other.
+- Several workers of one job can have the same role name. Before, only the last of them ran and the others were lost with no message. A dependency on such a name waits for all of them.
+- The limit of 64 follow-up tasks counts only the tasks that workers add. Before, it counted all tasks, so a job with more than 64 workers got no follow-up task.
+- `payload.allow_web` gives an agentic worker `web_search`. It needs no key, but the general search site can refuse a program after a small number of searches. Then all workers use the search of Wikipedia for some time, and the answer says so. For a research swarm, set `PUPPETMASTER_WEB_SEARCH_URL` to a search service of your own, for example SearXNG or Brave Search.
+- `payload.allow_web` also works with `claude-code` (`WebSearch` and `WebFetch` get a permission rule), `codex` (live web search) and `hermes` (toolset `web`). An adapter with no web access refuses the task before a worker starts, and auto-routing does not pick it.
+- `payload.read_only` gives a Codex worker the read-only sandbox, as `payload.sandbox: "read-only"` does.
+- A Stop works on a large and busy swarm. `request_cancellation` has no limit of 200 tasks. With `follow=True` it stops a task that started or ended after its binding was read, and never a later attempt. A Stop that comes in the middle of a claim is not lost (SQLite store).
+- `web_fetch` gives the readable text of a page and not its HTML, with a limit for its size. It refuses private, loopback and metadata addresses, also after a redirect. Before, it had no such check.
+- Many workers on one key: a 429 answer no longer opens the circuit breaker, and it no longer ends a worker after two retries. The worker waits for `Retry-After`, or for a random time that grows, for up to 900 s (`payload.rate_limit_wait_seconds`). A cancel ends the wait within a second. The event `provider.waiting` shows a long wait.
+- An inline job with many workers uses far less processor time for its state. The workers keep their database connections open while the job runs, and threads of one process take turns to write. With 50 workers on a test provider: 48 s of processor time before, 5 s now, and no more "database is locked".
+- On macOS, a child in its own session ends with its command at the time limit also when it is a program of the system, such as `/bin/sleep`. macOS hides the environment of those programs, so the owner mark was not found. (Issue 343.)
+- A key pool in which one key has a rate limit and the last key is rejected waits for the first key. Before, the worker failed. A task with `failover_models` goes to the next model at the first 429, and a 429 that means "no credit left" fails at once.
+- A second thread that reads a file store during its first start no longer gets "no such table: projection_meta".
+- An agentic worker that edits a file with Windows line ends keeps them. Before, one edit changed each line of the file. A file that is not UTF-8 is refused; before, its other characters were damaged.
+- A Stop ends an agentic worker that waits for a model. One thread of the process looks once a second, with one read for each job, and closes the connections of the stopped workers. Before, a silent provider could hold a Stop until the timeout of the call. The lookup of a host name is the one part that cannot be cut.
+- A stopped agentic worker counts as stopped, as a stopped CLI worker does. It has one receipt (`check: cancellation`) with the tokens of the calls that ended, and an editor keeps its patch. `usage_unknown_reason: last_call_stopped` says that the cost of the cut call is not known. Before, the task was `complete`, with a RISK about missing findings.
+- When the output cap cuts a long report of an agentic worker, the first part stays, and the model sees it when it goes on. Before, only the last part was kept.
+- Bedrock workers wait as long as the `Retry-After` of a 429 says. A key that the provider rejected is not tried again in the same call.
+- The `openai` adapter reports an empty answer as `degraded`, not as `passed`.
+- `request_cancellation` and `cut_task` do not fail on Windows while many workers write to the store. A stopped worker writes its receipt also when the store is busy. A caller that stops a busy job can use `store.session_job_ref(job_id)` in place of `job_ref`.
+- A refused, dropped or cut connection to a provider counts as a network error, so the retry and the next model take over. Before, some of them ended the worker.
+- With `allow_api_billing: false`, auto-routing uses a model of the plan also when only a paid model has the tag `tools`. Before, it found no model.
+
 ## v1.58.0 — 2026-12-27
 
 **You can set how many inline workers run at once, and two faults at the time limit of a command are fixed.**

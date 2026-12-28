@@ -1417,7 +1417,7 @@ def _build_tools() -> list[McpTool]:
             name="puppetmaster_doctor",
             description=(
                 "Check Puppetmaster runtime, SQLite state, and provider adapter setup. "
-                "Replies with counts and only the checks that are not ok; pass "
+                "Replies with counts and only the checks that need attention; pass "
                 "compact=false for every check."
             ),
             input_schema=compact_schema(base_schema()),
@@ -1759,7 +1759,7 @@ def _build_tools() -> list[McpTool]:
                 "interrupted or waiting at a gate; every agent/judge node is a durable "
                 "Puppetmaster job. Nodes re-entered by a back-edge, and nodes of a run started "
                 "with continue_from, resume their own provider session with only the delta. "
-                "A map node fans out per-item child flows with bounded concurrency; with fork: "
+                "A map node fans out per-item child flows that all run at once, unless concurrency sets a limit; with fork: "
                 "{\"from\": <agent node>} each item builder starts from a fork of that node's "
                 "session (judges stay fresh). Actions: "
                 "validate, save, run, status, wait, resume (answer a gate, or restart=true), "
@@ -4788,8 +4788,10 @@ def require_string(args: JsonObject, name: str) -> str:
 
 def require_job_id(args: JsonObject) -> str:
     value = args.get("job_id")
+    if isinstance(value, str) and not value.strip():
+        value = None
     ref = args.get("job_ref")
-    if isinstance(ref, dict) and value is not None and value != ref.get("job_id"):
+    if isinstance(ref, dict) and value and value != ref.get("job_id"):
         raise ValueError("job_id conflicts with job_ref.job_id")
     if not value and isinstance(args.get("job_ref"), dict):
         value = args["job_ref"].get("job_id")
@@ -4966,14 +4968,14 @@ def flow_schema() -> JsonObject:
                     "graph: <item graph using {{item}}>}; gate {id, question, "
                     "options}; set {id, values}; end {id, status?: pass|fail}. Map items may be "
                     "objects: group many small units per item ({{item.units}}, {{item.files}}) "
-                    "so a few workers each own several, and set concurrency to the item count. "
+                    "so a few workers each own several. All items run at once; concurrency sets a limit. "
                     "A unit's files are everything it writes, including what its own checks generate "
                     "(its render or report dir as a glob, e.g. renders/{{item}}/*); gitignored outputs "
                     "are not judged, and shared assembly outputs belong to one integrate agent after the map. "
                     "Templates: "
                     "{{input}} {{item}} {{out.<node>}} {{state.<k>}}. Example fan-out: "
                     '{"id": "mods", "entry": "all", "defaults": {"adapter": "codex"}, "nodes": [{"id": "all", "kind": "map", '
-                    '"items": ["a", "b"], "concurrency": 8, "graph": {"entry": "build", '
+                    '"items": ["a", "b"], "graph": {"entry": "build", '
                     '"nodes": [{"id": "build", "kind": "agent", "files": ["mods/{{item}}.py"], '
                     '"task": "Implement tasks/{{item}}.md"}, {"id": "check", "kind": "shell", '
                     '"command": "python3 tests/check_{{item}}.py"}, {"id": "done", "kind": "end"}], '

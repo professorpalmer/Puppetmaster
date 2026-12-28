@@ -203,17 +203,15 @@ class IncarnationHistoryTests(unittest.TestCase):
             store.save_run(replace(run, completed_at='later'))
             self.assertEqual(store.list_run_refs(ref).captured_count, 1)
 
-    def test_replacement_between_precheck_and_transaction(self):
+    def test_replacement_directly_before_the_transaction(self):
         for store, job in self.stores():
             task = Task(job_id=job.id, role='explore', instruction='private')
             store.save_task(task)
             ref = store.job_ref(job.id)
-            original = store.validate_job_ref
             replaced = []
 
-            def validating(value, **kwargs):
-                result = original(value, **kwargs)
-                if kwargs.get('connection') is None and not replaced:
+            def checking_the_key(_value):
+                if not replaced:
                     store.root.rename(store.root.parent / 'old')
                     successor = type(store)(store.root)
                     successor.init()
@@ -224,9 +222,8 @@ class IncarnationHistoryTests(unittest.TestCase):
                         successor.save_job(job)
                     successor.save_task(task)
                     replaced.append(successor)
-                return result
 
-            with patch.object(store, 'validate_job_ref', side_effect=validating):
+            with patch('puppetmaster.store_contracts._key', side_effect=checking_the_key):
                 with self.assertRaises(StoreIdentityError):
                     store.request_cancellation(ref, 'race', [task_binding(task)])
             successor = replaced[0]

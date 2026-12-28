@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -108,6 +109,58 @@ class DetachedChildTests(unittest.TestCase):
             )
         self.assertFalse(result.passed)
         self.assertIn("CalledProcessError", result.reason)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS hides the environment of its own programs")
+class SystemProgramOnMacTests(unittest.TestCase):
+    """The comment of 2026-12-27 on issue 343: /bin/sleep in its own session went on."""
+
+    START = ("import subprocess,sys,time; p = subprocess.Popen(['/bin/sleep', '30'], start_new_session=True); "
+             "open('pid', 'w').write(str(p.pid)); time.sleep(float(sys.argv[1]))")
+
+    def _child_after_the_limit(self, command) -> bool:
+        with TemporaryDirectory() as folder:
+            result = run_owned_command(command, cwd=folder, env=dict(os.environ), owner="mac-test", timeout=2)
+            pid = int((Path(folder) / "pid").read_text())
+        self.assertEqual(result[3], "timeout")
+        time.sleep(0.1)
+        listed = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+        alive = listed.strip() == "/bin/sleep 30"
+        if alive:
+            os.kill(pid, 9)
+        return alive
+
+    def test_a_child_whose_parent_lives(self):
+        self.assertFalse(self._child_after_the_limit([sys.executable, "-c", self.START, "30"]))
+
+    def test_a_child_whose_parent_ended(self):
+        for seconds in ("0", "0.5"):
+            with self.subTest(parent_lives=seconds):
+                line = f'"{sys.executable}" -c "$0" {seconds}; sleep 30'
+                self.assertFalse(self._child_after_the_limit(["/bin/sh", "-c", line, self.START]))
+
+    def test_other_processes_are_not_members(self):
+        other = subprocess.Popen(["/bin/sleep", "30"])
+        process = win_process.popen_owned(["/bin/sleep", "30"], start_new_session=True)
+        try:
+            members = process._puppetmaster_tree.members()
+            self.assertEqual(list(members), [process.pid])
+            win_process.cleanup_owned_process(process, "", time.monotonic() + 3)
+            self.assertIsNotNone(process.poll())
+            self.assertIsNone(other.poll())
+        finally:
+            win_process.close_owned_process(process)
+            for item in (other, process):
+                item.kill()
+                item.wait(5)
+
+    def test_the_watch_ends(self):
+        before = {thread.name for thread in threading.enumerate()}
+        run_owned_command(["/usr/bin/true"], cwd=None, env=dict(os.environ), owner="mac-test", timeout=5)
+        deadline = time.monotonic() + 5
+        while {t.name for t in threading.enumerate()} - before and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual({t.name for t in threading.enumerate()} - before, set())
 
 
 if __name__ == "__main__":

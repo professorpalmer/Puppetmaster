@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
-import socket
 import urllib.error
 import urllib.request
 from typing import Any
 
+from puppetmaster import http_pool
+from puppetmaster.cancellation import check_cancellation
 from puppetmaster.codegraph import enrich_prompt_with_codegraph
 from puppetmaster.failure import NOT_AUTHENTICATED, classify_openai_failure
 from puppetmaster.invocation import current_attempt
@@ -15,6 +17,7 @@ from puppetmaster.openai_security import (
     DEFAULT_OPENAI_BASE_URL,
     validate_openai_base_url_for_task,
 )
+from puppetmaster.providers import TIMEOUTS
 from puppetmaster.redaction import redact_secrets
 
 from ._base import verification_artifact
@@ -176,12 +179,18 @@ class OpenAIAdapter:
 
             with invocation(adapter="openai", model=model, billing="api") as capture:
                 check_external_dispatch()
-                with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+                with http_pool.urlopen(request, timeout=timeout_seconds) as response:
                     status_code = response.getcode()
-                    raw_body = response.read().decode("utf-8", errors="replace")
+                    try:
+                        raw_body = response.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        check_cancellation()  # A Stop closes the connection.
+                        raise
                 try:
                     response_data = json.loads(raw_body)
                 except ValueError:
+                    response_data = {}
+                if not isinstance(response_data, dict):
                     response_data = {}
                 capture.observe(response_data.get("usage"), cost_basis=(
                     "api_equivalent" if capture.billing == "plan"
@@ -210,7 +219,10 @@ class OpenAIAdapter:
                     },
                 )
             ]
-        except (socket.timeout, TimeoutError):
+        except (OSError, http.client.HTTPException) as exc:
+            # A time limit of the connect comes inside a URLError.
+            slow = isinstance(exc, TIMEOUTS) or isinstance(getattr(exc, "reason", None), TIMEOUTS)
+            failure = "timeout" if slow else "network_error"
             return [
                 verification_artifact(
                     task=task,
@@ -219,39 +231,22 @@ class OpenAIAdapter:
                     check=task.instruction,
                     result="failed",
                     confidence=0.55,
-                    evidence=evidence_base + ["timeout"],
+                    evidence=evidence_base + [failure],
                     payload={
                         "returncode": None,
                         "model": model,
                         "attempt_id": current_attempt(task),
-                        "failure": "timeout",
-                        "stderr": f"OpenAI request exceeded {timeout_seconds}s",
-                    },
-                )
-            ]
-        except urllib.error.URLError as exc:
-            return [
-                verification_artifact(
-                    task=task,
-                    worker_id=worker_id,
-                    adapter="openai",
-                    check=task.instruction,
-                    result="failed",
-                    confidence=0.55,
-                    evidence=evidence_base + ["network_error"],
-                    payload={
-                        "returncode": None,
-                        "model": model,
-                        "attempt_id": current_attempt(task),
-                        "failure": "network_error",
-                        "stderr": str(exc),
+                        "failure": failure,
+                        "stderr": f"OpenAI request exceeded {timeout_seconds}s" if slow else str(exc),
                     },
                 )
             ]
 
         try:
             data = json.loads(raw_body)
-        except json.JSONDecodeError:
+            if not isinstance(data, dict):
+                raise ValueError("the answer is no JSON object")
+        except ValueError:
             return [
                 verification_artifact(
                     task=task,
@@ -271,13 +266,12 @@ class OpenAIAdapter:
                 )
             ]
 
-        choices = data.get("choices") or []
-        message = (
-            choices[0].get("message", {}) if isinstance(choices, list) and choices else {}
-        )
+        choices = data.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
         result_text = str(message.get("content") or "").strip()
         finish_reason = (
-            choices[0].get("finish_reason") if isinstance(choices, list) and choices else None
+            choice.get("finish_reason")
         )
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         details = usage.get("prompt_tokens_details")
@@ -290,7 +284,7 @@ class OpenAIAdapter:
             total_tokens = prompt_tokens + completion_tokens
 
         parsed_artifacts = cursor_result_artifacts(task, worker_id, result_text, adapter="openai")
-        degraded = not parsed_artifacts and bool(result_text)
+        degraded = not parsed_artifacts
         failed = finish_reason not in (None, "stop", "length") and not parsed_artifacts
 
         stdout_capture = capture_subprocess_stdout(
@@ -318,7 +312,7 @@ class OpenAIAdapter:
                 "model": model,
                 "attempt_id": current_attempt(task),
                 "finish_reason": finish_reason,
-                "stdout": result_text[-_STDOUT_TAIL_CHARS:],
+                "stdout": (redact_secrets(result_text) or "")[-_STDOUT_TAIL_CHARS:],
                 "stderr": "",
                 "stdout_capture": stdout_capture,
                 "tokens_in": prompt_tokens,
@@ -327,11 +321,11 @@ class OpenAIAdapter:
                 # Input-inclusive cache reads, priced at the cache rate.
                 **({"tokens_cached": cached_tokens} if cached_tokens is not None else {}),
                 "failure": (
-                    "empty_or_unstructured_openai_result"
+                    "unexpected_finish_reason"
+                    if failed
+                    else "empty_or_unstructured_openai_result"
                     if degraded
                     else None
-                    if not failed
-                    else "unexpected_finish_reason"
                 ),
             },
         )
@@ -351,7 +345,7 @@ class OpenAIAdapter:
                             "Treat this swarm as degraded; rerun with a stricter prompt or "
                             "inspect the repo directly before implementation."
                         ),
-                        "stdout_excerpt": result_text[:_STDOUT_HEAD_CHARS],
+                        "stdout_excerpt": (redact_secrets(result_text) or "")[:_STDOUT_HEAD_CHARS],
                         "stdout_capture": stdout_capture,
                     },
                 )

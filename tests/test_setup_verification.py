@@ -299,6 +299,12 @@ class ProcessTests(unittest.TestCase):
 
 
 class OwnershipUtilityTests(unittest.TestCase):
+    def setUp(self):
+        # The made-up pids of these tests can be real processes of the machine.
+        no_tree = patch("puppetmaster.darwin_tree.watch_tree", return_value=None)
+        no_tree.start()
+        self.addCleanup(no_tree.stop)
+
     @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
     def test_sigstop_permission_error_preserves_cleanup_and_timeout(self):
         self._check_group_permission_error(signal.SIGSTOP)

@@ -92,6 +92,31 @@ class HttpPoolTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 429)
         self.assertEqual(json.loads(ctx.exception.read()), {"error": "nope"})
 
+    def test_a_redirect_never_sends_a_post_again(self):
+        seen = []
+
+        class Moved(_Handler):
+            def do_POST(self):
+                seen.append(self.command + " " + self.path)
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(302 if self.path == "/old" else 200)
+                self.send_header("Location", "/new")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Moved)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/old"
+        with self.assertRaises(urllib.error.HTTPError) as moved:
+            http_pool.urlopen(urllib.request.Request(url, data=b"{}", method="POST"), timeout=5)
+        self.assertEqual((moved.exception.code, seen), (302, ["POST /old"]))
+        with http_pool.urlopen(urllib.request.Request(url), timeout=5) as response:
+            self.assertEqual((response.status, seen[-1]), (200, "GET /new"))
+
     def test_a_replaced_urlopen_still_intercepts(self):
         with patch("urllib.request.urlopen", side_effect=RuntimeError("patched")):
             with self.assertRaises(RuntimeError):

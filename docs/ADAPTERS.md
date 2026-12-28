@@ -342,13 +342,32 @@ Runs Puppetmaster's **standalone, provider-agnostic worker**: an in-process tool
 Two modes share one loop:
 
 * **analyze** (read-only): read/search the tree — including `graph_search` / `graph_context` over the CodeGraph symbol index when the repo is graphed — and emit the same finding/risk/decision artifacts as other adapters. A clean run that returns unstructured prose gets one stricter JSON-only reprompt before it is accepted as degraded (`retry:recovered` / `retry:exhausted` evidence).
-* **implement** (full-edit): additionally gets `write_file` / `edit_file` (with `replace_all`) / `delete_file` and a self-verify `run_terminal` (on by default in implement mode; opt out with `payload.allow_terminal=false`), plus opt-in `web_fetch`. Git-diff PATCH attribution runs through the same machinery as the CLI adapters. A run that stops without touching a file is nudged once to actually implement, and is reported **`degraded`** (never `passed`) when it still produces no diff — so a no-op can't masquerade as success.
+* **implement** (full-edit): additionally gets `write_file` / `edit_file` (with `replace_all`) / `delete_file` and a self-verify `run_terminal` (on by default in implement mode; opt out with `payload.allow_terminal=false`), plus the opt-in web tools. Git-diff PATCH attribution runs through the same machinery as the CLI adapters. A run that stops without touching a file is nudged once to actually implement, and is reported **`degraded`** (never `passed`) when it still produces no diff — so a no-op can't masquerade as success.
+
+**Web research (v1.59.0+).** With `payload.allow_web=true`, both modes get two tools that need no key and no browser:
+
+* `web_search(query)` gives titles, addresses and snippets, at most 8. With no setup it asks `html.duckduckgo.com`. That site publishes no limit, and it can answer a program with a check for a person after a small number of searches. Puppetmaster does not go around that check. All workers of a machine share one queue for the site (one search starts each second). After a refusal the site gets no search for 10 minutes or longer, and all searches use the search of Wikipedia, which is open to programs. The answer then says so.
+* For a research swarm, set up a search service that allows many searches. `PUPPETMASTER_WEB_SEARCH_URL` is its address, with `{query}` for the words, and it gets each search at once. A SearXNG server: `http://127.0.0.1:8888/search?format=json&q={query}`. A service with a key also needs `PUPPETMASTER_WEB_SEARCH_AUTH_TOKEN`, a header line. Brave Search: `https://api.search.brave.com/res/v1/web/search?q={query}` with `X-Subscription-Token: <key>`.
+* `web_fetch(url)` gives the readable text of a page, at most 16,000 characters. It connects only to public addresses. A private, loopback, link-local or cloud metadata address is refused, also when a name or a redirect leads there. It reads a PDF when `pypdf` is installed.
+
+**`allow_web` with the other adapters (v1.59.0+).** Send `payload.allow_web=true`, and `payload.read_only=true` for research. The working folder can be an empty folder with no git repository.
+
+| Adapter | What the worker gets |
+| --- | --- |
+| `agentic` | `web_search` and `web_fetch`, as above |
+| `claude-code` | a permission rule for `WebSearch` and `WebFetch`, added to `payload.allowed_tools` |
+| `codex` | the live web search of Codex (`-c web_search="live"`) |
+| `hermes` | the `web` toolset, added to `payload.toolsets` |
+| `shell` | no change: a shell task is your own program |
+| each other adapter | the job is refused before a worker starts, because the model would answer from memory. Auto-routing skips these adapters. |
+
+**Many workers on one key (v1.59.0+).** A provider that has no room answers 429. The worker then waits for `Retry-After`, or for a random time that grows, and tries again for up to 900 s for each call. A 429 does not open the circuit breaker, and it does not use the retries for real faults. `payload.rate_limit_wait_seconds` or `PUPPETMASTER_RATE_LIMIT_WAIT_SECONDS` changes the 900 s. A spent quota is still a failure at once, and a task with `failover_models` goes to the next model instead of a wait.
 
 **Browser-capable (v1.22.6+).** When a spec sets `payload.allow_browser` or lists `browser` in `payload.toolsets`, the agentic loop exposes the stdlib CDP toolset (`browser_navigate` / `snapshot` / `click` / `type` / `scroll` / `back` / `get_text` / `network` / `screenshot`) from `puppetmaster/browser_cdp.py`. That is the keys/OpenRouter path for `puppetmaster browser --adapter agentic`. Same swarm guardrails as Hermes: native value setter + `input`/`change` for React-controlled fields, real MouseEvents, `browser_network` for request/response truth, and the strong-model floor. Chrome/Chromium must be installed (or set `PM_BROWSER_CHROME`); navigation to internal URLs is refused unless `PM_BROWSER_ALLOW_LOCAL=1`.
 
 **Worker-grade guardrails (lifted from the Hermes agent core).** Because a headless worker has no human to confirm, the loop bounds itself and defends the tree: a budget governor caps turns (analyze 14 / implement 50 by default), wall time (300s / 900s), and an optional cumulative `payload.token_budget`; filesystem tools are `cwd`-confined with symlink-escape and binary-read/write protection; and `run_terminal` refuses an unambiguously destructive command (e.g. `rm -rf /`, fork bombs, `mkfs`, `dd of=/dev/…`, `git push --force`, pipe-to-shell) via a conservative denylist. This is the provider-native worker that can power a standalone harness ("providers, not platforms"), not a keys-only toy — but it is still newer than the mature vendor CLIs, so prefer those when you want their full tool surface, and reach for `agentic` for keys-only portability or a host with no external CLI installed.
 
-Per-task budget/behavior knobs: `max_turns`, `timeout_seconds`, `token_budget`, `allow_terminal`, `allow_web`, `analyze_retry` (default on), `noop_nudge` (default on).
+Per-task budget/behavior knobs: `max_turns`, `timeout_seconds`, `token_budget`, `allow_terminal`, `allow_web`, `provider_max_retries`, `rate_limit_wait_seconds`, `analyze_retry` (default on), `noop_nudge` (default on).
 
 Requirements:
 

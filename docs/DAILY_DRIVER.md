@@ -73,7 +73,7 @@ No host restart, no MCP registration into an external agent — call `puppetmast
 
 `puppetmaster cursor` and `puppetmaster claude` default to `--worker-mode inline` for daily-driver speed. That skips an extra Puppetmaster Python worker subprocess while preserving job state, task leases, artifacts, stitching, and the provider's own process boundary. Pass `--worker-mode subprocess` when strict worker process isolation matters more than latency.
 
-An inline job runs up to 8 workers at once, and the other workers wait. Set `PUPPETMASTER_INLINE_WORKERS` to another number to change this, for example `PUPPETMASTER_INLINE_WORKERS=32`. Each worker of a CLI such as Claude Code is still its own program, with its own memory and its own use of your plan. The setting does not change `--worker-mode subprocess`, which starts all ready workers.
+An inline job runs all its ready workers at once. Workers that can write the same files still wait for each other: a worker with no `read_only: true` in its payload counts as one that can write in its whole folder, so set it for research and review. Set `PUPPETMASTER_INLINE_WORKERS` to put a limit on the number, for example `PUPPETMASTER_INLINE_WORKERS=8`. For a job with many workers, use the `agentic` adapter: its inline workers are threads of one process and need about 2 MB each. Each worker of a CLI such as Claude Code is still its own program, with its own memory and its own use of your plan. The setting does not change `--worker-mode subprocess`, which starts all ready workers.
 
 For repeated local-role swarms, keep workers warm:
 

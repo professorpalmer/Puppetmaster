@@ -38,6 +38,7 @@ _PARALLEL_SAFE_TOOLS = frozenset({
     "search_code",
     "graph_search",
     "graph_context",
+    "web_search",
     "web_fetch",
 })
 

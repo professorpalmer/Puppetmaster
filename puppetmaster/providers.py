@@ -32,10 +32,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.client
 import json
 import os
 import random
+import re
 import socket
+import time
 import uuid
 import urllib.error
 import urllib.request
@@ -579,14 +582,20 @@ class AssistantTurn:
     reasoning_content: Optional[str] = None
 
 
+TIMEOUTS = (socket.timeout, TimeoutError)
+
+
 class ProviderError(Exception):
     """A provider failure with both raw diagnostics and a canonical category."""
 
-    def __init__(self, message: str, *, reason: str, status: Optional[int] = None, body: str = ""):
+    def __init__(self, message: str, *, reason: str, status: Optional[int] = None, body: str = "",
+                 retry_after: Optional[float] = None):
         super().__init__(message)
         self.reason = reason
         self.status = status
         self.body = body
+        # Seconds after which the provider answers again, when it says so.
+        self.retry_after = retry_after
         self.failure = classify_provider_failure(reason, status, body=body)
 
 
@@ -609,12 +618,25 @@ def is_retryable_provider_error(error: ProviderError) -> bool:
 
 
 def provider_retry_backoff_seconds(attempt: int) -> float:
-    """Jittered exponential backoff for a zero-indexed provider retry."""
+    """Between half and all of 1.5 s, 3 s, 6 s... for a zero-indexed provider retry."""
     ceiling = min(
         _PROVIDER_BACKOFF_MAX_SECONDS,
-        _PROVIDER_BACKOFF_BASE_SECONDS * (2 ** max(0, attempt)),
+        _PROVIDER_BACKOFF_BASE_SECONDS * (2 ** min(max(0, attempt), 16)),
     )
-    return random.uniform(_PROVIDER_BACKOFF_BASE_SECONDS, ceiling)
+    return random.uniform(ceiling / 2, ceiling)
+
+
+def retry_after_seconds(headers: Any) -> Optional[float]:
+    """The seconds of ``Retry-After`` (or ``retry-after-ms``); None without a usable value."""
+    from puppetmaster.rate_limit_headers import normalize_headers, reset_at
+
+    named = normalize_headers(headers)
+    milliseconds = named.get("retry-after-ms", "")
+    if re.fullmatch(r"\d+(\.\d+)?", milliseconds):
+        return float(milliseconds) / 1000.0
+    now = time.time()
+    at = reset_at(named.get("retry-after"), now=now)
+    return None if at is None else max(0.0, at - now)
 
 
 def _harvest_response_headers(headers: Any, *, http_status: Optional[int] = None) -> None:
@@ -629,13 +651,14 @@ def _harvest_response_headers(headers: Any, *, http_status: Optional[int] = None
 
 def _is_opencode_host(url: Optional[str]) -> bool:
     """True when *url* points at OpenCode Go/Zen (opencode.ai)."""
-    try:
-        from urllib.parse import urlparse
+    from urllib.parse import urlsplit
 
-        host = urlparse(url or "").netloc.lower()
-    except Exception:
-        host = (url or "").lower()
-    return host == "opencode.ai" or host.endswith(".opencode.ai") or "opencode.ai" in (url or "").lower()
+    text = (url or "").strip()
+    try:
+        host = (urlsplit(text if re.match(r"[A-Za-z][\w+.-]*://", text) else f"//{text}").hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return host == "opencode.ai" or host.endswith(".opencode.ai")
 
 
 def _resolve_opencode_session_id(
@@ -672,8 +695,8 @@ def _stamp_opencode_session_header(
     try:
         if not isinstance(headers, dict) or not _is_opencode_host(url):
             return headers
-        existing = headers.get("x-opencode-session")
-        if existing and str(existing).strip():
+        if any(str(name).lower() == "x-opencode-session" and str(value or "").strip()
+               for name, value in headers.items()):
             return headers
         headers["x-opencode-session"] = _resolve_opencode_session_id(
             session_id=session_id,
@@ -714,15 +737,27 @@ def _post_json(url: str, *, headers: dict, body: dict, timeout: int) -> dict:
             reason=f"http_status:{exc.code}",
             status=exc.code,
             body=err_body,
+            retry_after=retry_after_seconds(getattr(exc, "headers", None)),
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(str(exc), reason="network_error") from exc
+    except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        # A time limit of the connect comes inside a URLError.
+        if isinstance(getattr(exc, "reason", None), TIMEOUTS):
+            raise ProviderError("request timed out", reason="timeout") from exc
+        raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
+    return json_answer(raw)
+
+
+def json_answer(raw: str) -> dict:
+    """The JSON object of an answer; each other text is a malformed answer."""
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
+        answer = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
         raise ProviderError("malformed response", reason="malformed_response", body=raw[:8000]) from exc
+    if not isinstance(answer, dict):
+        raise ProviderError("malformed response", reason="malformed_response", body=raw[:8000])
+    return answer
 
 
 def _http_error_message(status: int, body: str) -> str:
@@ -1234,16 +1269,29 @@ def _open_stream(url: str, *, headers: dict, body: dict, timeout: int):
             reason=f"http_status:{exc.code}",
             status=exc.code,
             body=err_body,
+            retry_after=retry_after_seconds(getattr(exc, "headers", None)),
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(str(exc), reason="network_error") from exc
+    except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        # A time limit of the connect comes inside a URLError.
+        if isinstance(getattr(exc, "reason", None), TIMEOUTS):
+            raise ProviderError("request timed out", reason="timeout") from exc
+        raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
 
 
 def _iter_sse_data(response) -> "Any":
     """Yield the payload of each ``data:`` SSE line from a streaming response."""
-    for raw in response:
+    lines = iter(response)
+    while True:
+        try:
+            raw = next(lines, None)
+        except (socket.timeout, TimeoutError) as exc:
+            raise ProviderError("request timed out", reason="timeout") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
+        if raw is None:
+            return
         line = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else str(raw).strip()
         if not line or not line.startswith("data:"):
             continue

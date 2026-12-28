@@ -438,7 +438,9 @@ def record_from_headers(
         return None
 
 
-def quota_admission_error(key: str, *, reset_at: Optional[float] = None) -> "Any":
+def quota_admission_error(
+    key: str, *, reset_at: Optional[float] = None, now: Optional[float] = None,
+) -> "Any":
     """Recoverable ProviderError so agentic failover / key rotation can run."""
     from puppetmaster.providers import ProviderError
 
@@ -450,6 +452,7 @@ def quota_admission_error(key: str, *, reset_at: Optional[float] = None) -> "Any
         reason=RATE_LIMIT,
         status=429,
         body=QUOTA_EXHAUSTED_BODY,
+        retry_after=None if reset_at is None else max(0.0, reset_at - (time.time() if now is None else now)),
     )
 
 
@@ -470,7 +473,7 @@ def admit_or_raise(admission_key: str, *, now: Optional[float] = None) -> None:
     reset = record.blocking_reset_at(now=clock)
     if reset is None:
         return
-    raise quota_admission_error(key, reset_at=reset)
+    raise quota_admission_error(key, reset_at=reset, now=clock)
 
 
 def doctor_rate_limit_summary(*, limit: int = 5) -> str:

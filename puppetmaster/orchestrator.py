@@ -4,6 +4,7 @@ import os
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -57,9 +58,9 @@ _LATE_WAKE_SECONDS = 5.0
 # forever (and can't quietly run up a frontier-model bill).
 _MAX_ESCALATION_ATTEMPTS = 2
 
-# How many workers of one job run at once as threads (worker mode inline).
+# Limits how many workers of one job run at once as threads (worker mode
+# inline). Not set: no limit, each ready worker runs.
 _INLINE_WORKERS_ENV = "PUPPETMASTER_INLINE_WORKERS"
-_DEFAULT_INLINE_WORKERS = 8
 
 # Roles that judge or verify the system should not inherit prior promoted
 # conclusions — that would circularly feed audits their own past claims.
@@ -1830,6 +1831,14 @@ class Orchestrator:
         if tasks is None:
             tasks = self.store.list_tasks(job.id)
         by_id = {t.id: t for t in tasks}
+
+        def stuck(task: Task, seen: frozenset = frozenset()) -> bool:
+            """Blocked behind a failed task, maybe with other blocked tasks between."""
+            return task.status == TaskStatus.BLOCKED and task.id not in seen and any(
+                by_id[d].status == TaskStatus.FAILED or stuck(by_id[d], seen | {task.id})
+                for d in task.depends_on if d in by_id
+            )
+
         for task in by_id.values():
             if task.id not in allowed_task_ids:
                 continue
@@ -1838,7 +1847,7 @@ class Orchestrator:
             if task.status == TaskStatus.BLOCKED:
                 deps = [by_id[d] for d in task.depends_on if d in by_id]
                 if any(
-                    d.status in {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.BLOCKED}
+                    d.status in {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.BLOCKED} and not stuck(d)
                     for d in deps
                 ):
                     return False
@@ -1848,7 +1857,8 @@ class Orchestrator:
         specs, routing_decisions = self._apply_auto_routing(job, specs)
         specs = self._bind_explicit_model_pins(specs)
         self._enforce_platform_lock(job, specs)
-        tasks_by_role: dict[str, Task] = {}
+        self._enforce_web_access(specs)
+        created: list[Task] = []
         resumed_sessions: dict[str, str] = {}
         for spec in specs:
             payload = dict(spec.payload or {})
@@ -1878,46 +1888,43 @@ class Orchestrator:
                 apply_swarm_reasoning(payload, payload, adapter=spec.adapter)
             # Optional acceptance_criteria: structured field wins; else parse an
             # explicit "Acceptance criteria:" block. Instruction text is unchanged.
-            if "acceptance_criteria" not in payload:
-                try:
-                    from puppetmaster.acceptance_criteria import (
-                        normalize_acceptance_criteria,
-                        parse_acceptance_criteria_block,
-                    )
+            from puppetmaster.acceptance_criteria import normalize_acceptance_criteria, parse_acceptance_criteria_block
 
-                    structured = normalize_acceptance_criteria(
-                        payload.get("acceptance_criteria")
-                    )
-                    if not structured:
-                        structured = parse_acceptance_criteria_block(
-                            spec.instruction or ""
-                        )
-                    if structured:
-                        payload["acceptance_criteria"] = structured
-                except Exception:
-                    pass
+            if not normalize_acceptance_criteria(payload.get("acceptance_criteria")):
+                # A list of blank lines is no list: it must not hide the block.
+                criteria = parse_acceptance_criteria_block(spec.instruction or "")
+                if criteria:
+                    payload["acceptance_criteria"] = criteria
             from puppetmaster.worker_resume import claim_resumed_session, resolve_worker_resume
 
             resume = resolve_worker_resume(self.store, payload, spec.adapter)
             if resume is not None:
                 payload["resume"] = claim_resumed_session(resume, resumed_sessions, spec.role)
-            task = Task(
+            created.append(Task(
                 job_id=job.id,
                 role=spec.role,
                 instruction=spec.instruction,
                 adapter=spec.adapter,
                 payload=payload,
-            )
-            tasks_by_role[spec.role] = task
+            ))
+
+        # Several workers can share a role name ("research" for each part of a
+        # question). Each spec is its own task, and a dependency on a shared
+        # name waits for all of them.
+        tasks_by_role: dict[str, list[Task]] = {}
+        for task in created:
+            tasks_by_role.setdefault(task.role, []).append(task)
 
         tasks = []
-        for spec in specs:
-            depends_on = [
-                tasks_by_role[role].id
+        for spec, base in zip(specs, created):
+            # A job can start with a part of the known roles, so a role that it
+            # does not have is no dependency.
+            depends_on = list(dict.fromkeys(
+                task.id
                 for role in spec.depends_on_roles
-                if role in tasks_by_role
-            ]
-            base = tasks_by_role[spec.role]
+                for task in tasks_by_role.get(role, ())
+                if task is not base or len(tasks_by_role[role]) == 1
+            ))
             initial_status = self._initial_task_status(depends_on)
             tasks.append(
                 Task(
@@ -1935,10 +1942,9 @@ class Orchestrator:
             )
         self._validate_task_graph(tasks)
         self.store.save_tasks(tasks)
-        self._emit_routing_artifacts(job, tasks_by_role, routing_decisions)
-        routed_roles = {role for role, _ in routing_decisions}
+        routed = self._emit_routing_artifacts(job, tasks, routing_decisions)
         for task in tasks:
-            if task.role not in routed_roles and task.payload.get("router_model_id"):
+            if task.id not in routed and task.payload.get("router_model_id"):
                 self.store.save_artifact(Artifact(
                     job_id=job.id, task_id=task.id,
                     type=ArtifactType.VERIFICATION,
@@ -2079,6 +2085,16 @@ class Orchestrator:
         )
         raise PlatformLockedError(set(blocked), enabled)
 
+    @staticmethod
+    def _enforce_web_access(specs: list[WorkerSpec]) -> None:
+        """Refuse a web task on an adapter with no web: its model would answer from memory."""
+        from puppetmaster.adapters import wants_web
+        from puppetmaster.adapters.registry import has_web_access, no_web_access_reason
+
+        for spec in specs:
+            if wants_web(spec.payload) and not has_web_access(spec.adapter):
+                raise ValueError(f"role {spec.role!r}: {no_web_access_reason(spec.adapter)}")
+
     def _emit_predicted_conflicts(self, job: Job, tasks: list[Task]) -> None:
         """Warn at planning time when two tasks declare overlapping write-scopes
         (B3/C1) — overlapping hot files are the source of the hand-merge tax and
@@ -2099,20 +2115,32 @@ class Orchestrator:
     def _emit_routing_artifacts(
         self,
         job: Job,
-        tasks_by_role: dict[str, Task],
+        tasks: list[Task],
         routing_decisions: list[tuple[str, dict]],
-    ) -> None:
-        """Persist one ROUTING artifact per auto-routed task.
+    ) -> set[str]:
+        """Persist one ROUTING artifact per auto-routed task; return the ids of these tasks.
 
         Done after task creation so the artifact carries the real
         ``task_id`` (rather than a placeholder), keeping the audit
         story consistent with the rest of the store.
         """
         routing_artifacts: list[Artifact] = []
+        # Decisions are in the order of the tasks. A task of the same role that
+        # was not routed has no revision, so it does not take a decision.
+        waiting: dict[str, list[Task]] = {}
+        for task in tasks:
+            waiting.setdefault(task.role, []).append(task)
         for role, artifact_payload in routing_decisions:
-            task = tasks_by_role.get(role)
+            same_role = waiting.get(role) or []
+            revision = artifact_payload.get("route_revision")
+            model_id = artifact_payload.get("model_id")
+            task = next((task for task in same_role
+                         if task.payload.get("route_revision") == revision
+                         and task.payload.get("router_model_id")
+                         and model_id in (None, task.payload["router_model_id"])), None)
             if task is None:
                 continue
+            same_role.remove(task)
             routing_artifacts.append(
                 Artifact(
                     job_id=job.id,
@@ -2130,6 +2158,7 @@ class Orchestrator:
             )
         if routing_artifacts:
             self.store.save_artifacts(routing_artifacts)
+        return {artifact.task_id for artifact in routing_artifacts}
 
     def _last_routed_model_id(self, job: Job) -> Optional[str]:
         """Return the most recent ROUTING pick on this job, if any.
@@ -2745,7 +2774,8 @@ class Orchestrator:
         if worker_mode != "subprocess":
             raise ValueError(f"unsupported worker mode: {worker_mode}")
 
-        allowed_task_ids = allowed_task_ids or {task.id for task in tasks}
+        if allowed_task_ids is None:
+            allowed_task_ids = {task.id for task in tasks}
         tasks = [
             task
             for task in self.store.list_tasks(job.id)
@@ -2777,7 +2807,8 @@ class Orchestrator:
                 raise self._incomplete_tasks_error(job, allowed_task_ids)
             return
 
-        roles = sorted({task.role for task in tasks})
+        # One worker for each ready task: tasks can share a role name.
+        roles = sorted(task.role for task in tasks)
         record_orchestrator_heartbeat(self.store, job.id)
         processes = [
             (role, self._spawn_worker(job.id, role, lease_seconds=lease_seconds))
@@ -2838,7 +2869,8 @@ class Orchestrator:
         lease_seconds: int = 5,
         allowed_task_ids: Optional[set[str]] = None,
     ) -> None:
-        allowed_task_ids = allowed_task_ids or {task.id for task in tasks}
+        if allowed_task_ids is None:
+            allowed_task_ids = {task.id for task in tasks}
         with bind_state_dir(self.store.root):
             while True:
                 record_orchestrator_heartbeat(self.store, job.id)
@@ -2858,7 +2890,7 @@ class Orchestrator:
                     # failures remain — hand back to the auto-fallback sweep.
                     return
 
-                roles = sorted({task.role for task in ready_tasks})
+                roles = sorted(task.role for task in ready_tasks)
                 completed = self._dispatch_inline_role_workers(
                     job, roles, lease_seconds=lease_seconds
                 )
@@ -2876,17 +2908,21 @@ class Orchestrator:
         *,
         lease_seconds: int,
     ) -> int:
-        """Run one idle loop per role concurrently; sum drives no-progress exit."""
+        """Run one idle loop per entry of *roles* at once; the sum drives no-progress exit.
+
+        A role that several ready tasks share is in *roles* once for each of them.
+        """
         if not roles:
             return 0
 
-        def _run_role(role: str) -> int:
+        def _run_role(role: str, number: int) -> int:
+            suffix = "" if number == 1 else f"-{number}"
             try:
                 runtime = WorkerRuntime(
                     store=self.store,
                     job_id=job.id,
                     role=role,
-                    worker_id=f"worker-{role}-inline",
+                    worker_id=f"worker-{role}-inline{suffix}",
                     lease_seconds=lease_seconds,
                 )
                 return runtime.run_until_idle()
@@ -2901,10 +2937,14 @@ class Orchestrator:
                     f"inline worker {role!r} aborted: {type(exc).__name__}: {exc}"
                 ) from exc
 
-        limit = max(1, _env_int(_INLINE_WORKERS_ENV, _DEFAULT_INLINE_WORKERS))
+        limit = max(1, _env_int(_INLINE_WORKERS_ENV, len(roles)))
         pool_size = min(len(roles), limit)
-        with ThreadPoolExecutor(max_workers=pool_size) as executor:
-            futures = [executor.submit(copy_context().run, _run_role, role) for role in roles]
+        keep = getattr(self.store, "keep_connections", nullcontext)
+        with keep(), ThreadPoolExecutor(max_workers=pool_size) as executor:
+            futures = [
+                executor.submit(copy_context().run, _run_role, role, roles[:index].count(role) + 1)
+                for index, role in enumerate(roles)
+            ]
             completed = 0
             errors: list[BaseException] = []
             for future in futures:
@@ -2922,7 +2962,8 @@ class Orchestrator:
         tasks: list[Task],
         allowed_task_ids: Optional[set[str]] = None,
     ) -> None:
-        allowed_task_ids = allowed_task_ids or {task.id for task in tasks}
+        if allowed_task_ids is None:
+            allowed_task_ids = {task.id for task in tasks}
         timeout_seconds = self._worker_wait_timeout(tasks)
         deadline = time.monotonic() + timeout_seconds
         self.store.emit(
@@ -2959,11 +3000,16 @@ class Orchestrator:
         target_role: str,
         lease_seconds: int = 5,
     ) -> None:
-        target = next((task for task in tasks if task.role == target_role), None)
-        if target is None or not target.depends_on:
+        # Tasks can share a role name; each one needs its own prerequisites.
+        needed = {
+            dependency.id: dependency
+            for target in tasks if target.role == target_role
+            for dependency in self._dependency_closure(tasks, target.id)
+        }
+        if not needed:
             return
-        dependencies = self._dependency_closure(tasks, target.id)
-        roles = sorted({task.role for task in dependencies})
+        dependencies = list(needed.values())
+        roles = sorted(task.role for task in dependencies)
         self._ensure_store_schema()
         processes = [
             (role, self._spawn_worker(job.id, role, lease_seconds=lease_seconds))

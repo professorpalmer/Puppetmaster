@@ -726,14 +726,16 @@ class SwarmStore(StoreContracts):
                 },
             )
             return None
-        if len(tasks) >= job_limit:
+        # The limit is for tasks that workers add; the caller can start any number.
+        added = sum(1 for task in tasks if (task.payload or {}).get("enqueued_from_parent"))
+        if added >= job_limit:
             self.emit(
                 job_id,
                 "task.enqueue_refused",
                 {
                     "reason": "max_job_tasks",
                     "parent_task_id": parent_task_id,
-                    "task_count": len(tasks),
+                    "task_count": added,
                     "max_job_tasks": job_limit,
                 },
             )
@@ -2234,12 +2236,13 @@ class SwarmStore(StoreContracts):
             if expected_binding is not None and expected_binding != binding:
                 return {"outcome": "stale_binding", "binding": asdict(binding)}
             existing = (task.payload or {}).get("failure_cut")
-            if isinstance(existing, dict):
+            # A mark of an earlier try of the task says nothing about this one.
+            if isinstance(existing, dict) and (existing.get("binding") or {}).get("generation") == task.generation:
                 # The marker is saved before the cancellation request. If that
                 # request failed (a busy store), a retry must finish it: an
                 # early return here left the worker uncancelled for good.
                 rid = str(existing.get("request_id") or "")
-                if not rid or self.get_cancellation_receipt(self.job_ref(job_id), rid) is not None:
+                if not rid or self.get_cancellation_receipt(self.session_job_ref(job_id), rid) is not None:
                     return {"outcome": existing.get("outcome", "pending"), **existing}
                 marker = existing
                 binding = TaskBinding(**marker["binding"])
@@ -2253,11 +2256,19 @@ class SwarmStore(StoreContracts):
                     "outcome": "pending" if task.status == TaskStatus.RUNNING else "observed",
                 }
                 self.save_task(replace(task, payload={**task.payload, "failure_cut": marker}))
-            receipt = self.request_cancellation(self.job_ref(job_id), rid, [binding])
+            receipt = self.request_cancellation(self.session_job_ref(job_id), rid, [binding])
+            if receipt.outcome not in {"requested", "observed_stop"}:
+                # Another cut used this request id, or the job ended. The mark
+                # must not stay: it would stop each later cut of the task.
+                current = self.get_task_by_id(task_id)
+                self.save_task(replace(current, payload={
+                    key: value for key, value in current.payload.items() if key != "failure_cut"}))
+                return {"job_id": job_id, "task_id": task_id, "outcome": receipt.outcome,
+                        "binding": marker["binding"], "request_id": rid, "cancellation_outcome": receipt.outcome}
         finally:
             self.release_lock(lock_name, owner=owner)
         if task.status != TaskStatus.RUNNING and receipt.outcome == "requested":
-            self.observe_cancellation(self.job_ref(job_id), binding)
+            self.observe_cancellation(self.session_job_ref(job_id), binding)
             self.finalize_pending_cuts(job_id)
             marker["outcome"] = "observed"
         return {
@@ -2580,6 +2591,15 @@ class SwarmStore(StoreContracts):
             if selection(self) != self._read_selection:
                 raise StoreIdentityError('store removed or replaced during claim')
             return ref
+
+    def session_job_ref(self, job_id):
+        """``job_ref`` for a caller that writes next: it does not fail while workers write."""
+        from puppetmaster.identity import make_ref, read_identity
+        from puppetmaster.projections import connection
+
+        with connection(self) as c:
+            ref = make_ref(self.root, job_id, read_identity(c, self.backend_name))
+            return self.validate_job_ref(ref, connection=c, strict=True)
 
     def job_ref(self, job_id, *, _launch_binding=False):
         """Explicitly bind a job in the currently selected store (read-only)."""

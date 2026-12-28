@@ -1,8 +1,8 @@
 """Process-local provider circuit-breaker admission (reliability Slice 9).
 
 Gates agentic provider calls after a short streak of consecutive *retryable*
-failures (rate-limit / server / timeout / network). Closed by default; opens for
-a cooldown; then allows exactly one half-open probe. Auth, malformed,
+failures (server / timeout / network). Closed by default; opens for a cooldown;
+then allows exactly one half-open probe. A rate limit, auth, malformed,
 cancellation, and other non-retryable errors never trip the breaker.
 
 Thread-safe, stdlib-only, Python 3.9+. Kill with ``PUPPETMASTER_PROVIDER_CIRCUIT=0``.
@@ -186,13 +186,20 @@ def resolve_circuit_key(
     )
 
 
-def admission_blocked_error(key: str) -> ProviderError:
-    """Canonical recoverable failure so existing failover / retry policy can run."""
+CIRCUIT_OPEN_BODY = "circuit_breaker_open"
+
+
+def admission_blocked_error(key: str, *, retry_after: Optional[float] = None) -> ProviderError:
+    """Canonical recoverable failure so existing failover / retry policy can run.
+
+    ``retry_after`` is the rest of the cooldown; None while a probe is under way.
+    """
     return ProviderError(
         f"provider circuit open for {key!r}",
         reason=RATE_LIMIT,
         status=429,
-        body="circuit_breaker_open",
+        body=CIRCUIT_OPEN_BODY,
+        retry_after=retry_after,
     )
 
 
@@ -200,7 +207,7 @@ def admission_blocked_error(key: str) -> ProviderError:
 # stay recoverable for failover. Includes harvested-quota exhaustion from
 # :mod:`puppetmaster.rate_limit_state`.
 _ADMISSION_BODIES = frozenset({
-    "circuit_breaker_open",
+    CIRCUIT_OPEN_BODY,
     "rate_limit_quota_exhausted",
 })
 
@@ -390,8 +397,9 @@ class ProviderCircuitBreaker:
                 return
             now = self._clock()
             if bucket.state == _STATE_OPEN:
-                if (now - bucket.opened_at) < self._cooldown():
-                    raise admission_blocked_error(key)
+                rest = self._cooldown() - (now - bucket.opened_at)
+                if rest > 0:
+                    raise admission_blocked_error(key, retry_after=rest)
                 bucket.state = _STATE_HALF_OPEN
                 bucket.probe_in_flight = True
                 return
@@ -412,16 +420,21 @@ class ProviderCircuitBreaker:
             bucket.opened_at = 0.0
 
     def record_failure(self, key: str, error: ProviderError) -> None:
-        """Count a qualifying retryable failure; ignore non-qualifying errors."""
+        """Count a qualifying retryable failure; ignore non-qualifying errors.
+
+        A rate limit does not count. The provider works and has no room for this
+        call; with many workers on one key that is normal, and an open breaker
+        would stop the workers that it does serve.
+        """
         if not self._is_enabled():
             return
         if is_admission_blocked_error(error):
             return
-        if not is_retryable_provider_error(error):
+        if error.failure == RATE_LIMIT or not is_retryable_provider_error(error):
             with self._lock:
                 bucket = self._bucket(key)
                 # Non-qualifying response from a half-open probe: endpoint is
-                # reachable (auth/malformed/etc.) — close without tripping.
+                # reachable (auth/malformed/rate limit/etc.) — close without tripping.
                 if bucket.state == _STATE_HALF_OPEN:
                     bucket.state = _STATE_CLOSED
                     bucket.consecutive_failures = 0

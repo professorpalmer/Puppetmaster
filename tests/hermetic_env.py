@@ -393,3 +393,7 @@ def restore_hermetic_isolation() -> None:
 
 # Import-time side effect for ``python -m unittest discover -s tests``.
 apply_hermetic_isolation(register_atexit=True)
+
+# ``preflight`` takes the billing check by name. When its first import happens
+# inside a test that replaces that check, the stub stays for all later tests.
+import puppetmaster.preflight  # noqa: E402,F401

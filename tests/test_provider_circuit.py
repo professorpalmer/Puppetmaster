@@ -124,7 +124,7 @@ class ProviderCircuitBreakerUnitTests(unittest.TestCase):
         self.breaker.record_failure(self.key, _server_error())
         self.assertEqual(self.breaker.state_for(self.key), "closed")
         self.breaker.before_call(self.key)
-        self.breaker.record_failure(self.key, _rate_limit())
+        self.breaker.record_failure(self.key, _server_error())
         self.assertEqual(self.breaker.state_for(self.key), "open")
         with self.assertRaises(ProviderError) as raised:
             self.breaker.before_call(self.key)

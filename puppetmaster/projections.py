@@ -350,36 +350,44 @@ def connection(store, *, metadata_only=False, launch_binding=False, write=False,
 
 
 def initialize_file(store):
+    # Another thread that uses the store checks its identity in the database as
+    # soon as it is known here, so it must be committed first.
     with connection(store) as c:
-        create_schema(c)
-        from puppetmaster.identity import bootstrap
-        legacy = not c.execute("SELECT 1 FROM projection_meta WHERE key='identity_version'").fetchone()
-        store._incarnation = bootstrap(c, "file", legacy=legacy)
-        c.execute("INSERT OR IGNORE INTO projection_meta VALUES('identity_version','2')")
-        initialized = c.execute("SELECT 1 FROM projection_meta WHERE key='initialized'").fetchone()
-        history_ready = c.execute("SELECT 1 FROM projection_meta WHERE key='history_version'").fetchone()
-        completion_ready = c.execute("SELECT 1 FROM projection_meta WHERE key='completion_version'").fetchone()
-        display_ready = c.execute("SELECT 1 FROM projection_meta WHERE key='display_economics_version'").fetchone()
-        if initialized and history_ready and completion_ready and display_ready:
-            return
-        # Explicit supervisor migration only; readers never scan source files.
-        for path in store.jobs_dir.glob("*/job.json"):
-            directories = []
-            if not initialized or not display_ready:
-                project_file(c, path, store.read_json(path), legacy=True)
-                if not initialized:
-                    directories.extend(("tasks", "artifacts"))
-            if not completion_ready:
-                directories.append("completions")
-            if not history_ready:
-                directories.extend(("runs", "consumption/attempts", "consumption/observations"))
-            for directory in directories:
-                for child in (path.parent / directory).glob("*.json"):
-                    project_file(c, child, store.read_json(child), legacy=True)
-        c.execute("INSERT OR IGNORE INTO projection_meta VALUES('display_economics_version', '1')")
-        c.execute("INSERT OR IGNORE INTO projection_meta VALUES('completion_version', '1')")
-        c.execute("INSERT OR IGNORE INTO projection_meta VALUES('initialized', '1')")
-        c.execute("INSERT OR IGNORE INTO projection_meta VALUES('history_version', '1')")
+        incarnation = _initialize_file(store, c)
+    store._incarnation = incarnation
+
+
+def _initialize_file(store, c):
+    create_schema(c)
+    from puppetmaster.identity import bootstrap
+    legacy = not c.execute("SELECT 1 FROM projection_meta WHERE key='identity_version'").fetchone()
+    incarnation = bootstrap(c, "file", legacy=legacy)
+    c.execute("INSERT OR IGNORE INTO projection_meta VALUES('identity_version','2')")
+    initialized = c.execute("SELECT 1 FROM projection_meta WHERE key='initialized'").fetchone()
+    history_ready = c.execute("SELECT 1 FROM projection_meta WHERE key='history_version'").fetchone()
+    completion_ready = c.execute("SELECT 1 FROM projection_meta WHERE key='completion_version'").fetchone()
+    display_ready = c.execute("SELECT 1 FROM projection_meta WHERE key='display_economics_version'").fetchone()
+    if initialized and history_ready and completion_ready and display_ready:
+        return incarnation
+    # Explicit supervisor migration only; readers never scan source files.
+    for path in store.jobs_dir.glob("*/job.json"):
+        directories = []
+        if not initialized or not display_ready:
+            project_file(c, path, store.read_json(path), legacy=True)
+            if not initialized:
+                directories.extend(("tasks", "artifacts"))
+        if not completion_ready:
+            directories.append("completions")
+        if not history_ready:
+            directories.extend(("runs", "consumption/attempts", "consumption/observations"))
+        for directory in directories:
+            for child in (path.parent / directory).glob("*.json"):
+                project_file(c, child, store.read_json(child), legacy=True)
+    c.execute("INSERT OR IGNORE INTO projection_meta VALUES('display_economics_version', '1')")
+    c.execute("INSERT OR IGNORE INTO projection_meta VALUES('completion_version', '1')")
+    c.execute("INSERT OR IGNORE INTO projection_meta VALUES('initialized', '1')")
+    c.execute("INSERT OR IGNORE INTO projection_meta VALUES('history_version', '1')")
+    return incarnation
 
 
 def project_file(c, path, value, legacy=False):

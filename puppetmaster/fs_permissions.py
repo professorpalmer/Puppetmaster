@@ -10,11 +10,13 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+import time
 from pathlib import Path
 
 from puppetmaster.interprocess_lock import InterProcessFileLock
 
 _DIR_MODE = 0o700
+_WINDOWS = os.name == "nt"
 _FILE_MODE = 0o600
 
 
@@ -46,8 +48,14 @@ def chmod_private_file(path: os.PathLike[str] | str) -> None:
 
 def mkdir_private(path: Path, *, parents: bool = True, exist_ok: bool = True) -> None:
     if supports_posix_modes():
+        made = [path]
+        for parent in path.parents if parents else ():
+            if parent.exists():
+                break
+            made.append(parent)
         path.mkdir(mode=_DIR_MODE, parents=parents, exist_ok=exist_ok)
-        chmod_private_dir(path)
+        for folder in made:
+            chmod_private_dir(folder)
     else:
         path.mkdir(parents=parents, exist_ok=exist_ok)
 
@@ -57,6 +65,18 @@ def open_private(path: Path, flags: int) -> int:
     if supports_posix_modes():
         return os.open(path, flags, _FILE_MODE)
     return os.open(path, flags)
+
+
+def _replace(temp: Path, path: Path) -> None:
+    """``os.replace``; Windows refuses it while another process or thread reads ``path``."""
+    for left in range(40, -1, -1):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            if not _WINDOWS or not left:
+                raise
+            time.sleep(0.025)
 
 
 def write_private_text(
@@ -74,11 +94,12 @@ def write_private_text(
     read-modify-write transaction.
     """
     if lock:
+        mkdir_private(path.parent)  # Else the lock makes it, with the default mode.
         with InterProcessFileLock.for_target(path):
             write_private_text(path, content, encoding=encoding, lock=False)
         return
     mkdir_private(path.parent)
-    temp = path.parent / ("." + path.name + "." + secrets.token_hex(12) + ".tmp")
+    temp = path.parent / ("." + secrets.token_hex(12) + ".tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
     if supports_posix_modes():
         fd = os.open(temp, flags, _FILE_MODE)
@@ -97,7 +118,7 @@ def write_private_text(
         os.close(fd)
         fd = -1
         chmod_private_file(temp)
-        os.replace(temp, path)
+        _replace(temp, path)
         chmod_private_file(path)
     finally:
         if fd >= 0:

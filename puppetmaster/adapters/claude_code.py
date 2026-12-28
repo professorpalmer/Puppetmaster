@@ -31,6 +31,7 @@ from puppetmaster.worker_attribution import (
 from puppetmaster.worker_resume import resolved_resume, task_resume_record
 
 from ._base import (
+    wants_web,
     CliInvocation,
     CliWorkerAdapter,
     build_patch_payload,
@@ -183,6 +184,7 @@ def claude_plan_env(payload: dict, env: "Optional[Any]" = None, home: Optional[P
 
 class ClaudeCodeAdapter(CliWorkerAdapter):
     name = "claude-code"
+    web_access = True
     default_timeout_seconds = 600
 
     def _base_env(self, task: Task) -> dict:
@@ -602,6 +604,7 @@ IMPLEMENT_VERIFY_TOOLS = (
 # read-only allowlist denies everything else and keeps the report on stdout.
 READ_ONLY_CLI_PERMISSION_MODE = "dontAsk"
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob")
+WEB_TOOLS = ("WebSearch", "WebFetch")
 READ_ONLY_DENIED_TOOLS = ("Edit", "Write", "NotebookEdit")
 
 
@@ -611,10 +614,21 @@ def cli_permission_mode(permission_mode: str) -> str:
 
 
 def implement_allowed_tools(payload: dict, *, write_capable: bool) -> object:
-    explicit = payload.get("allowed_tools")
-    if explicit is not None:
-        return explicit
-    return list(IMPLEMENT_VERIFY_TOOLS if write_capable else READ_ONLY_TOOLS)
+    allowed = payload.get("allowed_tools")
+    if allowed is None:
+        allowed = list(IMPLEMENT_VERIFY_TOOLS if write_capable else READ_ONLY_TOOLS)
+    if not wants_web(payload):
+        return allowed
+    # A headless run has nobody to approve a tool that has no rule.
+    # A rule can have commas inside its parentheses: WebFetch(domain:a.example).
+    text, inner = allowed if isinstance(allowed, str) else ",".join(map(str, allowed)), None
+    while text != inner:
+        inner, text = text, re.sub(r"\([^()]*\)", "", text)
+    named = {name.strip() for name in text.split(",")}
+    missing = [name for name in WEB_TOOLS if name not in named]
+    if isinstance(allowed, str):
+        return ",".join([allowed] * bool(allowed.strip()) + missing)
+    return [*map(str, allowed), *missing]
 
 
 def read_only_disallowed_tools(payload: dict, *, write_capable: bool) -> object:

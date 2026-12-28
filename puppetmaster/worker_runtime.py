@@ -545,7 +545,8 @@ class WorkerRuntime:
         """Write the stop receipt: a cancelled turn, never a completed one.
 
         It keeps the cut attempt's dispatch and capture linkage and the one
-        observed session id. Usage is unknown (NULL), with a reason.
+        observed session id. Usage is unknown (NULL), with a reason, unless the
+        worker measured it (``partial``).
         """
         from puppetmaster.adapters import verification_artifact
 
@@ -553,6 +554,11 @@ class WorkerRuntime:
         evidence = ["cancellation:stopped"]
         if partial.get("dispatch_receipt"):
             evidence.append(f"dispatch:{partial['dispatch_receipt']}")
+        for artifact in getattr(exc, "artifacts", None) or []:
+            try:
+                self.store.save_artifact(artifact)
+            except Exception:
+                pass
         try:
             self.store.save_artifact(verification_artifact(
                 task=task,
@@ -796,15 +802,21 @@ class WorkerRuntime:
             if self.run_once():
                 completed += 1
                 continue
-            if not self._has_role_work():
+            # Another worker of the role can still run a task. A worker that did
+            # its own work does not wait for it: the supervisor starts a new one
+            # when that task must run again.
+            if not self._has_role_work(running_peers=not completed):
                 return completed
             time.sleep(self.poll_seconds)
 
-    def _has_role_work(self) -> bool:
+    def _has_role_work(self, *, running_peers: bool = True) -> bool:
         for task in self.store.list_tasks(self.job_id):
             if self.role is not None and task.role != self.role:
                 continue
-            if task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING}:
+            if task.status == TaskStatus.QUEUED:
+                return True
+            # The own task stays RUNNING while its completion is not published.
+            if task.status == TaskStatus.RUNNING and (running_peers or task.lease_owner == self.worker_id):
                 return True
         return False
 

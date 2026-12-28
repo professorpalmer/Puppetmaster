@@ -5,7 +5,7 @@ import shlex
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Protocol, Union
+from typing import Any, Mapping, Optional, Protocol, Union
 
 from puppetmaster.codegraph import inject_worker_cli_env
 from puppetmaster.fs_permissions import mkdir_private, write_private_text
@@ -552,6 +552,18 @@ class WorkerAdapter(Protocol):
 
     def run(self, task: Task, goal: str, worker_id: str) -> list[Artifact]:
         """Execute a task and return structured artifacts."""
+
+
+def is_on(value: object) -> bool:
+    """A switch of the payload; a text such as "false" or "off" is no yes."""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "off", "no", "none")
+    return bool(value)
+
+
+def wants_web(payload: Optional[Mapping[str, Any]]) -> bool:
+    """True for a task that must be able to search and read the web."""
+    return is_on((payload or {}).get("allow_web"))
 
 
 def payload_output_limit(task: Task) -> Optional[int]:

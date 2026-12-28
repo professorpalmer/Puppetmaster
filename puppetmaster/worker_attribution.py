@@ -40,7 +40,10 @@ TRUNCATED_KEY = "worker_references_truncated"
 _MAX_REFERENCED_PATHS = 2000
 
 # Shell punctuation around an argument: `>>log.txt`, `'cat`, `foo.py;`.
-_TOKEN_EDGES = "\"'`()[]{}<>;|&,:=$*"
+_TOKEN_EDGES = "\"'`()[]{}<>;|&,:="
+
+
+_QUOTED = re.compile(r"""(^|[\s=])(["'])((?:(?!\2)[^\\])*)\2(?=$|[\s;|&)<>])""")
 
 
 def path_tokens(command: object) -> list[str]:
@@ -55,8 +58,61 @@ def path_tokens(command: object) -> list[str]:
     if not text:
         return []
     found: list[str] = []
-    for raw in re.split(r"\s+", text):
-        token = raw.strip(_TOKEN_EDGES)
+    start = 0
+    for quoted in _QUOTED.finditer(text):
+        inner = quoted.group(3)
+        if not re.search(r"\s", inner):
+            continue
+        found += _plain_tokens(text[start:quoted.start()])
+        start = quoted.end()
+        # The words after `sh -c` are a command; other quoted words are one argument.
+        if re.search(r"\s-\w*c\s*$", text[max(0, quoted.start(2) - 20):quoted.start(2)]) or re.search(r"[;|&<>\n]|\$\(", inner):
+            found += path_tokens(inner)
+        elif "/" in inner or "." in inner:
+            found.append(inner)
+    return found + _plain_tokens(text[start:])
+
+
+_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+
+
+def _bare(word: str) -> str:
+    """The word without shell punctuation around it; ``[id]/[slug]`` and ``(app)/page.tsx`` stay."""
+    if len(word) > 4096:  # longer than a path can be
+        return word.strip(_TOKEN_EDGES)
+    edges = _TOKEN_EDGES.translate({ord(mark): None for mark in "()[]{}"})
+    while True:
+        word = word.strip(edges)
+        if word[:1] in _BRACKETS:
+            opener, closer, depth = word[0], _BRACKETS[word[0]], 0
+            for end, mark in enumerate(word):
+                depth += (mark == opener) - (mark == closer)
+                if not depth:
+                    break
+            if depth:  # never closed
+                word = word[1:]
+                continue
+            if end == len(word) - 1:  # around the whole word
+                word = word[1:-1]
+                continue
+        elif word[:1] in _BRACKETS.values():
+            word = word[1:]
+            continue
+        if word[-1:] in _BRACKETS or any(
+            word.endswith(closer) and word.count(closer) > word.count(opener) for opener, closer in _BRACKETS.items()
+        ):
+            word = word[:-1]
+            continue
+        return word
+
+
+def _plain_tokens(text: str) -> list[str]:
+    found: list[str] = []
+    for raw in re.split(r"(?:[\s<>;|&]|\$\()+", text):  # these need no space before the next word
+        token = _bare(raw)
+        option = re.match(r"(?:--?[\w.-]+|[A-Za-z_]\w*)=(.+)", token)
+        if option:
+            token = _bare(option.group(1))
         if not token or token.startswith("-"):
             continue
         if "/" not in token and "." not in token:
