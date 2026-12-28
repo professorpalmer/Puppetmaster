@@ -83,7 +83,7 @@ No agent CLI? The built-in `agentic` adapter needs only a provider API key. For 
 | [Security](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/SECURITY.md) | Threat model and safe use |
 | [Production](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/PRODUCTION.md) | Notes for use past a local trial |
 | [Changelog](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/CHANGELOG.md) | Changes in each release |
-| [Contributing](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/CONTRIBUTING.md) | How to land a patch |
+| [Contributing](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/CONTRIBUTING.md) | How to report a fault |
 The full docs list is in the [docs index](https://github.com/professorpalmer/Puppetmaster/blob/main/docs/README.md).
 
 ## License

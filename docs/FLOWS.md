@@ -595,7 +595,9 @@ Workers run as threads inside the walker by default (`--worker-mode inline`).
 This removes one worker process start per node visit. The walker's process
 group holds every worker and its CLI, so a stop of that group stops them all.
 `--worker-mode subprocess` starts one process per worker. Those processes can
-outlive a walker that dies alone.
+outlive a walker that dies alone. The number of map items that run at once is
+the `concurrency` of the map, not `PUPPETMASTER_INLINE_WORKERS`: that setting
+is for the workers of one job.
 
 A walker that dies leaves the run `interrupted`; `flow resume` picks it up, and
 any job it had started is adopted rather than relaunched. A dead walker's pid

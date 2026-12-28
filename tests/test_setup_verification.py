@@ -415,7 +415,8 @@ class OwnershipUtilityTests(unittest.TestCase):
         output = ('10 cmd PUPPETMASTER_PROCESS_OWNER=abc\n'
                   '11 cmd PUPPETMASTER_PROCESS_OWNER=abcd\n'
                   '12 cmd X_PUPPETMASTER_PROCESS_OWNER=abc\n')
-        with patch.object(win_process.subprocess, 'run', return_value=SimpleNamespace(stdout=output)) as run:
+        with patch.object(win_process.sys, 'platform', 'darwin'), \
+                patch.object(win_process.subprocess, 'run', return_value=SimpleNamespace(stdout=output)) as run:
             self.assertEqual(win_process._owned_posix_pids('abc', .2), [10])
         self.assertEqual(run.call_args.kwargs['timeout'], .2)
 

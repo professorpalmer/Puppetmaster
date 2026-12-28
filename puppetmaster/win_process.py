@@ -16,8 +16,9 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
-from typing import Iterable, Optional
+from typing import Iterable, Iterator, Optional
 
 
 _KERNEL32 = None
@@ -241,12 +242,32 @@ def _descendant_pids_from_map(
     return descendants
 
 
+def proc_files(name: str, timeout: float) -> Iterator[tuple[int, bytes]]:
+    """``/proc/<pid>/<name>`` of each Linux process that lets this one read it."""
+    deadline = time.monotonic() + timeout
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired("/proc", timeout)
+        try:
+            with open(f"/proc/{pid}/{name}", "rb") as handle:
+                text = handle.read()
+        except OSError:
+            continue  # It ended, or it belongs to another user.
+        yield int(pid), text
+
+
 def _owned_posix_pids(owner: str, timeout: float) -> list[int]:
     """Find inherited ownership even after setsid and parent reparenting.
 
-    Both macOS and Linux ps expose the initial environment with eww. Keep
+    Linux has the environments in /proc: its ps has other options, and a small
+    container has no ps. macOS ps gives the initial environment with eww. Keep
     output private: it contains environments of other processes as well.
     """
+    if sys.platform.startswith("linux"):
+        entry = b"PUPPETMASTER_PROCESS_OWNER=" + os.fsencode(owner)
+        return [pid for pid, text in proc_files("environ", timeout) if entry in text.split(b"\0")]
     result = subprocess.run(["ps", "eww", "-ax", "-o", "pid=", "-o", "command="],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True, timeout=timeout, check=True)

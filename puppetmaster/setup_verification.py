@@ -210,5 +210,5 @@ def verify_first_run(request: FirstRunRequest) -> FirstRunResult:
             return FirstRunResult(not reason, reason or f"First run delivered through {request.model}.")
     except subprocess.TimeoutExpired:
         return FirstRunResult(False, "120-second deadline exceeded; check Codex login/connectivity and retry.")
-    except (OSError, ValueError, sqlite3.Error) as exc:
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         return FirstRunResult(False, f"Verification could not finish ({type(exc).__name__}); check installation and writable temporary storage.")
