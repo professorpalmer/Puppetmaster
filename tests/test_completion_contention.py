@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import hermetic_env  # noqa: F401
 from puppetmaster.contracts import ContractConflict
 from puppetmaster.models import AgentRun, Task, TaskStatus, now_iso
+from puppetmaster import sqlite_store
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.store import SwarmStore
 
@@ -162,7 +163,8 @@ class CompletionContentionTests(unittest.TestCase):
                     contended = threading.Event()
                     original_get = store._get_completion
                     original_acquire = store.acquire_lock
-                    original_reserve = getattr(store, '_reserve_writer', None)
+                    sqlite = backend is SQLiteSwarmStore
+                    original_turn = sqlite_store._writer_turn
 
                     def get_completion(*args):
                         if not entered.is_set():
@@ -176,16 +178,16 @@ class CompletionContentionTests(unittest.TestCase):
                             contended.set()
                         return result
 
-                    def reserve(connection):
+                    def turn(*args):
                         if entered.is_set():
                             contended.set()
-                        return original_reserve(connection)
+                        return original_turn(*args)
 
                     def complete(pair, changed=False):
                         task, run = pair
                         return store.complete_task(task, run, [], {'task_id': task.id, 'changed': changed})
 
-                    reservation = patch.object(store, '_reserve_writer', side_effect=reserve) if original_reserve else patch.object(store, 'acquire_lock', side_effect=acquire)
+                    reservation = patch.object(sqlite_store, '_writer_turn', side_effect=turn) if sqlite else patch.object(store, 'acquire_lock', side_effect=acquire)
                     with patch.object(store, '_get_completion', side_effect=get_completion), reservation:
                         with ThreadPoolExecutor(2) as pool:
                             a = pool.submit(complete, first)

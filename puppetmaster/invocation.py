@@ -28,6 +28,8 @@ _log = logging.getLogger(__name__)
 # admission fails, and checks again at this interval.
 DEFAULT_BUDGET_WAIT_SECONDS = 900.0
 BUDGET_WAIT_POLL_SECONDS = 1.0
+# A shorter wait for a provider is not worth an event.
+REPORTED_PROVIDER_WAIT_SECONDS = 5.0
 
 
 def check_external_dispatch():
@@ -41,6 +43,26 @@ def check_external_dispatch():
     guard = _dispatch_guard.get()
     if guard is not None:
         guard()
+
+
+def wait_for_provider(seconds, error):
+    """Wait before the next try of a refused provider call; a cancel ends the wait.
+
+    The worker of this context, if any, says in the event log that it waits, so
+    a job that is held by a rate limit does not look like a job that hangs.
+    """
+    from puppetmaster.cancellation import sleep_or_cancel
+
+    scope = _scope.get()
+    if scope is not None and seconds >= REPORTED_PROVIDER_WAIT_SECONDS:
+        store, _run, task, _lease_lost = scope
+        try:
+            store.emit(task.job_id, "provider.waiting", {
+                "task_id": task.id, "role": task.role, "wait_seconds": round(seconds, 1),
+                "failure": error.failure, "status": error.status})
+        except Exception:
+            pass
+    sleep_or_cancel(seconds)
 
 
 def current_attempt(task):

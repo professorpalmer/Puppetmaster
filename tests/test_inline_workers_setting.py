@@ -1,4 +1,4 @@
-"""``PUPPETMASTER_INLINE_WORKERS`` sets how many workers of a job run as threads at once."""
+"""All ready workers of an inline job run at once; ``PUPPETMASTER_INLINE_WORKERS`` limits that."""
 
 import os
 import threading
@@ -47,10 +47,10 @@ class InlineWorkersSettingTests(unittest.TestCase):
         self.assertEqual(done, roles)
         return most
 
-    def test_eight_workers_run_at_once_by_default(self) -> None:
-        self.assertEqual(self._most_at_once(None, roles=12, expected=8), 8)
+    def test_all_workers_run_at_once_by_default(self) -> None:
+        self.assertEqual(self._most_at_once(None, roles=60, expected=60), 60)
 
-    def test_the_setting_raises_and_lowers_the_limit(self) -> None:
+    def test_the_setting_limits_the_number(self) -> None:
         self.assertEqual(self._most_at_once("20", roles=24, expected=20), 20)
         self.assertEqual(self._most_at_once("2", roles=6, expected=2), 2)
 
@@ -62,10 +62,10 @@ class InlineWorkersSettingTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(self._most_at_once(value, roles=3, expected=1), 1)
 
-    def test_a_value_that_is_no_number_keeps_the_default(self) -> None:
+    def test_a_value_that_is_no_number_sets_no_limit(self) -> None:
         for value in ("", "many", "2.5"):
             with self.subTest(value=value):
-                self.assertEqual(self._most_at_once(value, roles=12, expected=8), 8)
+                self.assertEqual(self._most_at_once(value, roles=12, expected=12), 12)
 
 
 if __name__ == "__main__":

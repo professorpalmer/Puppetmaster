@@ -1,0 +1,239 @@
+"""Web search and page reading for agentic workers, with no real site."""
+
+import os
+import socket
+import threading
+import time
+import unittest
+import urllib.error
+from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from puppetmaster import web_access
+from puppetmaster.cancellation import JobCancelled
+
+_PAGE = """<html><head><title>T</title><script>var hidden = 1;</script><body>
+<h1>Caf&eacute;</h1><p>First<br>second</p><style>p{}</style><p>Last</p></body></html>"""
+_RESULTS = """<div class="result results_links"><h2><a class="result__a"
+ href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa%3Fb%3D1&amp;rut=x">A <b>title</b></a></h2>
+ <a class="result__snippet" href="#">Some <b>text</b></a></div>
+<div class="result result--ad"><a class="result__a" href="https://ads.example/">Ad</a></div>"""
+
+
+class _Site(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        self.server.seen.append(self.path)
+        status, headers, body = self.server.answer(self.path)
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class WebTestCase(unittest.TestCase):
+    def setUp(self):
+        web_access._cache.clear()
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for patcher in (
+            patch("puppetmaster.state.app_state_root", return_value=Path(folder.name)),
+            patch.dict(os.environ, {web_access.SEARCH_URL_ENV: "", web_access.SEARCH_INTERVAL_ENV: ""}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            os.environ.pop(name, None)
+
+    def site(self, answer):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Site)
+        server.answer, server.seen, server.daemon_threads = answer, [], True
+        server.request_queue_size = 128
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def public(self, server):
+        """Let the names of the test lead to *server*, as if it had a public address."""
+        real = socket.create_connection
+
+        def connect(address, *args, **kwargs):
+            return real(server.server_address if address[0] == "93.184.216.34" else address, *args, **kwargs)
+
+        names = {"site.example": "93.184.216.34", "inside.example": "10.0.0.7", "html.duckduckgo.com": "93.184.216.34"}
+
+        def look_up(host, port, *_args, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (names.get(host, host), port))]
+
+        for patcher in (patch("puppetmaster.web_access.socket.create_connection", connect),
+                        patch("puppetmaster.web_access.socket.getaddrinfo", look_up)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+
+class AddressTests(WebTestCase):
+    def test_only_public_addresses(self):
+        for address in ("127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.0.1", "169.254.169.254", "100.100.100.200",
+                        "0.0.0.0", "224.0.0.1", "::1", "fe80::1%en0", "fd00::1", "::ffff:127.0.0.1",
+                        "64:ff9b::a9fe:a9fe", "2002:7f00:1::", "::7f00:1", "::ffff:0:a9fe:a9fe", "nonsense"):
+            with self.subTest(address=address):
+                self.assertFalse(web_access.is_public_address(address))
+        for address in ("93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946", "::ffff:93.184.216.34"):
+            with self.subTest(address=address):
+                self.assertTrue(web_access.is_public_address(address))
+
+    def test_refused_addresses(self):
+        for url in ("file:///etc/passwd", "ftp://example.org/", "http://localhost:1/", "http://127.0.0.1/", "http://2130706433/",
+                    "http://0x7f.1/", "http://[::1]/", "http://metadata.google.internal/", "http://localhost./",
+                    "http://10.0.0.1\\@example.org/", "http://example.org\n/", "http://", "http://a:99999/", ""):
+            with self.subTest(url=url):
+                self.assertTrue(web_access.web_fetch(url).startswith("error: "), url)
+
+    def test_one_private_address_of_a_name_is_enough(self):
+        found = [(2, 1, 6, "", ("93.184.216.34", 80)), (2, 1, 6, "", ("127.0.0.1", 80))]
+        with patch("puppetmaster.web_access.socket.getaddrinfo", return_value=found):
+            with self.assertRaises(web_access.UnsafeAddress):
+                web_access.check_address("http://two.example/")
+
+    def test_the_password_of_an_address_is_not_in_the_answer(self):
+        self.assertNotIn("secret", web_access.web_fetch("http://user:secret@127.0.0.1/"))
+
+
+class FetchTests(WebTestCase):
+    def test_page_text(self):
+        server = self.site(lambda path: (200, {"Content-Type": "text/html; charset=utf-8"}, _PAGE.encode()))
+        self.public(server)
+        self.assertEqual(web_access.web_fetch("http://site.example/a b?q=é"), "Café\nFirst\nsecond\nLast")
+        self.assertEqual(server.seen, ["/a%20b?q=%C3%A9"])
+
+    def test_a_redirect_is_checked_again(self):
+        def answer(path):
+            targets = {"/ok": "http://site.example/end", "/name": "http://inside.example/", "/ip": "http://127.0.0.1:1/",
+                       "/meta": "http://169.254.169.254/latest/", "/file": "file:///etc/passwd"}
+            if path in targets:
+                return 302, {"Location": targets[path]}, b""
+            return 200, {"Content-Type": "text/plain"}, b"the end"
+
+        server = self.site(answer)
+        self.public(server)
+        self.assertEqual(web_access.web_fetch("http://site.example/ok"), "the end")
+        for path in ("/name", "/ip", "/meta", "/file"):
+            with self.subTest(path=path):
+                self.assertTrue(web_access.web_fetch("http://site.example" + path).startswith("error: "))
+        self.assertEqual(server.seen, ["/ok", "/end", "/name", "/ip", "/meta", "/file"])
+
+    def test_size_limit_binary_and_errors(self):
+        def answer(path):
+            if path == "/long":
+                return 200, {"Content-Type": "text/plain"}, b"x" * 50_000
+            if path == "/image":
+                return 200, {"Content-Type": "image/png"}, b"\x89PNG\x00"
+            return 404, {}, b"no"
+
+        self.public(self.site(answer))
+        text = web_access.web_fetch("http://site.example/long")
+        self.assertLess(len(text), web_access.FETCH_CHAR_LIMIT + 200)
+        self.assertIn("cut at 16000 characters", text)
+        self.assertEqual(web_access.web_fetch("http://site.example/image"), "error: this address is not text (image/png)")
+        self.assertTrue(web_access.web_fetch("http://site.example/none").startswith("error: HTTP 404"))
+
+    def test_a_page_that_never_ends_has_a_limit(self):
+        class Slow:
+            def read1(self, _size):
+                clock[0] += 10
+                return b"x"
+
+        clock = [0.0]
+        with patch("puppetmaster.web_access.time.monotonic", lambda: clock[0]):
+            with self.assertRaises(TimeoutError):
+                web_access._read(Slow(), 1000)
+
+    def test_a_file_page_of_github_is_read_raw(self):
+        raw = "https://raw.githubusercontent.com/o/r"
+        for url, first in (("https://github.com/o/r", f"{raw}/HEAD/README.md"),
+                           ("https://github.com/o/r/blob/main/a/b.py", f"{raw}/main/a/b.py"),
+                           ("https://github.com/o/r/issues/1", "https://github.com/o/r/issues/1")):
+            with self.subTest(url=url):
+                candidates = web_access._raw_candidates(url)
+                self.assertEqual(candidates[0], first)
+                self.assertEqual(candidates[-1], url)
+
+
+class SearchTests(WebTestCase):
+    def test_results_of_the_default_site(self):
+        self.assertEqual(web_access._parse_results(_RESULTS), [
+            {"title": "A title", "url": "https://example.org/a?b=1", "snippet": "Some text"}])
+
+    def test_own_search_server(self):
+        body = b'{"results": [{"title": "One", "url": "https://one.example/", "content": "about one"}, {"url": "ftp://x"}]}'
+        server = self.site(lambda path: (200, {"Content-Type": "application/json"}, body))
+        os.environ[web_access.SEARCH_URL_ENV] = f"http://127.0.0.1:{server.server_port}/s?format=json&q={{query}}"
+        self.assertEqual(web_access.web_search("a  b&c"), "1. One\n   https://one.example/\n   about one")
+        self.assertEqual(web_access.web_search("a b&c"), "1. One\n   https://one.example/\n   about one")
+        self.assertEqual(server.seen, ["/s?format=json&q=a+b%26c"])
+        self.assertEqual(web_access.web_search("  "), "error: the query is empty")
+
+    def test_fifty_searches_pass_a_site_that_refuses_a_burst(self):
+        """The site takes 6 searches in 0.5 s; the queue starts one each 0.1 s."""
+        lock, recent, refused = threading.Lock(), [], []
+
+        def answer(path):
+            with lock:
+                now = time.monotonic()
+                recent[:] = [at for at in recent if now - at < 0.5]
+                if len(recent) >= 6:
+                    refused.append(path)
+                    return 202, {}, b"puzzle"
+                recent.append(now)
+            query = path.rsplit("=", 1)[1]
+            return 200, {}, f'<div class="result"><a class="result__a" href="https://{query}.example/">{query}</a></div>'.encode()
+
+        self.public(self.site(answer))
+        os.environ[web_access.SEARCH_INTERVAL_ENV] = "0.1"
+        found = {}
+        with patch.object(web_access, "DEFAULT_SEARCH_URL", "http://html.duckduckgo.com/html/?q={query}"), \
+                patch.object(web_access, "SEARCH_PAUSE_SECONDS", 0.6):
+            threads = [threading.Thread(target=lambda n=n: found.update({n: web_access.web_search(f"n{n}")})) for n in range(50)]
+            [thread.start() for thread in threads]
+            [thread.join(60) for thread in threads]
+        self.assertEqual(found, {n: f"1. n{n}\n   https://n{n}.example/" for n in range(50)})
+        self.assertLess(len(refused), 25)
+
+    def test_a_site_that_refuses_each_search_ends_with_a_message(self):
+        waited = []
+        with patch.object(web_access, "_ask", return_value=(429, "")), \
+                patch.object(web_access, "sleep_or_cancel", waited.append), \
+                patch.object(web_access, "SEARCH_PAUSE_SECONDS", 400.0), patch.object(web_access, "SEARCH_PAUSE_MAX_SECONDS", 400.0):
+            text = web_access.web_search("x")
+        self.assertTrue(text.startswith("error: the search queue is"), text)
+        self.assertLessEqual(sum(waited), web_access.SEARCH_WAIT_SECONDS)
+
+    def test_a_damaged_or_far_queue_file_is_not_followed(self):
+        path = Path(web_access.__file__)  # Any path: the content comes from the patch.
+        for text in ("no json", "[1]", '{"next_at": "x"}', '{"next_at": 1e12, "paused_until": 1e12}', '{"next_at": NaN}'):
+            with self.subTest(text=text), patch.object(Path, "read_text", return_value=text):
+                state = web_access._queue_state(path)
+                self.assertEqual((state["next_at"], state["paused_until"]), (0.0, 0.0))
+
+    def test_a_cancel_ends_the_wait(self):
+        with patch.object(web_access, "_ask", return_value=(429, "")), \
+                patch("puppetmaster.cancellation.check_cancellation", side_effect=JobCancelled("x")):
+            with self.assertRaises(JobCancelled):
+                web_access.web_search("x")
+
+    def test_an_error_of_the_site_is_a_message(self):
+        error = urllib.error.HTTPError("http://x/", 500, "Down", Message(), None)
+        with patch.object(web_access, "_open", side_effect=error):
+            self.assertEqual(web_access.web_search("x"), "error: the search failed: HTTP 500 Down")
+
+
+if __name__ == "__main__":
+    unittest.main()

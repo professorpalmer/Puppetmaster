@@ -109,8 +109,8 @@ RULE_BODY = textwrap.dedent(
 
     - **Size workers to the work.** Group many small units into a few `map`
       items (each an object with its unit names and files; 16 small modules:
-      3-5 workers) and set concurrency to the number of items so they all
-      run at once. Give a unit its own worker only when it is minutes of work.
+      3-5 workers). All items run at once; `concurrency` sets a limit when you
+      need one. Give a unit its own worker only when it is minutes of work.
     - **Check each unit.** Put the unit's own check (`shell`) after its build
       with a `fail` edge back to the build (`max` 2), inside the map item, so
       each unit is repaired alone. A unit's `files` include what its own check

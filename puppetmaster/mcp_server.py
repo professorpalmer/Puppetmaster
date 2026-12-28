@@ -1759,7 +1759,7 @@ def _build_tools() -> list[McpTool]:
                 "interrupted or waiting at a gate; every agent/judge node is a durable "
                 "Puppetmaster job. Nodes re-entered by a back-edge, and nodes of a run started "
                 "with continue_from, resume their own provider session with only the delta. "
-                "A map node fans out per-item child flows with bounded concurrency; with fork: "
+                "A map node fans out per-item child flows that all run at once, unless concurrency sets a limit; with fork: "
                 "{\"from\": <agent node>} each item builder starts from a fork of that node's "
                 "session (judges stay fresh). Actions: "
                 "validate, save, run, status, wait, resume (answer a gate, or restart=true), "
@@ -4966,14 +4966,14 @@ def flow_schema() -> JsonObject:
                     "graph: <item graph using {{item}}>}; gate {id, question, "
                     "options}; set {id, values}; end {id, status?: pass|fail}. Map items may be "
                     "objects: group many small units per item ({{item.units}}, {{item.files}}) "
-                    "so a few workers each own several, and set concurrency to the item count. "
+                    "so a few workers each own several. All items run at once; concurrency sets a limit. "
                     "A unit's files are everything it writes, including what its own checks generate "
                     "(its render or report dir as a glob, e.g. renders/{{item}}/*); gitignored outputs "
                     "are not judged, and shared assembly outputs belong to one integrate agent after the map. "
                     "Templates: "
                     "{{input}} {{item}} {{out.<node>}} {{state.<k>}}. Example fan-out: "
                     '{"id": "mods", "entry": "all", "defaults": {"adapter": "codex"}, "nodes": [{"id": "all", "kind": "map", '
-                    '"items": ["a", "b"], "concurrency": 8, "graph": {"entry": "build", '
+                    '"items": ["a", "b"], "graph": {"entry": "build", '
                     '"nodes": [{"id": "build", "kind": "agent", "files": ["mods/{{item}}.py"], '
                     '"task": "Implement tasks/{{item}}.md"}, {"id": "check", "kind": "shell", '
                     '"command": "python3 tests/check_{{item}}.py"}, {"id": "done", "kind": "end"}], '

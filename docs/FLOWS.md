@@ -20,7 +20,8 @@ runtime adds three things a subagent tree does not have:
   task text changed also gets the updated task. A continued run with no
   input sends each node its current task again.
 - **`map` fan-out.** One node expands a list into per-item child flows. Each
-  walks in its own process with bounded concurrency. A repair visit re-runs
+  walks in its own process. All items run at once, unless `concurrency` sets a
+  limit. A repair visit re-runs
   only the items the feedback names plus the items that failed. The pilot's
   context is the same size at 4 items or 1,000.
 
@@ -66,7 +67,7 @@ problems are fixed.
 | `agent` | A worker job. `role: "code"` (default) edits within `files`; `role: "explore"` is read-only. Optional `adapter`, `model`, `timeout_seconds`, `payload`, `retries`, `saveAs`, `revise`, `resume`. | ok when the task completes; verdict from its final `VERDICT:` line |
 | `judge` | A read-only reviewer. It lists each problem as `path:line - what`, then ends with `VERDICT: PASS|FAIL|PARTIAL - reason`. A judge with no verdict makes the run `stuck`, never a quiet pass. | verdict routes the edges |
 | `parallel` | `branches: [ids]` of agent/judge nodes run as one job. Code branches need disjoint `files`. On a later visit only the failing or named branches re-run. | ok if all ok; verdict FAIL > PARTIAL > PASS |
-| `map` | `items` (a list, or a template such as `{{state.regions}}`) × a `node` template or an item `graph`. `key` (template) names items; `concurrency` (default 8); `pass` is `"all"` or a fraction such as `0.95`; `feedback` (template, e.g. `{{out.consistency}}`) chooses which output targets a repair visit. | ok when the pass policy is met |
+| `map` | `items` (a list, or a template such as `{{state.regions}}`) × a `node` template or an item `graph`. `key` (template) names items; `concurrency` limits how many items run at once (default: all); `pass` is `"all"` or a fraction such as `0.95`; `feedback` (template, e.g. `{{out.consistency}}`) chooses which output targets a repair visit. | ok when the pass policy is met |
 | `shell` | `command`, optional `cwd` and `timeoutMs`. Reads run data from the JSON file at `$PM_FLOW_CONTEXT`. A final `VERDICT:` line in its output routes like a judge. At-least-once: keep commands idempotent. | ok on exit 0 |
 | `gate` | Pauses with `question` and `options`; `flow resume <run> --answer=X` continues. Not allowed inside map items. | routes on `answer=X` |
 | `set` | `values` written into state (templated). | ok |
@@ -595,8 +596,9 @@ Workers run as threads inside the walker by default (`--worker-mode inline`).
 This removes one worker process start per node visit. The walker's process
 group holds every worker and its CLI, so a stop of that group stops them all.
 `--worker-mode subprocess` starts one process per worker. Those processes can
-outlive a walker that dies alone. The number of map items that run at once is
-the `concurrency` of the map, not `PUPPETMASTER_INLINE_WORKERS`: that setting
+outlive a walker that dies alone. The limit for map items that run at once is
+the `concurrency` of the map (no limit without it, and each item is a process
+of about 50 MB, so set it for a map with hundreds of items), not `PUPPETMASTER_INLINE_WORKERS`: that setting
 is for the workers of one job.
 
 A walker that dies leaves the run `interrupted`; `flow resume` picks it up, and

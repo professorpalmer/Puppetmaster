@@ -260,16 +260,20 @@ def write_analysis_swarm_config(
     )
     config_dir = Path(state_dir) / "mcp-configs"
     role_specs, duplicated_legacy_roles = normalize_role_specs(roles, goal)
+    # A playbook can bring its own roles; those have no scope from the caller.
+    scopes: list[Optional[RoleSpec]] = (
+        list(role_specs) if [r.name for r in role_specs] == [s.role for s in specs] else [None] * len(specs)
+    )
     workers = [
         {
             "role": spec.role,
             "instruction": spec.instruction,
             "adapter": spec.adapter,
             "payload": dict(spec.payload),
-            "source_scope": next((r.source_scope for r in role_specs if r.name == spec.role), None),
-            "negative_scope": next((r.negative_scope for r in role_specs if r.name == spec.role), None),
+            "source_scope": role_spec.source_scope if role_spec else None,
+            "negative_scope": role_spec.negative_scope if role_spec else None,
         }
-        for spec in specs
+        for spec, role_spec in zip(specs, scopes)
     ]
     _, config_path = write_exclusive_run_text(
         config_dir,

@@ -1,3 +1,16 @@
+## v1.59.0 — 2026-12-27
+
+**No limit on the number of workers, web search for agentic workers, and 50 workers on one key.**
+
+- An inline job runs all its ready workers at once. Before, it ran 8. `PUPPETMASTER_INLINE_WORKERS` still sets a limit when you want one. A flow `map` runs all its items at once; before, 8 without a `concurrency`. Workers that write the same files still wait for each other.
+- Several workers of one job can have the same role name. Before, only the last of them ran and the others were lost with no message. A dependency on such a name waits for all of them.
+- The limit of 64 follow-up tasks counts only the tasks that workers add. Before, it counted all tasks, so a job with more than 64 workers got no follow-up task.
+- `payload.allow_web` gives an agentic worker `web_search`, with no key. All workers of a machine share one queue for it, because a search site refuses a burst. `PUPPETMASTER_WEB_SEARCH_URL` names your own search server.
+- `web_fetch` gives the readable text of a page and not its HTML, with a limit for its size. It refuses private, loopback and metadata addresses, also after a redirect. Before, it had no such check.
+- Many workers on one key: a 429 answer no longer opens the circuit breaker, and it no longer ends a worker after two retries. The worker waits for `Retry-After`, or for a random time that grows, for up to 900 s (`payload.rate_limit_wait_seconds`). A cancel ends the wait within a second. The event `provider.waiting` shows a long wait.
+- An inline job with many workers uses far less processor time for its state. The workers keep their database connections open while the job runs, and threads of one process take turns to write. With 50 workers on a test provider: 48 s of processor time before, 5 s now, and no more "database is locked".
+- On macOS, a child in its own session ends with its command at the time limit also when it is a program of the system, such as `/bin/sleep`. macOS hides the environment of those programs, so the owner mark was not found. (Issue 343.)
+
 ## v1.58.0 — 2026-12-27
 
 **You can set how many inline workers run at once, and two faults at the time limit of a command are fixed.**

@@ -796,15 +796,21 @@ class WorkerRuntime:
             if self.run_once():
                 completed += 1
                 continue
-            if not self._has_role_work():
+            # Another worker of the role can still run a task. A worker that did
+            # its own work does not wait for it: the supervisor starts a new one
+            # when that task must run again.
+            if not self._has_role_work(running_peers=not completed):
                 return completed
             time.sleep(self.poll_seconds)
 
-    def _has_role_work(self) -> bool:
+    def _has_role_work(self, *, running_peers: bool = True) -> bool:
         for task in self.store.list_tasks(self.job_id):
             if self.role is not None and task.role != self.role:
                 continue
-            if task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING}:
+            if task.status == TaskStatus.QUEUED:
+                return True
+            # The own task stays RUNNING while its completion is not published.
+            if task.status == TaskStatus.RUNNING and (running_peers or task.lease_owner == self.worker_id):
                 return True
         return False
 

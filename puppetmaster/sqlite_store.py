@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import sqlite3
 import threading
@@ -99,6 +100,41 @@ def _chunked(values: Iterable[str], size: int = _SQLITE_IN_CHUNK) -> list[list[s
     return [unique[index : index + size] for index in range(0, len(unique), size)]
 
 
+# SQLite lets one writer in at a time, and the others look again after a sleep.
+# With 50 worker threads that costs most of the time and some of them never get
+# their turn. Threads of one process wait here instead and are woken in turn.
+# After the time they go on to the wait of SQLite, which stays the real lock.
+_WRITER_TURN_SECONDS = 30.0
+_HEARTBEAT_TURN_SECONDS = 2.0
+_writer_turns: dict[str, threading.Lock] = {}
+_writer_turns_guard = threading.Lock()
+
+
+def _forget_writer_turns() -> None:
+    """A forked child has none of the threads that hold a turn."""
+    global _writer_turns_guard
+    _writer_turns_guard = threading.Lock()
+    _writer_turns.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_writer_turns)
+
+
+@contextmanager
+def _writer_turn(db_path: Path, seconds: float, *, required: bool = False) -> "Iterator[None]":
+    with _writer_turns_guard:
+        turn = _writer_turns.setdefault(str(db_path), threading.Lock())
+    held = turn.acquire(timeout=seconds)
+    if required and not held:
+        raise sqlite3.OperationalError("database is locked")
+    try:
+        yield
+    finally:
+        if held:
+            turn.release()
+
+
 class SQLiteSwarmStore(SwarmStore):
     """SQLite-backed coordination store for multi-process worker coordination."""
 
@@ -118,6 +154,9 @@ class SQLiteSwarmStore(SwarmStore):
         self._open_mode = "deferred"
         self.lock_error_count = 0
         self._completion_connection = threading.local()
+        self._kept_guard = threading.Lock()
+        self._keepers = 0
+        self._kept: list[tuple[tuple, sqlite3.Connection]] = []
 
     def init(self) -> None:
         """Supervisor ensure: directories, DDL, schema_version, migrate."""
@@ -575,11 +614,63 @@ class SQLiteSwarmStore(SwarmStore):
             )
         return edge
 
+    @contextmanager
+    def keep_connections(self) -> "Iterator[None]":
+        """Use connections again in this block, for many worker threads at once.
+
+        To open one costs far more than a usual read, and with 50 threads the
+        opens take most of the processor time of a job. Each thread still has a
+        connection of its own while it uses it. At the end all are closed, so
+        no open file stays behind (Windows cannot delete an open file).
+        """
+        with self._kept_guard:
+            self._keepers += 1
+        try:
+            yield
+        finally:
+            idle: list = []
+            with self._kept_guard:
+                self._keepers -= 1
+                if not self._keepers:
+                    idle, self._kept = self._kept, []
+            for _file, connection in idle:
+                connection.close()
+
+    def _file_identity(self) -> Optional[tuple]:
+        """This process and this database file; a kept connection is good for both only."""
+        try:
+            found = os.stat(self.db_path)
+        except OSError:
+            return None
+        return os.getpid(), found.st_dev, found.st_ino
+
+    def _take_kept(self, identity: Optional[tuple]) -> Optional[sqlite3.Connection]:
+        while True:
+            with self._kept_guard:
+                if not self._kept:
+                    return None
+                kept_identity, connection = self._kept.pop()
+            if identity is not None and kept_identity == identity:
+                return connection
+            connection.close()
+
+    def _give_back(self, identity: Optional[tuple], connection: sqlite3.Connection) -> bool:
+        """Keep *connection*; *identity* is that of the file before it was opened."""
+        if identity is None or connection.in_transaction:
+            return False
+        with self._kept_guard:
+            if not self._keepers:
+                return False
+            self._kept.append((identity, connection))
+            return True
+
     def connect(self) -> sqlite3.Connection:
         # timeout= seconds for the Python sqlite3 client; busy_timeout= ms for
         # SQLite's own lock wait — keep them aligned at 5s.
         connection = sqlite3.connect(
-            self.db_path, timeout=self.busy_timeout_ms / 1000.0
+            self.db_path, timeout=self.busy_timeout_ms / 1000.0,
+            # One thread at a time uses it; keep_connections() hands it on.
+            check_same_thread=False,
         )
         try:
             connection.row_factory = sqlite3.Row
@@ -650,7 +741,12 @@ class SQLiteSwarmStore(SwarmStore):
         if active is not None:
             yield active
             return
-        connection = self._connect_readonly() if getattr(self, "_legacy_schema", False) else self._connect_with_lock_retry()
+        legacy = getattr(self, "_legacy_schema", False)
+        identity = self._file_identity() if self._keepers and not legacy else None
+        connection = self._take_kept(identity) if identity is not None else None
+        if connection is None:
+            connection = self._connect_readonly() if legacy else self._connect_with_lock_retry()
+        kept = False
         try:
             with connection:
                 if self._incarnation is not None:
@@ -658,12 +754,14 @@ class SQLiteSwarmStore(SwarmStore):
                     if read_identity(connection, "sqlite") != self._incarnation:
                         raise StoreIdentityError("store replaced since attach; explicitly reopen and rebind")
                 yield connection
+            kept = self._give_back(identity, connection)
         except sqlite3.OperationalError as exc:
             if _is_sqlite_lock_error(exc):
                 self._record_lock_error()
             raise
         finally:
-            connection.close()
+            if not kept:
+                connection.close()
 
     @staticmethod
     def _emit(connection: sqlite3.Connection, job_id: str, event: str, payload: dict[str, Any]) -> None:
@@ -1318,7 +1416,7 @@ class SQLiteSwarmStore(SwarmStore):
         if active is not None:
             yield active
             return
-        with self._session() as connection:
+        with _writer_turn(self.db_path, _WRITER_TURN_SECONDS), self._session() as connection:
             self._reserve_writer(connection)
             self._completion_connection.connection = connection
             try:
@@ -1328,12 +1426,15 @@ class SQLiteSwarmStore(SwarmStore):
 
     @contextmanager
     def _opportunistic_writer_scope(self):
-        """Reserve once without SQLite's busy wait for background heartbeats."""
+        """Reserve once without SQLite's busy wait for background heartbeats.
+
+        Another thread of this process that writes is a short wait and no try.
+        """
         active = getattr(self._completion_connection, "connection", None)
         if active is not None:
             yield active
             return
-        with self._session() as connection:
+        with _writer_turn(self.db_path, _HEARTBEAT_TURN_SECONDS, required=True), self._session() as connection:
             connection.execute("PRAGMA busy_timeout = 0")
             connection.execute("BEGIN IMMEDIATE")
             self._completion_connection.connection = connection
@@ -1341,6 +1442,7 @@ class SQLiteSwarmStore(SwarmStore):
                 yield connection
             finally:
                 self._completion_connection.connection = None
+                connection.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)}")
 
     def _reserve_writer(self, connection: sqlite3.Connection) -> None:
         if connection.in_transaction:

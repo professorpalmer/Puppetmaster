@@ -450,6 +450,7 @@ def quota_admission_error(key: str, *, reset_at: Optional[float] = None) -> "Any
         reason=RATE_LIMIT,
         status=429,
         body=QUOTA_EXHAUSTED_BODY,
+        retry_after=None if reset_at is None else max(0.0, reset_at - time.time()),
     )
 
 

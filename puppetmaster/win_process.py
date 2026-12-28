@@ -290,6 +290,13 @@ def stop_owned_process(process: subprocess.Popen, owner: str, deadline: float) -
             except OSError:
                 pass
     else:
+        tree = getattr(process, "_puppetmaster_tree", None)
+        if tree is not None:
+            try:
+                tree.members()
+                tree.kill(deadline)
+            except OSError:
+                pass
         # Freeze the original group while enumerating escaped descendants.
         try:
             os.killpg(process.pid, signal.SIGSTOP)
@@ -338,6 +345,12 @@ def cleanup_owned_process(process: subprocess.Popen, owner: str, deadline: float
     This is bounded best effort, not containment or proof of remote cancellation.
     """
     descendant_outcome = "unknown"
+    tree = getattr(process, "_puppetmaster_tree", None)
+    if tree is not None:
+        try:
+            tree.members()  # Notes the parents that the group kill ends.
+        except OSError:
+            tree = None
     if os.name == "posix" and getattr(process, "_puppetmaster_session", False):
         # An unreaped child reserves its PID, hence its launch-time PGID.
         # Exclude concurrent Popen.wait/poll reaping until after signalling;
@@ -361,6 +374,12 @@ def cleanup_owned_process(process: subprocess.Popen, owner: str, deadline: float
                 descendant_outcome = "partial"
             except OSError:
                 pass
+    if tree is not None:
+        try:
+            tree.kill(deadline)
+            descendant_outcome = "partial"
+        except OSError:
+            pass
     if os.name == "posix" and owner and deadline > time.monotonic():
         try:
             targets = _owned_posix_pids(owner, deadline - time.monotonic())
@@ -465,6 +484,10 @@ def popen_owned(*args, **kwargs):
     if os.name != "nt":
         process = subprocess.Popen(*args, **kwargs)
         process._puppetmaster_session = bool(kwargs.get("start_new_session", False))
+        if process._puppetmaster_session:
+            from puppetmaster.darwin_tree import watch_tree
+
+            process._puppetmaster_tree = watch_tree(process.pid)
         return process
     job = WindowsJob()
     process = None
@@ -485,6 +508,9 @@ def popen_owned(*args, **kwargs):
 
 
 def close_owned_process(process):
+    tree = getattr(process, "_puppetmaster_tree", None)
+    if tree is not None:
+        tree.close()
     job = getattr(process, "_puppetmaster_job", None)
     if job is not None:
         try:

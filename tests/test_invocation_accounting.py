@@ -300,7 +300,7 @@ class RuntimeAccountingContract:
                 ProviderError("busy", reason="rate_limit", status=429), returned]), \
                 mock.patch("puppetmaster.adapters.agentic.get_provider_circuit_breaker"), \
                 mock.patch("puppetmaster.rate_limit_state.admit_or_raise"), \
-                mock.patch("puppetmaster.adapters.agentic.time.sleep"):
+                mock.patch("time.sleep"):
             self.run_adapter(ProviderAdapter())
         attempts, observations = self.records()
         self.assertEqual(len(attempts), 2)
@@ -453,7 +453,7 @@ class RuntimeAccountingContract:
                     ProviderError("busy", reason="rate_limit", status=429), returned]), \
                 mock.patch("puppetmaster.adapters.agentic.get_provider_circuit_breaker"), \
                 mock.patch("puppetmaster.rate_limit_state.admit_or_raise"), \
-                mock.patch("puppetmaster.adapters.agentic.time.sleep"):
+                mock.patch("time.sleep"):
             result = AgenticAdapter()._provider_call(
                 provider="openai", model="test", messages=[], tools=None,
                 extra={}, timeout=1, max_retries=1, on_delta=lambda *_: None)

@@ -35,7 +35,9 @@ import hashlib
 import json
 import os
 import random
+import re
 import socket
+import time
 import uuid
 import urllib.error
 import urllib.request
@@ -582,11 +584,14 @@ class AssistantTurn:
 class ProviderError(Exception):
     """A provider failure with both raw diagnostics and a canonical category."""
 
-    def __init__(self, message: str, *, reason: str, status: Optional[int] = None, body: str = ""):
+    def __init__(self, message: str, *, reason: str, status: Optional[int] = None, body: str = "",
+                 retry_after: Optional[float] = None):
         super().__init__(message)
         self.reason = reason
         self.status = status
         self.body = body
+        # Seconds after which the provider answers again, when it says so.
+        self.retry_after = retry_after
         self.failure = classify_provider_failure(reason, status, body=body)
 
 
@@ -615,6 +620,19 @@ def provider_retry_backoff_seconds(attempt: int) -> float:
         _PROVIDER_BACKOFF_BASE_SECONDS * (2 ** max(0, attempt)),
     )
     return random.uniform(_PROVIDER_BACKOFF_BASE_SECONDS, ceiling)
+
+
+def retry_after_seconds(headers: Any) -> Optional[float]:
+    """The seconds of ``Retry-After`` (or ``retry-after-ms``); None without a usable value."""
+    from puppetmaster.rate_limit_headers import normalize_headers, reset_at
+
+    named = normalize_headers(headers)
+    milliseconds = named.get("retry-after-ms", "")
+    if re.fullmatch(r"\d+(\.\d+)?", milliseconds):
+        return float(milliseconds) / 1000.0
+    now = time.time()
+    at = reset_at(named.get("retry-after"), now=now)
+    return None if at is None else max(0.0, at - now)
 
 
 def _harvest_response_headers(headers: Any, *, http_status: Optional[int] = None) -> None:
@@ -714,6 +732,7 @@ def _post_json(url: str, *, headers: dict, body: dict, timeout: int) -> dict:
             reason=f"http_status:{exc.code}",
             status=exc.code,
             body=err_body,
+            retry_after=retry_after_seconds(getattr(exc, "headers", None)),
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
@@ -1234,6 +1253,7 @@ def _open_stream(url: str, *, headers: dict, body: dict, timeout: int):
             reason=f"http_status:{exc.code}",
             status=exc.code,
             body=err_body,
+            retry_after=retry_after_seconds(getattr(exc, "headers", None)),
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc

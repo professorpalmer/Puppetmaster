@@ -726,14 +726,16 @@ class SwarmStore(StoreContracts):
                 },
             )
             return None
-        if len(tasks) >= job_limit:
+        # The limit is for tasks that workers add; the caller can start any number.
+        added = sum(1 for task in tasks if (task.payload or {}).get("enqueued_from_parent"))
+        if added >= job_limit:
             self.emit(
                 job_id,
                 "task.enqueue_refused",
                 {
                     "reason": "max_job_tasks",
                     "parent_task_id": parent_task_id,
-                    "task_count": len(tasks),
+                    "task_count": added,
                     "max_job_tasks": job_limit,
                 },
             )

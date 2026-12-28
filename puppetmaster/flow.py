@@ -35,9 +35,9 @@ What the runtime adds beyond walking:
   ``continue_from`` follow-up run) resumes its own provider session and gets
   only the delta, not the whole task.
 - ``map`` fan-out. One node expands a list into per-item child flows, each
-  walked by its own process with bounded concurrency. On a later visit only
-  the items the feedback names (or that failed) run again, and each resumes its
-  own session. The pilot's context stays the same size at any item count.
+  walked by its own process. All items run at once, or ``concurrency`` of them
+  when the node sets it. On a later visit only the items the feedback names (or
+  that failed) run again, and each resumes its own session. The pilot's context stays the same size at any item count.
 """
 from __future__ import annotations
 
@@ -83,7 +83,6 @@ DEFAULT_MAX_LOOPS = 3
 # Model nodes run for minutes. A 30 s lease rides out write-contention stalls
 # that expired 5 s leases on healthy workers; crash detection waits at most 30 s.
 DEFAULT_LEASE_SECONDS = 30
-DEFAULT_MAP_CONCURRENCY = 8
 _SPAWN_WINDOW_SECONDS = 30
 MAX_MAP_DEPTH = 3
 _GRAPH_ID = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -2218,7 +2217,7 @@ class JobNodeExecutor:
         return outcome
 
     def _drive_children(self, run: FlowRun, node: dict, children: dict[str, str]) -> None:
-        concurrency = int(node.get("concurrency", DEFAULT_MAP_CONCURRENCY))
+        concurrency = int(node.get("concurrency") or len(children))
         spawn = self.spawn if self.custom_spawn or not inprocess_requested(run.graph) else walk_in_thread
         started: dict[str, float] = {}
         spawns: dict[str, int] = {}

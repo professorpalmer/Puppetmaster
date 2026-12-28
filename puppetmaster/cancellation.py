@@ -7,6 +7,7 @@ A cooperative stop never proves that a remote provider or domain effect stopped.
 from __future__ import annotations
 
 import threading
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -109,3 +110,14 @@ def check_cancellation():
     scoped = _context.get()
     if scoped is not None and is_cancelled(scoped[1].job_id):
         raise JobCancelled(scoped[1].job_id)
+
+
+def sleep_or_cancel(seconds: float) -> None:
+    """Sleep, and end with ``JobCancelled`` within a second of a cancel request."""
+    left = float(seconds)
+    while left > 0:
+        check_cancellation()
+        step = min(1.0, left)
+        time.sleep(step)
+        left -= step
+    check_cancellation()
