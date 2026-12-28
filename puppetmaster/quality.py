@@ -253,20 +253,20 @@ def _write_run_unfinished(artifacts: list[Artifact]) -> str:
     PASS|FAIL|PARTIAL. A worker that did 2 of 26 assigned items reported
     "Committed." with no verdict and the job read as delivered.
     """
-    receipts = [_payload(a) for a in artifacts if a.type == ArtifactType.VERIFICATION
-                and "worker_diff_present" in _payload(a)]
-    if not any(_write_capable(p) for p in receipts):
+    editors = {a.task_id for a in artifacts if a.type == ArtifactType.VERIFICATION
+               and "worker_diff_present" in _payload(a) and _write_capable(_payload(a))}
+    if not editors:
         return ""
     # The last verdict of each task: a good one does not hide the FAIL of another worker.
     verdicts = {a.task_id: _payload(a) for a in artifacts if a.type == ArtifactType.VERIFICATION
                 and _payload(a).get("kind") == "worker_verdict"}
-    if not verdicts:
-        return "unverified: the edit worker did not report whether it finished (no VERDICT)"
     for payload in verdicts.values():
         verdict = str(payload.get("verdict") or "").upper()
         if verdict in ("FAIL", "PARTIAL"):
             reason = str(payload.get("reason") or "").strip()
             return f"worker reported {verdict}" + (f": {reason[:200]}" if reason else "")
+    if editors - set(verdicts):
+        return "unverified: the edit worker did not report whether it finished (no VERDICT)"
     return ""
 
 

@@ -1826,6 +1826,8 @@ class Orchestrator:
         tasks = self.store.list_tasks(job.id)
         by_id = {t.id: t for t in tasks}
         recoverable = set(self._recoverable_failure_by_task(job)) | self._review_pending_reroute_ids(job)
+        # An old failure does not excuse a task that waits or runs now.
+        recoverable = {task.id for task in tasks if task.status == TaskStatus.FAILED and task.id in recoverable}
         recoverable |= self.store.stopped_tasks(job.id, tasks)
         succeeded = any(task.status == TaskStatus.COMPLETE for task in tasks)
         refused = self._failed_review_task_ids(self.store.list_artifacts(job.id))

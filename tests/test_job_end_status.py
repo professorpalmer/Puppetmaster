@@ -170,15 +170,17 @@ class PartialFailureTests(_Job):
             with self.subTest(backend.__name__):
                 store = backend(self.root / backend.__name__)
                 job = store.create_job("goal")
-                parent, child = Task(job.id, "p", "x"), Task(job.id, "c", "x")
+                parent, child, last = (Task(job.id, role, "x") for role in "pcl")
                 child.depends_on.append(parent.id)
-                store.save_tasks([parent, child])
+                last.depends_on.append(child.id)
+                store.save_tasks([parent, child, last])
                 orchestrator, both = Orchestrator(store), {parent.id, child.id}
                 running = store.claim_task(parent.id, "w", 60)
                 self.assertEqual([t.id for t in orchestrator._ready_tasks(job, both)], [parent.id])
                 store.update_task_status(running, TaskStatus.FAILED, worker_id="w")
                 self.assertEqual(orchestrator._ready_tasks(job, both), [])
-                self.assertFalse(WorkerRuntime(store, job.id, "c", "w2")._has_role_work())
+                for role in "cl":
+                    self.assertFalse(WorkerRuntime(store, job.id, role, "w2")._has_role_work())
                 self.assertTrue(orchestrator._should_fail_closed(job, both))
 
     def test_an_abort_with_a_quota_failure_is_final(self) -> None:
@@ -195,6 +197,8 @@ class PartialFailureTests(_Job):
         store.save_task(replace(bad, payload={**bad.payload, "failure_policy_handled_generation": bad.generation}))
         self.assertEqual(orchestrator._recoverable_failure_by_task(job), {})
         self.assertTrue(orchestrator._should_fail_closed(job, {good.id, bad.id}))
+        store.save_task(replace(bad, status=TaskStatus.QUEUED, payload={}))
+        self.assertTrue(orchestrator._should_fail_closed(job, {good.id, bad.id}), "an old failure of a task that is stuck")
 
     def test_a_good_verdict_does_not_hide_a_bad_one(self) -> None:
         def artifact(task, **payload):
@@ -210,6 +214,7 @@ class PartialFailureTests(_Job):
 
         self.assertEqual(quality(("a", "FAIL"), ("b", "PASS")), "degraded")
         self.assertEqual(quality(("a", "FAIL"), ("a", "PASS")), "ok", "a repair that passed")
+        self.assertEqual(quality(("b", "PASS")), "degraded", "the editor itself gave none")
 
 
 class StoppedJobTests(_Job):
