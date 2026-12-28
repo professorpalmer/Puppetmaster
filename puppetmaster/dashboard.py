@@ -516,7 +516,7 @@ def _job_phase(job_status: str, task_rows: list[dict[str, Any]], counts: dict[st
 
     if job_status in _FAILED_JOB_STATUS:
         reached = 2 if total else 1 if has_routing else 0
-        return {"key": "failed", "label": "failed", "index": reached, "failed": True}
+        return {"key": "failed", "label": job_status, "index": reached, "failed": True}
     if job_status in _DONE_JOB_STATUS:
         return {"key": "done", "label": "done", "index": 3, "failed": False}
     if total:

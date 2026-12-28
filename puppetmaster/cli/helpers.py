@@ -207,6 +207,10 @@ def finalize_cli_run(result: Any) -> int:
         print(f"puppetmaster: job {result.job.id} {status}. Not reporting success.",
               file=sys.stderr)
         return 1
+    failed = getattr(result, "unfinished_tasks", None)
+    if failed:
+        print(f"puppetmaster: {len(failed)} worker(s) failed, the others completed: {'; '.join(failed)}",
+              file=sys.stderr)
     if quality == "ok":
         return 0
 

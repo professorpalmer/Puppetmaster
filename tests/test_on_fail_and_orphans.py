@@ -216,8 +216,8 @@ class OrphanTests(_Job):
             thread.start()
             tasks, job, error = self.run_job([self.counted("a"), self.spec("b", self.code())])
         thread.join()
-        self.assertEqual((tasks, job), ({"a": TaskStatus.COMPLETE, "b": TaskStatus.FAILED}, JobStatus.FAILED))
-        self.assertIn("worker 'b' failed with exit code -9", error)
+        self.assertEqual((tasks, job, error), (
+            {"a": TaskStatus.COMPLETE, "b": TaskStatus.FAILED}, JobStatus.COMPLETE, ""))
         self.assertFalse(_alive(self.pids()[0]))
 
     def test_a_retry_covers_a_killed_worker(self) -> None:
@@ -298,7 +298,7 @@ class OrphanTests(_Job):
         with mock.patch.object(store, "reconcile_completions") as reconcile, \
                 mock.patch.object(store, "list_tasks", side_effect=lambda _job: reconcile.assert_called_once() or []):
             process = mock.Mock(pid=99999999, returncode=-9)
-            self.assertFalse(Orchestrator(store)._fail_tasks_of_dead_worker(mock.Mock(id="job_1"), "b", process))
+            self.assertEqual([], Orchestrator(store)._fail_tasks_of_dead_worker(mock.Mock(id="job_1"), "b", process))
 
     def test_the_timeout_ends_the_tree_and_leaves_no_record(self) -> None:
         self.run_job([self.spec("b", self.code(), payload={"timeout_seconds": 2})])

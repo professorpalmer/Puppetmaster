@@ -2073,10 +2073,12 @@ class JobNodeExecutor:
         watch = _InflightWatch(self.state_dir, run, self.backend)
         watch.start()
         try:
-            orchestrator.run(goal, specs=specs, launch_key=launch_key, lease_seconds=lease,
-                             worker_mode=self.worker_mode, on_job_created=created,
-                             label=f"flow {run.graph.get('id')}: {run.current}",
-                             origin="flow", session_id=run.run_id)
+            result = orchestrator.run(goal, specs=specs, launch_key=launch_key, lease_seconds=lease,
+                                      worker_mode=self.worker_mode, on_job_created=created,
+                                      label=f"flow {run.graph.get('id')}: {run.current}",
+                                      origin="flow", session_id=run.run_id)
+            # A branch that failed beside a good one: the job completed, so no error came.
+            error = "; ".join(getattr(result, "unfinished_tasks", None) or []) or None
         except LaunchConflictError as exc:
             return None, f"launch key conflict, the node changed under an interrupted run: {exc}", store
         except Exception as exc:
@@ -2089,7 +2091,8 @@ class JobNodeExecutor:
         if store.get_job(job_id).status not in (JobStatus.COMPLETE, JobStatus.FAILED, JobStatus.CANCELLED):
             # An earlier walker started this job and died; finish it instead of buying it again.
             try:
-                orchestrator.adopt(job_id, lease_seconds=lease, worker_mode=self.worker_mode, specs=specs)
+                result = orchestrator.adopt(job_id, lease_seconds=lease, worker_mode=self.worker_mode, specs=specs)
+                error = error or "; ".join(getattr(result, "unfinished_tasks", None) or []) or None
             except Exception as exc:
                 adopt_error = f"{type(exc).__name__}: {exc}"
                 # Keep the launch's own error first: adoption failing too must

@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Optional, Union
 
-from puppetmaster.models import DeliveryVerdict, JobStatus, TaskStatus
+from puppetmaster.models import DeliveryVerdict, JobStatus, TaskStatus, task_is_satisfied
+
+
+def unfinished_work(tasks: Iterable[Any]) -> dict[str, bool]:
+    """The ``incomplete_tasks`` and ``partial`` facts of a job's tasks."""
+    unfinished = [task.status for task in tasks if not task_is_satisfied(task.status)]
+    return {"incomplete_tasks": bool(unfinished),
+            "partial": all(status == TaskStatus.FAILED for status in unfinished)}
 
 
 def delivery_verdict(
@@ -14,8 +21,12 @@ def delivery_verdict(
     stale_tasks: Iterable[str] = (),
     incomplete_tasks: bool = False,
     required_artifacts: bool = True,
+    partial: bool = False,
 ) -> dict[str, Any]:
-    """Return one conservative operator verdict without hiding raw status."""
+    """Return one conservative operator verdict without hiding raw status.
+
+    ``partial``: each unfinished task failed, so the others' results are all there is.
+    """
     raw = str(status)
     stale = list(stale_tasks)
     if raw in {str(JobStatus.QUEUED), str(JobStatus.RUNNING), str(JobStatus.STITCHING)}:
@@ -24,13 +35,13 @@ def delivery_verdict(
         verdict = DeliveryVerdict.BLOCKED
     elif (
         stale
-        or incomplete_tasks
+        or (incomplete_tasks and not partial)
         or not required_artifacts
         or quality is None
         or quality in {"blocked", "empty"}
     ):
         verdict = DeliveryVerdict.BLOCKED
-    elif quality in {"degraded", "untrusted"}:
+    elif incomplete_tasks or quality in {"degraded", "untrusted"}:
         verdict = DeliveryVerdict.DEGRADED
     else:
         verdict = DeliveryVerdict.DELIVERED
