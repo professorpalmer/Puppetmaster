@@ -413,11 +413,11 @@ _VISION_SIGNAL_PATTERNS = [
     (re.compile(r"\bimage\b"), 8),
     (re.compile(r"\bimages\b"), 8),
     (re.compile(r"\bphotos?\b"), 8),
-    (re.compile(r"\bvisual(ly)?\b"), 8),
+    (re.compile(r"\bvisual(ly|s)?\b"), 8),
     (re.compile(r"\bvision\b"), 10),
     (re.compile(r"\bscreenshots?\b"), 10),
     (re.compile(r"\bdiagrams?\b"), 10),
-    (re.compile(r"\bui mock(up)?\b"), 10),
+    (re.compile(r"\bui mock(up)?s?\b"), 10),
     (re.compile(r"\bocr\b"), 12),
     (re.compile(r"\bcharts?\b"), 6),
 ]
@@ -675,10 +675,10 @@ VALID_POLICIES = {
 def _guessed_tags(task: TaskSignals) -> frozenset:
     """The vision tags that the words of the instruction ask for, less those of the caller."""
     tags = set()
-    if has_vision_signal(task.instruction):
-        tags.add("vision")
     if has_detailed_vision_signal(task.instruction):
-        tags.add("detailed-vision")
+        tags |= {"vision", "detailed-vision"}
+    elif has_vision_signal(task.instruction):
+        tags.add("vision")
     return frozenset(tags - set(task.required_tags))
 
 
@@ -974,14 +974,6 @@ def _route_task_once(
             "No model in registry remains after prior-generation filtering."
         )
 
-    # Snapshot the savings baseline from the strongest model that was *actually
-    # eligible for this task* — i.e. the final candidate set the pick is drawn
-    # from, after every hard constraint (platform lock, required tags, cost cap,
-    # billing gate). Computing it from the same set the pick comes from is what
-    # keeps the ledger honest: a constrained run can't be credited against (or
-    # penalised by) a model it could never have run. Stored on the decision so
-    # the ledger compares like-for-like later instead of recomputing against a
-    # possibly-changed registry.
     receipts = tuple(local_receipts or ())
 
     def _authority(spec: ModelSpec):
@@ -1016,16 +1008,6 @@ def _route_task_once(
             receipt_quality_tuple(auth),
             1 if spec.is_plan_billed else 0,
         )
-
-    _baseline_model = max(after_cost, key=_cap)
-    _baseline_tokens_in = base_tokens_in
-    _baseline_cost = _baseline_model.marginal_cost_usd(
-        _baseline_tokens_in, tokens_out
-    )
-    _baseline_nominal = _baseline_model.estimate_cost_usd(
-        _baseline_tokens_in, tokens_out
-    )
-    _baseline_id = _baseline_model.id
 
     # Tie-break helper: when ``prefer_plan_billed`` is on, a subscription-covered
     # model sorts ahead of an out-of-pocket one at equal cost/capability, so
@@ -1074,6 +1056,24 @@ def _route_task_once(
                 "Strict role preference left no model that meets capability "
                 f"{need} for role {canonical_role!r}."
             )
+
+    # Snapshot the savings baseline from the strongest model that was *actually
+    # eligible for this task* — i.e. the final candidate set the pick is drawn
+    # from, after every hard constraint (platform lock, required tags, cost cap,
+    # billing gate, strict role preference). Computing it from the same set the pick comes from is what
+    # keeps the ledger honest: a constrained run can't be credited against (or
+    # penalised by) a model it could never have run. Stored on the decision so
+    # the ledger compares like-for-like later instead of recomputing against a
+    # possibly-changed registry.
+    _baseline_model = max(after_cost, key=_cap)
+    _baseline_tokens_in = base_tokens_in
+    _baseline_cost = _baseline_model.marginal_cost_usd(
+        _baseline_tokens_in, tokens_out
+    )
+    _baseline_nominal = _baseline_model.estimate_cost_usd(
+        _baseline_tokens_in, tokens_out
+    )
+    _baseline_id = _baseline_model.id
 
     try:
         run_effort = operator_effort_profile().resolve(task.reasoning_effort)[0]
@@ -1379,6 +1379,10 @@ def _route_task_once(
                                 f"(${spec_cost:.4f} vs ${pick_cost:.4f})",
                             )
                         )
+                    elif _stale(spec) > _stale(pick):
+                        rejected.append((spec, f"older data than {pick.id}"))
+                    elif _plan_rank(spec) > _plan_rank(pick):
+                        rejected.append((spec, f"not on a plan; {pick.id} is"))
                     else:
                         # Same estimated cost as the pick — the tie-break is
                         # capability right-sizing: prefer the lower

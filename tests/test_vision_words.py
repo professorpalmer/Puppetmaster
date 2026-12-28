@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 from puppetmaster.model_registry import ModelSpec
+from puppetmaster.role_preferences import RolePreference
 from puppetmaster.router import NoEligibleModelError, TaskSignals, has_detailed_vision_signal, route_task
 
 TASK = "Redesign the landing page. Read this screenshot and check the chart."
@@ -48,6 +50,34 @@ class VisionWordTests(unittest.TestCase):
             self.assertEqual(route_task(task, models, policy="balanced").model.id, "eyes", text)
 
     def test_more_than_one_picture_counts_as_detail(self) -> None:
-        for text in ("describe the detailed diagrams", "read the screenshots", "all details in these images"):
+        for text in ("describe the detailed diagrams", "read the screenshots", "all details in these images",
+                     "read the ui mockups", "detailed visuals of the page"):
             self.assertTrue(has_detailed_vision_signal(text), text)
+            task = TaskSignals(instruction=text, role="implement")
+            models = [_model("text", cost=0.01), _model("eyes", "vision")]
+            self.assertEqual(route_task(task, models, policy="balanced").model.id, "eyes", text)
         self.assertFalse(has_detailed_vision_signal("take screenshots of the page"))
+
+
+class RoutingRecordTests(unittest.TestCase):
+    """What the record of a decision says about the models that lost."""
+
+    def setUp(self) -> None:
+        patch = mock.patch("puppetmaster.router._load_routing_overrides", return_value={})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_strict_preference_also_limits_the_savings_reference(self) -> None:
+        strong = replace(_model("strong", cost=9.0), capability_score=95)
+        decision = route_task(
+            TaskSignals(instruction="Fix the typo.", role="implement"), [_model("weak"), strong], policy="balanced",
+            role_preferences={"implement": RolePreference(("weak",), "strict")})
+        self.assertEqual((decision.model.id, decision.baseline_model_id), ("weak", "weak"))
+
+    def test_a_cheaper_model_that_lost_to_the_plan_says_so(self) -> None:
+        plan = replace(_model("plan", cost=2.0), billing="plan")
+        decision = route_task(
+            TaskSignals(instruction="Fix the typo.", role="implement", prefer_plan_billed=True),
+            [plan, _model("cash", cost=0.5)], policy="balanced")
+        self.assertEqual(decision.model.id, "plan")
+        self.assertEqual([reason for _spec, reason in decision.rejected], ["not on a plan; plan is"])
