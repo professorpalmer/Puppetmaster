@@ -266,7 +266,7 @@ class SearchTests(WebTestCase):
             write(*args, **kwargs)
 
         with patch.object(fs_permissions, "write_private_text", slow):
-            self.test_one_refusal_sends_all_fifty_to_wikipedia()
+            self._one_refusal()
 
     @unittest.skipIf(os.name == "nt", "POSIX modes")
     def test_each_new_folder_of_a_private_file_is_private(self):
@@ -293,6 +293,9 @@ class SearchTests(WebTestCase):
             self.assertEqual((Path(tmp) / "a").read_text(), "x")
 
     def test_one_refusal_sends_all_fifty_to_wikipedia(self):
+        self.assertLess(self._one_refusal(), 15)
+
+    def _one_refusal(self) -> float:
         """The general site takes 3 searches and then asks for a person."""
         lock, asked = threading.Lock(), []
 
@@ -311,12 +314,13 @@ class SearchTests(WebTestCase):
                 patch.object(web_access, "SEARCH_INTERVAL_SECONDS", 0.2):
             started = time.monotonic()
             found = self._fifty()
-            self.assertLess(time.monotonic() - started, 15)
+            took = time.monotonic() - started
         wikipedia = [text for text in found.values() if "from Wikipedia only" in text]
         self.assertEqual(len(found), 50)
         self.assertEqual(len(wikipedia), 47)
         self.assertIn("1. An article\n   https://en.wikipedia.org/wiki/An_article\n   a b", wikipedia[0])
         self.assertLessEqual(len(asked), 8, "the site gets no search during its pause")
+        return took
 
     def test_the_pause_of_the_site_grows_and_ends(self):
         clock = [1_000_000.0]

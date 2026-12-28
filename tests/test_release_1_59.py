@@ -183,6 +183,7 @@ class PathTokenTests(unittest.TestCase):
             ("bash -lc 'rm a.py b.py'", ["a.py", "b.py"]),
             ("FOO='a b.txt' run --out='c d.txt' --log=e.txt", ["a b.txt", "c d.txt", "e.txt"]),
             ("echo 'open a.py b", ["a.py"]),
+            ("cat 'a b.txt'>out.txt '[id]/page.tsx' [c.py]", ["a b.txt", "out.txt", "[id]/page.tsx", "c.py"]),
         ):
             with self.subTest(command=command):
                 self.assertEqual(path_tokens(command), tokens)

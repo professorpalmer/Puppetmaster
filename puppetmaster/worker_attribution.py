@@ -43,7 +43,7 @@ _MAX_REFERENCED_PATHS = 2000
 _TOKEN_EDGES = "\"'`()[]{}<>;|&,:="
 
 
-_QUOTED = re.compile(r"""(^|[\s=])(["'])((?:(?!\2)[^\\])*)\2(?=$|[\s;|&)])""")
+_QUOTED = re.compile(r"""(^|[\s=])(["'])((?:(?!\2)[^\\])*)\2(?=$|[\s;|&)<>])""")
 
 
 def path_tokens(command: object) -> list[str]:
@@ -73,13 +73,21 @@ def path_tokens(command: object) -> list[str]:
     return found + _plain_tokens(text[start:])
 
 
+def _bare(word: str) -> str:
+    """The word without shell punctuation around it; the brackets of ``[id]/page.tsx`` stay."""
+    bare = word.strip(_TOKEN_EDGES.replace("[", "").replace("]", ""))
+    if re.search(r"\[[^][]+\]", bare) and not (bare.startswith("[") and bare.endswith("]")):
+        return bare
+    return word.strip(_TOKEN_EDGES)
+
+
 def _plain_tokens(text: str) -> list[str]:
     found: list[str] = []
     for raw in re.split(r"(?:[\s<>;|&]|\$\()+", text):  # these need no space before the next word
-        token = raw.strip(_TOKEN_EDGES)
+        token = _bare(raw)
         option = re.match(r"(?:--?[\w.-]+|[A-Za-z_]\w*)=(.+)", token)
         if option:
-            token = option.group(1).strip(_TOKEN_EDGES)
+            token = _bare(option.group(1))
         if not token or token.startswith("-"):
             continue
         if "/" not in token and "." not in token:
