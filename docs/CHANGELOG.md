@@ -1,8 +1,11 @@
 ## v1.58.0 — 2026-12-27
 
-**You can set how many inline workers run at once.**
+**You can set how many inline workers run at once, and two faults at the time limit of a command are fixed.**
 
 - `PUPPETMASTER_INLINE_WORKERS` sets how many workers of one job run at once in the worker mode `inline`. The default stays 8. Before, 8 was a fixed limit, and the ninth worker waited until another one ended.
+- On Linux, a child that a command started in its own session ends with the command at the time limit or at a stop. Before, Puppetmaster looked for such children with a form of `ps` that Linux refuses, so they went on. It now reads `/proc`, so this works in a container with no `ps` too. (Issue 343.)
+- `puppetmaster setup --verify-first-run` runs on Linux. Before, it ended with a traceback of the same `ps` call before it started Codex.
+- A command or an agent program that ended while Puppetmaster was paused keeps its exit code and its output. Before, it could be recorded as a timeout when the pause went past its time limit. Python 3.15 on macOS showed this each time. (Issue 344.)
 
 ## v1.57.9 — 2026-12-26
 

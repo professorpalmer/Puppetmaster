@@ -505,6 +505,9 @@ def run_streamed_subprocess(
             check_cancellation()
             remaining = deadline - _time.monotonic()
             if remaining <= 0:
+                # After a pause of this process, the child can have ended since the wait.
+                if process.poll() is not None:
+                    break
                 raise subprocess.TimeoutExpired(command, timeout_seconds)
             try:
                 process.wait(timeout=min(remaining, 0.25))

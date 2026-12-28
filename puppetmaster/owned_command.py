@@ -14,6 +14,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import weakref
@@ -181,6 +182,20 @@ def holds_this_process(pid: int, below: Mapping[int, Optional[str]]) -> bool:
     return pid <= 1 or pid in (os.getpid(), os.getppid()) or os.getpid() in below
 
 
+def _parents() -> list[tuple[int, int]]:
+    """Each process of the machine with its parent."""
+    if sys.platform.startswith("linux"):
+        from puppetmaster.win_process import proc_files
+
+        # The parent is the second field after the name, which can contain ")".
+        return [(pid, int(text.rsplit(b")", 1)[1].split()[1])) for pid, text in proc_files("stat", 5) if text]
+    listing = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5, check=False
+    ).stdout
+    rows = (line.split() for line in listing.splitlines())
+    return [(int(row[0]), int(row[1])) for row in rows if len(row) == 2 and row[0].isdigit() and row[1].isdigit()]
+
+
 def descendants(pid: int) -> dict[int, Optional[str]]:
     """The live processes below ``pid`` in the process tree, each with its start identity.
 
@@ -190,16 +205,12 @@ def descendants(pid: int) -> dict[int, Optional[str]]:
     if pid <= 1:
         return {}  # Each process of the machine is below 0 and 1.
     try:
-        listing = subprocess.run(
-            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5, check=False
-        ).stdout
+        parents = _parents()
     except (OSError, subprocess.SubprocessError):
         return {}
     children: dict[int, list[int]] = {}
-    for line in listing.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    for child, parent in parents:
+        children.setdefault(parent, []).append(child)
     seen = {pid}
     stack = [pid]
     while stack:
@@ -268,7 +279,9 @@ def run_owned_command(
                 except subprocess.TimeoutExpired:
                     pass
                 if time.monotonic() >= deadline:
-                    interrupted = "timeout"
+                    # After a pause of this process, the command can have ended since the wait.
+                    if process.poll() is None:
+                        interrupted = "timeout"
                     break
                 try:
                     check_cancellation()
