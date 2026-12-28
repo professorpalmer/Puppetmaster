@@ -55,8 +55,9 @@ def path_tokens(command: object) -> list[str]:
     if not text:
         return []
     found: list[str] = []
-    for raw in re.split(r"(?:[\s<>]|\$\()+", text):  # a redirect needs no space before its file
-        token = raw.strip(_TOKEN_EDGES)
+    for raw in re.split(r"(?:[\s<>;|&]|\$\()+", text):  # these need no space before the next word
+        option = re.match(r"--?[\w-]+=(.+)", raw)
+        token = (option.group(1) if option else raw).strip(_TOKEN_EDGES)
         if not token or token.startswith("-"):
             continue
         if "/" not in token and "." not in token:

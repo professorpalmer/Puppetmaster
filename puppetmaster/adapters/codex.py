@@ -20,6 +20,7 @@ from puppetmaster.worker_env import shell_secret_names, worker_env
 from . import codex_rollout
 
 from ._base import (
+    wants_web,
     CliInvocation,
     CliWorkerAdapter,
     build_patch_payload,
@@ -113,6 +114,7 @@ class CodexAdapter(CliWorkerAdapter):
     """
 
     name = "codex"
+    web_access = True
     default_timeout_seconds = 600
 
     def run(self, task: Task, goal: str, worker_id: str) -> list[Artifact]:
@@ -163,7 +165,8 @@ class CodexAdapter(CliWorkerAdapter):
             # A flow revisit: the thread already holds the original task, its contract,
             # write scope and criteria. Send only what changed.
             delta = str(task.payload["resume_prompt"]) if resume is not None and task.payload.get("resume_prompt") else ""
-            sandbox = str(task.payload.get("sandbox") or "workspace-write")
+            sandbox = str(task.payload.get("sandbox")
+                          or ("read-only" if task.payload.get("read_only") else "workspace-write"))
             bypass = bool(task.payload.get("dangerously_bypass_approvals_and_sandbox", False))
             write_capable = sandbox != "read-only" or bypass
             review_mode = not write_capable and wants_review_contract(task.payload)
@@ -224,7 +227,7 @@ class CodexAdapter(CliWorkerAdapter):
                     approval_policy=approval_policy,
                     skip_git_repo_check=skip_git_repo_check,
                     dangerously_bypass=bypass,
-                    extra_args=[*shell_exclude_args(), *command_parts(task.payload.get("extra_args") or [])],
+                    extra_args=[*shell_exclude_args(), *web_search_args(task.payload), *command_parts(task.payload.get("extra_args") or [])],
                 )
             else:
                 command = build_codex_exec_command(
@@ -236,7 +239,7 @@ class CodexAdapter(CliWorkerAdapter):
                     ephemeral=ephemeral,
                     skip_git_repo_check=skip_git_repo_check,
                     dangerously_bypass=bypass,
-                    extra_args=[*shell_exclude_args(), *command_parts(task.payload.get("extra_args") or [])],
+                    extra_args=[*shell_exclude_args(), *web_search_args(task.payload), *command_parts(task.payload.get("extra_args") or [])],
                 )
             return CliInvocation(
                 command=command,
@@ -378,7 +381,7 @@ class CodexAdapter(CliWorkerAdapter):
         from puppetmaster.swarm_reasoning import caller_pinned_effort
         from ._streaming import _resolve_sidecar_state_dir, _write_dispatch_receipt, capture_dir
 
-        config = _host_config(task.payload.get("extra_args"))
+        config = _host_config([*web_search_args(task.payload), *command_parts(task.payload.get("extra_args") or [])])
         prompt = str(prepared.extras.get("prompt") or task.instruction or "")
         env = prepared.env
         if env is None:
@@ -496,7 +499,10 @@ class CodexAdapter(CliWorkerAdapter):
             ephemeral=bool(prepared.extras.get("ephemeral", True)),
             timeout=float(timeout_seconds),
             env=env,
-            config={"shell_environment_policy.exclude": excluded} if excluded else None,
+            config={
+                **({"shell_environment_policy.exclude": excluded} if excluded else {}),
+                **_host_config(web_search_args(task.payload)),
+            } or None,
             cancellation_check=cancelled,
             pending_steering=pending,
             protocol_log_path=log_path,
@@ -921,6 +927,11 @@ def shell_exclude(env: Optional[Mapping[str, str]] = None) -> list:
     table = _codex_home().table_keys(text, ["shell_environment_policy"]) or {}
     names.update(_codex_home().array_strings(table.get("exclude") or ""))
     return sorted(names)
+
+
+def web_search_args(payload: Mapping[str, Any]) -> list:
+    """The option that lets ``codex exec`` search the live web; ``--search`` exists only without ``exec``."""
+    return ["-c", 'web_search="live"'] if wants_web(payload) else []
 
 
 def shell_exclude_args(env: Optional[Mapping[str, str]] = None) -> list:

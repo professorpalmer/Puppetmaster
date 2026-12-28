@@ -1,0 +1,90 @@
+"""Stop of a busy swarm: the bindings that a person saw are a little old."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from puppetmaster.models import AgentRun, Task, TaskStatus
+from puppetmaster.store_contracts import _moved_forward, task_binding
+from puppetmaster.store_factory import create_store
+
+
+class FollowStopTests(unittest.TestCase):
+    def each_store(self, count, backends=("sqlite", "file")):
+        for backend in backends:
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as folder:
+                store = create_store(backend, Path(folder))
+                job = store.create_job("swarm")
+                tasks = [Task(job.id, f"r{n}", "do it", adapter="shell") for n in range(count)]
+                store.save_tasks(tasks)
+                yield store, job, store.job_ref(job.id), [store.get_task_by_id(t.id) for t in tasks]
+
+    def test_a_swarm_that_moved_on_is_stopped(self) -> None:
+        for store, job, ref, tasks in self.each_store(60):
+            seen = [task_binding(task) for task in tasks]
+            started = [store.claim_task(task.id, "w", 60) for task in tasks[:12]]
+            for task in started[:5]:
+                run = AgentRun(job.id, task.id, task.role, "w", status=TaskStatus.COMPLETE)
+                store.complete_task(task, run, [], {})
+            self.assertEqual(store.request_cancellation(ref, "old", seen).outcome, "stale_binding")
+            receipt = store.request_cancellation(ref, "stop", seen, follow=True)
+            self.assertEqual(receipt.outcome, "requested")
+            now = {t.id: task_binding(t) for t in store.list_tasks(job.id)}
+            self.assertEqual({b.task_id: b for b in receipt.bindings}, now)
+            for task in tasks[12:]:
+                self.assertIsNone(store.claim_task(task.id, "late", 60))
+            self.assertTrue(all(store.cancellation_pending(ref, now[t.id]) for t in started[5:]))
+            # A second press of Stop with the same old bindings gives the saved receipt.
+            again = store.request_cancellation(ref, "stop", seen, follow=True)
+            self.assertEqual((again.outcome, again.bindings), ("requested", receipt.bindings))
+            self.assertEqual(store.request_cancellation(ref, "stop", seen).outcome, "conflict")
+            self.assertEqual(store.request_cancellation(ref, "stop", seen[1:], follow=True).outcome, "conflict")
+
+    def test_a_successor_is_never_stopped(self) -> None:
+        for store, job, ref, tasks in self.each_store(1):
+            seen = task_binding(tasks[0])
+            first = store.claim_task(tasks[0].id, "w", 60)
+            running = task_binding(first)
+            self.assertTrue(_moved_forward(seen, running))
+            for given in (seen, running):
+                self.assertFalse(_moved_forward(given, replace(running, generation=seen.generation + 2)))
+            self.assertFalse(_moved_forward(running, replace(running, lease_id="other")))
+            store.save_task(replace(first, status=TaskStatus.QUEUED,
+                                    generation=seen.generation + 2, lease_id=None, lease_owner=None))
+            self.assertEqual(store.request_cancellation(ref, "stop", [seen], follow=True).outcome, "stale_binding")
+
+    def test_a_stop_between_the_two_steps_of_a_claim_is_not_lost(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            store = create_store("sqlite", Path(folder))
+            job = store.create_job("swarm")
+            task = Task(job.id, "r", "do it", adapter="shell")
+            store.save_task(task)
+            precheck = store._claim_precheck
+
+            def stopped_after(checked, **kwargs):
+                refused = precheck(checked, **kwargs)
+                receipt = store.request_cancellation(store.job_ref(job.id), "stop", [task_binding(checked)])
+                self.assertEqual((refused, receipt.outcome), (False, "requested"))
+                return refused
+
+            with patch.object(store, "_claim_precheck", side_effect=stopped_after):
+                self.assertIsNone(store.claim_task(task.id, "w", 60))
+            self.assertEqual(store.get_task_by_id(task.id).status, TaskStatus.QUEUED)
+
+    def test_a_receipt_has_a_thousand_bindings(self) -> None:
+        for store, _, ref, tasks in self.each_store(1000, ("sqlite",)):
+            bindings = [task_binding(task) for task in tasks]
+            receipt = store.request_cancellation(ref, "all", bindings)
+            self.assertEqual((receipt.outcome, len(receipt.bindings)), ("requested", 1000))
+            self.assertEqual(store.get_cancellation_receipt(ref, "all"), receipt)
+            with self.assertRaisesRegex(ValueError, "once"):
+                store.request_cancellation(ref, "twice", bindings[:1] * 2)
+            with self.assertRaisesRegex(ValueError, "at least one"):
+                store.request_cancellation(ref, "none", [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -135,6 +135,25 @@ ADAPTER_INFO = [
 ]
 
 
+def has_web_access(name: str) -> bool:
+    """True when a worker of this adapter can search the web.
+
+    A shell task is a program of the caller with the network of this machine.
+    An adapter says it with ``web_access = True``; without web access a model
+    would answer a web question from memory.
+    """
+    try:
+        adapter = get_adapter(name)
+    except ValueError:
+        return True  # The unknown name has its own error.
+    return name == "shell" or getattr(type(adapter), "web_access", False) is True
+
+
+def no_web_access_reason(name: str) -> str:
+    able = ", ".join(sorted(other for other in ADAPTERS if other != "shell" and has_web_access(other)))
+    return f"payload.allow_web needs an adapter that can search the web, and {name!r} cannot; use one of: {able}"
+
+
 def get_adapter(name: str) -> WorkerAdapter:
     canonical = canonicalize_adapter(name)
     if canonical in ADAPTERS:

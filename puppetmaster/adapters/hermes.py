@@ -18,6 +18,7 @@ from puppetmaster.redaction import redact_secrets
 from puppetmaster.usage import token_usage
 
 from ._base import (
+    wants_web,
     CliInvocation,
     CliWorkerAdapter,
     command_parts,
@@ -350,6 +351,14 @@ def available_hermes_providers() -> set:
     return available
 
 
+def _toolsets(payload: dict, default: str) -> object:
+    toolsets = payload.get("toolsets", default)
+    if not wants_web(payload):
+        return toolsets
+    names = [name.strip() for name in tool_list(toolsets or []).split(",") if name.strip()]
+    return names if "web" in names else [*names, "web"]
+
+
 class HermesAdapter(CliWorkerAdapter):
     """Shells out to the NousResearch Hermes CLI (``hermes chat``).
 
@@ -367,6 +376,7 @@ class HermesAdapter(CliWorkerAdapter):
     """
 
     name = "hermes"
+    web_access = True
 
     def run(self, task: Task, goal: str, worker_id: str) -> list[Artifact]:
         try:
@@ -440,7 +450,7 @@ class HermesAdapter(CliWorkerAdapter):
             model=task.payload.get("model"),
             provider=task.payload.get("provider"),
             max_turns=task.payload.get("max_turns"),
-            toolsets=task.payload.get("toolsets", DEFAULT_HERMES_IMPLEMENT_TOOLSETS),
+            toolsets=_toolsets(task.payload, DEFAULT_HERMES_IMPLEMENT_TOOLSETS),
             yolo=bool(task.payload.get("yolo", True)),
             source=str(task.payload.get("source", "tool")),
             quiet=bool(task.payload.get("quiet", True)),
@@ -684,7 +694,7 @@ class HermesAdapter(CliWorkerAdapter):
                 model=task.payload.get("model"),
                 provider=task.payload.get("provider"),
                 max_turns=task.payload.get("max_turns"),
-                toolsets=task.payload.get("toolsets", DEFAULT_HERMES_ANALYZE_TOOLSETS),
+                toolsets=_toolsets(task.payload, DEFAULT_HERMES_ANALYZE_TOOLSETS),
                 yolo=False,
                 source=str(task.payload.get("source", "tool")),
                 quiet=bool(task.payload.get("quiet", True)),

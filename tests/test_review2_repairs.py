@@ -22,7 +22,7 @@ from puppetmaster.readonly import ReadUnavailable, connect
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.state import resolve_job_state, state_owns_job
 from puppetmaster.store import SwarmStore
-from puppetmaster.store_contracts import StoreContracts
+from puppetmaster.store_contracts import _MAX_BINDINGS, StoreContracts
 from puppetmaster.store_factory import create_store
 
 
@@ -40,11 +40,12 @@ class Review2Repairs(unittest.TestCase):
     def test_exact_generator_consumption_before_sort_or_transaction(self):
         fake = StoreContracts()
         fake.validate_job_ref = lambda *args, **kwargs: None
-        for operation, make in (
+        for operation, limit, make in (
                 (lambda values: fake.request_cancellation(None, 'request', values),
-                 lambda index: TaskBinding(str(index), 1, 'lease', 'owner')),
+                 _MAX_BINDINGS, lambda index: TaskBinding(str(index), 1, 'lease', 'owner')),
                 (lambda values: fake.advance_effect(None, 'effect', expected_revision=1,
-                                                   outcome='in_flight', evidence_refs=values), str)):
+                                                   outcome='in_flight', evidence_refs=values),
+                 200, str)):
             consumed = []
             def unlimited():
                 index = 0
@@ -54,7 +55,7 @@ class Review2Repairs(unittest.TestCase):
                     index += 1
             with self.assertRaises(ValueError):
                 operation(unlimited())
-            self.assertEqual(len(consumed), 201)
+            self.assertEqual(len(consumed), limit + 1)
 
     def test_evidence_item_count_and_aggregate_byte_caps(self):
         for values in (['x'] * 201, ['x' * 4097], ['漢' * 1366], ['x' * 4096] * 17):

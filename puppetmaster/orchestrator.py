@@ -1857,6 +1857,7 @@ class Orchestrator:
         specs, routing_decisions = self._apply_auto_routing(job, specs)
         specs = self._bind_explicit_model_pins(specs)
         self._enforce_platform_lock(job, specs)
+        self._enforce_web_access(specs)
         created: list[Task] = []
         resumed_sessions: dict[str, str] = {}
         for spec in specs:
@@ -2094,6 +2095,16 @@ class Orchestrator:
             {"adapters": blocked, "enabled": sorted(enabled)},
         )
         raise PlatformLockedError(set(blocked), enabled)
+
+    @staticmethod
+    def _enforce_web_access(specs: list[WorkerSpec]) -> None:
+        """Refuse a web task on an adapter with no web: its model would answer from memory."""
+        from puppetmaster.adapters import wants_web
+        from puppetmaster.adapters.registry import has_web_access, no_web_access_reason
+
+        for spec in specs:
+            if wants_web(spec.payload) and not has_web_access(spec.adapter):
+                raise ValueError(f"role {spec.role!r}: {no_web_access_reason(spec.adapter)}")
 
     def _emit_predicted_conflicts(self, job: Job, tasks: list[Task]) -> None:
         """Warn at planning time when two tasks declare overlapping write-scopes

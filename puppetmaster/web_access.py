@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import html
 import html.parser
 import http.client
 import io
@@ -399,7 +400,7 @@ def _pdf_text(data: bytes) -> str:
             if size > FETCH_CHAR_LIMIT:
                 break
     except Exception as exc:  # noqa: BLE001 - a damaged file can raise nearly each type
-        if not pages:
+        if not "".join(pages).strip():
             return f"error: this PDF cannot be read: {str(exc) or type(exc).__name__}"
     return "\n".join(pages)
 
@@ -518,9 +519,9 @@ def _parse_results(text: str) -> list[dict]:
         found = articles or answer.get("results") or _dict(answer.get("web")).get("results")
         rows = [
             {
-                "title": page_text(str(item.get("title") or "")),
+                "title": _plain(item.get("title")),
                 "url": _article_url(str(item.get("title") or "")) if articles else item.get("url"),
-                "snippet": page_text(str(item.get("content") or item.get("description") or item.get("snippet") or "")),
+                "snippet": _plain(item.get("content") or item.get("description") or item.get("snippet")),
             }
             for item in (found if isinstance(found, list) else []) if isinstance(item, dict)
         ]
@@ -531,6 +532,14 @@ def _parse_results(text: str) -> list[dict]:
         rows = [row for row in parser.results if not row["ad"]]
     clean = [{key: " ".join(str(row.get(key) or "").split()) for key in ("title", "url", "snippet")} for row in rows]
     return [row for row in clean if row["url"].lower().startswith(("http://", "https://"))][:SEARCH_RESULTS]
+
+
+_MARKUP = re.compile(r"</?(?:b|i|em|strong|mark|span|code|br|p)(?:\s[^<>]*)?/?>")
+
+
+def _plain(value) -> str:
+    """The text of a JSON field without the marks of a search engine; ``List<String>`` stays."""
+    return html.unescape(_MARKUP.sub("", str(value or "")))
 
 
 def _dict(value) -> dict:

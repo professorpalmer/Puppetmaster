@@ -102,6 +102,8 @@ from puppetmaster.worker_attribution import (
     path_tokens,
 )
 from ._base import (
+    is_on,
+    wants_web,
     FullEditWorkerAdapter,
     diff_source_payload,
     make_patch_artifact,
@@ -442,6 +444,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
     """Provider-agnostic direct-API worker with an in-process tool loop."""
 
     name = "agentic"
+    web_access = True
     accounts_invocations = True
 
     def __init__(self) -> None:
@@ -1981,7 +1984,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 {"command": {"type": "string"}},
                 ["command"],
             ))
-        if _is_on(task.payload.get("allow_web")):
+        if wants_web(task.payload):
             tools.append(fn("web_search", "Search the web. Returns titles, addresses and snippets. "
                             "Read the pages that matter with web_fetch.",
                             {"query": {"type": "string"}}, ["query"]))
@@ -2012,7 +2015,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 {"url": {"type": "string"}},
                 ["url"],
             ))
-        if bool(task.payload.get("plan_tool", True)):
+        if is_on(task.payload.get("plan_tool", True)):
             tools.append(fn(
                 _PLAN_TOOL,
                 "Record or update your step-by-step plan for this task. Call it "
@@ -2160,7 +2163,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         denylist still guards every invocation, and ``allow_terminal=false``
         turns it off entirely for locked-down runs.
         """
-        return bool(task.payload.get("allow_terminal", True))
+        return is_on(task.payload.get("allow_terminal", True))
 
     def _analyze_terminal_enabled(self, task: Task) -> bool:
         """Whether analyze-mode workers get read-only ``git`` via ``run_terminal``.
@@ -2168,7 +2171,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         On by default so verification against ``origin/*`` works when the live
         checkout trails upstream. ``allow_terminal=false`` still kills it.
         """
-        return bool(task.payload.get("allow_terminal", True))
+        return is_on(task.payload.get("allow_terminal", True))
 
     def _browser_enabled(self, task: Task) -> bool:
         """Whether this worker gets the CDP browser toolset (navigate/snapshot/
@@ -2181,12 +2184,12 @@ class AgenticAdapter(FullEditWorkerAdapter):
         the Hermes adapter / agent-browser CLI.
         """
         payload = task.payload or {}
-        if _is_on(payload.get("allow_browser")):
+        if is_on(payload.get("allow_browser")):
             return True
         toolsets = payload.get("toolsets")
-        if isinstance(toolsets, str):
-            toolsets = toolsets.split(",")
-        return isinstance(toolsets, list) and "browser" in {str(name).strip() for name in toolsets}
+        if isinstance(toolsets, list):
+            toolsets = ",".join(map(str, toolsets))
+        return isinstance(toolsets, str) and "browser" in {name.strip() for name in toolsets.split(",")}
 
     def _resolve_verify_command(self, task: Task, cwd: Path) -> Optional[str]:
         """The command that verifies an implement change (tests/typecheck/lint).
@@ -2262,7 +2265,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     return self._tool_run_terminal(args, cwd, analyze_readonly=False)
                 if (not implement) and self._analyze_terminal_enabled(task):
                     return self._tool_run_terminal(args, cwd, analyze_readonly=True)
-            if name in ("web_search", "web_fetch") and _is_on(task.payload.get("allow_web")):
+            if name in ("web_search", "web_fetch") and wants_web(task.payload):
                 from puppetmaster import web_access
 
                 if name == "web_search":
@@ -3084,13 +3087,6 @@ def _promote_unstructured_analysis(
     return _items_to_artifacts(task, worker_id, items)
 
 
-def _is_on(value: object) -> bool:
-    """A switch of the payload; a text such as "false" or "off" is no yes."""
-    if isinstance(value, str):
-        return value.strip().lower() not in ("", "0", "false", "off", "no", "none")
-    return bool(value)
-
-
 def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
     """Normalize a ``submit_findings`` tool payload into artifact items and
     optional acceptance-criterion status rows.
@@ -3124,7 +3120,7 @@ def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
             normalized.append(dict(item))
     worker_verdict = args.get("worker_verdict")
     if isinstance(worker_verdict, dict):
-        normalized.append({"type": "worker_verdict", **worker_verdict})
+        normalized.append({**worker_verdict, "type": "worker_verdict"})
     criteria_raw = args.get("acceptance_criteria")
     criteria: list[dict] = []
     if isinstance(criteria_raw, list):

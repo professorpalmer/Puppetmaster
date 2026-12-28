@@ -350,6 +350,17 @@ Two modes share one loop:
 * For a research swarm, set up a search service that allows many searches. `PUPPETMASTER_WEB_SEARCH_URL` is its address, with `{query}` for the words, and it gets each search at once. A SearXNG server: `http://127.0.0.1:8888/search?format=json&q={query}`. A service with a key also needs `PUPPETMASTER_WEB_SEARCH_AUTH_TOKEN`, a header line. Brave Search: `https://api.search.brave.com/res/v1/web/search?q={query}` with `X-Subscription-Token: <key>`.
 * `web_fetch(url)` gives the readable text of a page, at most 16,000 characters. It connects only to public addresses. A private, loopback, link-local or cloud metadata address is refused, also when a name or a redirect leads there. It reads a PDF when `pypdf` is installed.
 
+**`allow_web` with the other adapters (v1.59.0+).** Send `payload.allow_web=true`, and `payload.read_only=true` for research. The working folder can be an empty folder with no git repository.
+
+| Adapter | What the worker gets |
+| --- | --- |
+| `agentic` | `web_search` and `web_fetch`, as above |
+| `claude-code` | a permission rule for `WebSearch` and `WebFetch`, added to `payload.allowed_tools` |
+| `codex` | the live web search of Codex (`-c web_search="live"`) |
+| `hermes` | the `web` toolset, added to `payload.toolsets` |
+| `shell` | no change: a shell task is your own program |
+| each other adapter | the job is refused before a worker starts, because the model would answer from memory. Auto-routing skips these adapters. |
+
 **Many workers on one key (v1.59.0+).** A provider that has no room answers 429. The worker then waits for `Retry-After`, or for a random time that grows, and tries again for up to 900 s for each call. A 429 does not open the circuit breaker, and it does not use the retries for real faults. `payload.rate_limit_wait_seconds` or `PUPPETMASTER_RATE_LIMIT_WAIT_SECONDS` changes the 900 s. A spent quota is still a failure at once, and a task with `failover_models` goes to the next model instead of a wait.
 
 **Browser-capable (v1.22.6+).** When a spec sets `payload.allow_browser` or lists `browser` in `payload.toolsets`, the agentic loop exposes the stdlib CDP toolset (`browser_navigate` / `snapshot` / `click` / `type` / `scroll` / `back` / `get_text` / `network` / `screenshot`) from `puppetmaster/browser_cdp.py`. That is the keys/OpenRouter path for `puppetmaster browser --adapter agentic`. Same swarm guardrails as Hermes: native value setter + `input`/`change` for React-controlled fields, real MouseEvents, `browser_network` for request/response truth, and the strong-model floor. Chrome/Chromium must be installed (or set `PM_BROWSER_CHROME`); navigation to internal URLs is refused unless `PM_BROWSER_ALLOW_LOCAL=1`.

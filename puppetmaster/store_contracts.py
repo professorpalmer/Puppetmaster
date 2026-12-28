@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from contextlib import contextmanager
+from itertools import islice
 
 from puppetmaster.contracts import (
     CancellationReceipt, ContractConflict, EffectReceipt, TaskBinding, immutable_digest,
@@ -16,6 +17,9 @@ from puppetmaster.models import (
     to_jsonable,
 )
 from puppetmaster.projections import connection
+
+# Far above each real swarm: it only ends an endless iterator.
+_MAX_BINDINGS = 100_000
 
 
 @contextmanager
@@ -33,6 +37,19 @@ def _transaction(store):
 def task_binding(task):
     return TaskBinding(task.id, getattr(task, "generation", None),
                        getattr(task, "lease_id", None), getattr(task, "lease_owner", None))
+
+
+def _moved_forward(given, current):
+    """True when *current* is the same attempt as *given*, one or two steps later.
+
+    A task that was queued started, and maybe ended or went back to the queue.
+    A task that ran ended or was released. A later attempt is a successor.
+    """
+    if given.task_id != current.task_id or given.generation is None or current.generation is None:
+        return False
+    if given.lease_id is None:
+        return current.generation in (given.generation, given.generation + 1)
+    return current.generation == given.generation and current.lease_id is None
 
 
 def _load(c, kind, ref, key):
@@ -72,28 +89,42 @@ def _check_effect_cancellation(c, receipt):
 
 
 class StoreContracts:
-    def request_cancellation(self, job_ref, request_id, bindings):
-        """Request cooperative stop of exactly these generations, never successors."""
+    def request_cancellation(self, job_ref, request_id, bindings, *, follow=False):
+        """Request cooperative stop of exactly these generations, never successors.
+
+        A busy job starts and ends tasks all the time, so bindings that a person
+        saw are a little old. With ``follow``, a task whose same attempt only
+        moved forward (see ``_moved_forward``) is stopped at its current binding.
+        The receipt has the bindings that were used.
+        """
         self.validate_job_ref(job_ref, strict=True)
         _key(request_id)
-        from itertools import islice
-        bindings = tuple(islice(bindings, 201))
-        if not bindings or len(bindings) > 200:
-            raise ValueError("provide 1..200 unique task bindings")
+        bindings = tuple(islice(bindings, _MAX_BINDINGS + 1))
+        if len(bindings) > _MAX_BINDINGS:
+            raise ValueError(f"more than {_MAX_BINDINGS} task bindings")
+        if not bindings:
+            raise ValueError("provide at least one task binding")
         if any(not isinstance(b, TaskBinding) for b in bindings):
             raise ValueError("cancellation requires task bindings")
         if len({b.task_id for b in bindings}) != len(bindings):
-            raise ValueError("provide 1..200 unique task bindings")
+            raise ValueError("provide each task binding once")
         bindings = tuple(sorted(bindings, key=lambda b: b.task_id))
         with _transaction(self) as c:
             self.validate_job_ref(job_ref, connection=c, strict=True)
             prior = _load(c, "cancel", job_ref, request_id)
             if prior:
                 prior = _cancel(prior)
-                return prior if prior.bindings == bindings else replace(prior, outcome="conflict")
+                same = len(prior.bindings) == len(bindings) and all(
+                    given == used or (follow and _moved_forward(given, used))
+                    for given, used in zip(bindings, prior.bindings))
+                return prior if same else replace(prior, outcome="conflict")
             tasks = [self.get_task_by_id(b.task_id) for b in bindings]
             if any(t.job_id != job_ref.job_id for t in tasks):
                 raise ValueError("cancellation target belongs to another job")
+            if follow:
+                bindings = tuple(
+                    current if _moved_forward(b, current) else b
+                    for b, current in zip(bindings, map(task_binding, tasks)))
             if any(b.generation is None or task_binding(t) != b for t, b in zip(tasks, bindings)):
                 outcome = "stale_binding"
             elif is_terminal_job_status(self.get_job(job_ref.job_id).status) or all(

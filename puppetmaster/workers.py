@@ -132,7 +132,7 @@ def normalize_role_specs(roles: Optional[list[object]], goal: str) -> tuple[list
                 )
             )
             continue
-        name = str(raw).strip()
+        name = "" if raw is None else str(raw).strip()
         if name:
             legacy_count += 1
             structured.append(RoleSpec(name, goal))

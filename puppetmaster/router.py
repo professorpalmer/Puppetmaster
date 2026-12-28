@@ -359,6 +359,8 @@ class TaskSignals:
     # is the default for unlocked users. Populated from ``platform_lock`` by
     # the signal builders so the restriction applies everywhere routing runs.
     allowed_adapters: Optional[frozenset[str]] = None
+    # The task must search the web, so only an adapter that can do it is eligible.
+    needs_web: bool = False
     # Explicit allowlist of model identities for auto-routing. Accepts registry
     # ids (``cursor/grok-4-5``), adapter model names (``grok-4.5``), and
     # slug-equivalent forms. ``None`` means unrestricted; an explicit empty
@@ -784,6 +786,18 @@ def _route_task_once(
                 "`puppetmaster platform enable <adapter>`."
             )
         candidates = after_platform
+
+    if task.needs_web:
+        from puppetmaster.adapters.registry import has_web_access, no_web_access_reason
+
+        rejected.extend((spec, no_web_access_reason(spec.adapter))
+                        for spec in candidates if not has_web_access(spec.adapter))
+        candidates = [spec for spec in candidates if has_web_access(spec.adapter)]
+        if not candidates:
+            raise NoEligibleModelError(
+                "No enabled model can search the web, and the task has payload.allow_web. "
+                "Enable a model of an adapter with web access: agentic, claude-code, codex or hermes."
+            )
 
     # Key-aware filter for standalone (agentic) models: a direct-API model can
     # only run if its stamped provider actually has a usable credential right
@@ -1655,6 +1669,8 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
     * ``adapter_enrichment_tokens`` — exact additive adapter prompt overhead
     * ``strict_capability`` — fail closed when no eligible model clears need
     """
+    from puppetmaster.adapters import wants_web
+
     payload = getattr(spec, "payload", {}) or {}
     instruction = instruction_override or getattr(spec, "instruction", "") or ""
     payload_size_chars = _nested_payload_string_chars(payload)
@@ -1703,6 +1719,7 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
         prefer_plan_billed=_coerce_bool(payload.get("prefer_plan_billed"), True),
         allow_api_billing=_coerce_bool(payload.get("allow_api_billing"), True),
         allowed_adapters=allowed_adapters,
+        needs_web=wants_web(payload),
         allowed_model_ids=allowed_model_ids,
         prefer_model_id=(
             str(payload.get("prefer_model_id") or "").strip() or None

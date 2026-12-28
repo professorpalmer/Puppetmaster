@@ -1286,6 +1286,9 @@ class SQLiteSwarmStore(SwarmStore):
         claimed: Task,
         worker_id: Optional[str] = None,
     ) -> bool:
+        from puppetmaster.contracts import immutable_digest
+        from puppetmaster.store_contracts import task_binding
+
         owner = worker_id if worker_id is not None else (claimed.lease_owner or "")
         now = now_iso()
         claim_payload = self._task_claim_payload(task_id, owner, claimed)
@@ -1313,6 +1316,13 @@ class SQLiteSwarmStore(SwarmStore):
                       AND json_extract(completions.data, '$.run.worker_id')
                           = json_extract(tasks.data, '$.lease_owner')
                 )
+                -- A Stop that came after the precheck of this claim.
+                AND NOT EXISTS (
+                    SELECT 1 FROM cancellation_targets AS stopped
+                    WHERE stopped.job_id = tasks.job_id
+                      AND stopped.task_id = tasks.id
+                      AND stopped.binding_digest = ?
+                )
                 """,
                 (
                     str(TaskStatus.RUNNING),
@@ -1322,6 +1332,7 @@ class SQLiteSwarmStore(SwarmStore):
                     str(TaskStatus.BLOCKED),
                     str(TaskStatus.RUNNING),
                     now,
+                    immutable_digest(task_binding(task)),
                 ),
             )
             if cursor.rowcount != 1:
