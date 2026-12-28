@@ -411,14 +411,14 @@ _EASY_SIGNAL_PATTERNS = [
 _VISION_SIGNAL_PATTERNS = [
     (re.compile(r"\bimage\b"), 8),
     (re.compile(r"\bimages\b"), 8),
-    (re.compile(r"\bphoto\b"), 8),
+    (re.compile(r"\bphotos?\b"), 8),
     (re.compile(r"\bvisual(ly)?\b"), 8),
     (re.compile(r"\bvision\b"), 10),
-    (re.compile(r"\bscreenshot\b"), 10),
-    (re.compile(r"\bdiagram\b"), 10),
+    (re.compile(r"\bscreenshots?\b"), 10),
+    (re.compile(r"\bdiagrams?\b"), 10),
     (re.compile(r"\bui mock(up)?\b"), 10),
     (re.compile(r"\bocr\b"), 12),
-    (re.compile(r"\bchart\b"), 6),
+    (re.compile(r"\bcharts?\b"), 6),
 ]
 
 _DETAILED_VISION_PATTERNS = [

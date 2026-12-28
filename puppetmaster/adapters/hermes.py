@@ -354,10 +354,10 @@ def available_hermes_providers() -> set:
 
 def _toolsets(payload: dict, default: str) -> object:
     toolsets = payload.get("toolsets", default)
-    if not wants_web(payload):
-        return toolsets
     if isinstance(toolsets, (tuple, set, frozenset)):
         toolsets = list(toolsets)
+    if not wants_web(payload):
+        return toolsets
     names = [name.strip() for name in tool_list(toolsets or []).split(",") if name.strip()]
     # No list means the full default set of Hermes, which has the web.
     return toolsets if not names or "web" in map(str.lower, names) else [*names, "web"]

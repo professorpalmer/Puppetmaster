@@ -536,14 +536,14 @@ def _parse_results(text: str) -> list[dict]:
 
 _BREAK = re.compile(r"</?(?:(?i:br)|p)(?:\s[^<>]*)?/?>")
 _MARKUP = re.compile(r"</?(?:b|i|(?i:em|strong|mark|span|code))(?:\s[^<>]*)?/?>")
-_CAPITAL_MARKUP = re.compile(r"<([BI])>(.*?)</\1>", re.DOTALL)
+_CLOSED = re.compile(r"</([BI])>")
 
 
 def _plain(value) -> str:
     """The text of a JSON field without the marks of a search engine; ``List<String>`` stays."""
     text = _MARKUP.sub("", _BREAK.sub(" ", str(value or "")))
-    while _CAPITAL_MARKUP.search(text):
-        text = _CAPITAL_MARKUP.sub(r"\2", text)
+    for letter in _CLOSED.findall(text):  # A lone <B> can be a type name, as in List<B>.
+        text = re.sub(rf"</?{letter}(?:\s[^<>]*)?>", "", text)
     return html.unescape(text)
 
 

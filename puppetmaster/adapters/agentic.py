@@ -2408,6 +2408,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
             return "error: refusing to read an apparent binary file as text"
         text = self._read_text_cached(path)
         # Not splitlines(): a form feed is no line for the hashline tags.
+        text = text.removeprefix("\ufeff")  # The tags count no byte order mark.
         lines = text.removesuffix("\n").split("\n") if text else []
         start = max(1, int(args["start_line"])) if args.get("start_line") else 1
         limit = max(1, int(args["limit"])) if args.get("limit") else len(lines)
@@ -3109,7 +3110,7 @@ def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
         return [], []
     items = args.get("artifacts")
     if items is None:
-        if any(key in args for key in ("claim", "risk", "decision", "finding", "summary")):
+        if any(key in args for key in ("claim", "risk", "decision", "finding", "summary", "type", "payload")):
             items = [args]
         else:
             items = []

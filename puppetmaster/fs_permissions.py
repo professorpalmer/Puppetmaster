@@ -94,6 +94,7 @@ def write_private_text(
     read-modify-write transaction.
     """
     if lock:
+        mkdir_private(path.parent)  # Else the lock makes it, with the default mode.
         with InterProcessFileLock.for_target(path):
             write_private_text(path, content, encoding=encoding, lock=False)
         return

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -171,6 +172,26 @@ class SmallReadersTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError):
                     with sqlite_store._writer_turn(Path(folder) / "sub" / ".." / "s.sqlite3", 0.01, required=True):
                         pass
+
+
+
+class PathTokenTests(unittest.TestCase):
+    def test_quoted_words_are_one_path_and_a_script_is_read(self):
+        for command, tokens in (
+            ("cat 'my file.txt' b.py", ["my file.txt", "b.py"]),
+            ("bash -lc \"cat 'my file.txt' && rm b.py\"", ["my file.txt", "b.py"]),
+            ("bash -lc 'rm a.py b.py'", ["a.py", "b.py"]),
+            ("FOO='a b.txt' run --out='c d.txt' --log=e.txt", ["a b.txt", "c d.txt", "e.txt"]),
+            ("echo 'open a.py b", ["a.py"]),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(path_tokens(command), tokens)
+
+    def test_a_long_command_is_read_fast(self):
+        started = time.monotonic()
+        path_tokens("cat 'x y " * 20_000)
+        path_tokens("rm 'a b.txt' " * 5_000)
+        self.assertLess(time.monotonic() - started, 5)
 
 
 if __name__ == "__main__":

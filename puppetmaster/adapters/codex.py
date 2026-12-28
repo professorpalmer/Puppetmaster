@@ -171,7 +171,7 @@ class CodexAdapter(CliWorkerAdapter):
             bypass = is_on(task.payload.get("dangerously_bypass_approvals_and_sandbox"))
             write_capable = sandbox != "read-only" or bypass
             review_mode = not write_capable and wants_review_contract(task.payload)
-            disable_codegraph = bool(task.payload.get("disable_codegraph", False))
+            disable_codegraph = is_on(task.payload.get("disable_codegraph"))
             if delta:
                 task_prompt = delta
             elif write_capable:
@@ -1064,7 +1064,7 @@ def worker_ephemeral(payload: Mapping[str, Any], *, resumed: bool,
         return False, "resume"
     if payload.get("ephemeral") is not None:
         return is_on(payload["ephemeral"]), "payload"
-    if payload.get("review_loop"):
+    if is_on(payload.get("review_loop")):
         return False, "review_loop"
     raw = ((os.environ if env is None else env).get(CODEX_EPHEMERAL_ENV) or "").strip().lower()
     if raw in ("0", "false", "no", "off"):

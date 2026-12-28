@@ -268,6 +268,13 @@ class SearchTests(WebTestCase):
         with patch.object(fs_permissions, "write_private_text", slow):
             self.test_one_refusal_sends_all_fifty_to_wikipedia()
 
+    @unittest.skipIf(os.name == "nt", "POSIX modes")
+    def test_each_new_folder_of_a_private_file_is_private(self):
+        from puppetmaster.fs_permissions import write_private_text
+        with TemporaryDirectory() as tmp:
+            write_private_text(Path(tmp) / "a" / "b" / ("n" * 240), "x")
+            self.assertEqual([oct((Path(tmp) / name).stat().st_mode & 0o777) for name in ("a", "a/b")], ["0o700"] * 2)
+
     def test_windows_waits_for_a_reader_of_the_file(self):
         from puppetmaster import fs_permissions
         calls, replace = [], os.replace

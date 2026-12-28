@@ -43,6 +43,9 @@ _MAX_REFERENCED_PATHS = 2000
 _TOKEN_EDGES = "\"'`()[]{}<>;|&,:="
 
 
+_QUOTED = re.compile(r"""(^|[\s=])(["'])((?:(?!\2)[^\\])*)\2(?=$|[\s;|&)])""")
+
+
 def path_tokens(command: object) -> list[str]:
     """The path-like arguments in a command line.
 
@@ -54,6 +57,23 @@ def path_tokens(command: object) -> list[str]:
     text = _command_text(command)
     if not text:
         return []
+    found: list[str] = []
+    start = 0
+    for quoted in _QUOTED.finditer(text):
+        inner = quoted.group(3)
+        if not re.search(r"\s", inner):
+            continue
+        found += _plain_tokens(text[start:quoted.start()])
+        start = quoted.end()
+        # The words after `sh -c` are a command; other quoted words are one argument.
+        if re.search(r"\s-\w*c\s*$", text[max(0, quoted.start(2) - 20):quoted.start(2)]) or re.search(r"[;|&<>\n]|\$\(", inner):
+            found += path_tokens(inner)
+        elif "/" in inner or "." in inner:
+            found.append(inner)
+    return found + _plain_tokens(text[start:])
+
+
+def _plain_tokens(text: str) -> list[str]:
     found: list[str] = []
     for raw in re.split(r"(?:[\s<>;|&]|\$\()+", text):  # these need no space before the next word
         token = raw.strip(_TOKEN_EDGES)

@@ -112,7 +112,8 @@ def _is_spent_quota(error: ProviderError) -> bool:
     body = (error.body or "").lower()
     if "insufficient_quota" in body:
         return True
-    if re.search(r"(?<![a-z])per[\s_-]*(?:min|sec)(?:ute|ond)?s?(?![a-z])", body):
+    # Also "GenerateRequestsPerMinutePerProject", the name of a Gemini limit.
+    if re.search(r"(?:(?<![a-z])(?i:per)|Per)[\s_-]*(?i:min|sec)(?i:ute|ond)?s?(?![a-z])", error.body or ""):
         return False
     return (
         not re.search(r"(?<![a-z])rate(?:[\s_-]*limit|(?![a-z]))", body)
