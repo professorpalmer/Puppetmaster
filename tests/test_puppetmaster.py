@@ -9415,6 +9415,16 @@ class PlatformLockTests(unittest.TestCase):
         self.assertEqual(result, {"ok": True})
         spawn.assert_called_once()
 
+    def test_env_override_wins_over_file(self) -> None:
+        from puppetmaster import platform_lock as pl
+
+        with TemporaryDirectory() as tmp:
+            p = self._path(tmp)
+            pl.set_enabled({"codex"}, p)  # file says codex only
+            with patch.dict(os.environ, {pl.ONLY_ENV: "cursor,openai"}):
+                self.assertEqual(pl.enabled_adapters(p), {"cursor", "openai"})
+                self.assertEqual(pl.active_allowlist(p), frozenset({"cursor", "openai"}))
+
 class AutoEscalationTests(unittest.TestCase):
     """Confidence-based mid-run escalation: a COMPLETE task whose verification
     confidence is below threshold gets re-dispatched one capability tier up."""
@@ -10847,6 +10857,44 @@ class PuppetmasterLoudFailureTests(unittest.TestCase):
             events = [e["event"] for e in store.read_events(job.id)]
             self.assertIn("worker.timeout_extended", events)
             self.assertNotIn("worker.timed_out", events)
+
+    def test_one_roles_tight_cap_does_not_starve_an_uncapped_sibling(self) -> None:
+        """`_wait_for_worker` is handed every task in the batch, not one role.
+        Using the explicit ceiling as given would let a short-capped role set the
+        ceiling for a long-running sibling that never asked for one -- with
+        `{timeout_seconds: 3600}` beside `{timeout_seconds: 600,
+        max_timeout_seconds: 900}` the batch base is 3630, so a naive
+        `max(base, explicit)` collapses the ceiling onto the base and the long
+        role gets no extension at all."""
+        from puppetmaster.models import Task
+
+        def cap(payloads: list) -> tuple:
+            tasks = [
+                Task(job_id="j", role=f"r{i}", instruction="i", payload=p)
+                for i, p in enumerate(payloads)
+            ]
+            base = Orchestrator._worker_wait_timeout(tasks)
+            return base, Orchestrator._worker_hard_cap(tasks, base)
+
+        self.assertEqual(
+            cap(
+                [
+                    {"timeout_seconds": 3600},
+                    {"timeout_seconds": 600, "max_timeout_seconds": 900},
+                ]
+            ),
+            (3630, 10890),
+        )
+        # When every task carries a ceiling, the largest is used as given.
+        self.assertEqual(
+            cap(
+                [
+                    {"timeout_seconds": 600, "max_timeout_seconds": 900},
+                    {"timeout_seconds": 600, "max_timeout_seconds": 1200},
+                ]
+            ),
+            (630, 1200),
+        )
 
 
 class WorkerAttributionTests(unittest.TestCase):

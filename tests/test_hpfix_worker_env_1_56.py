@@ -196,6 +196,13 @@ class SignInTests(unittest.TestCase):
             worker_env.write_claude_shell_file({}, ["BAD;touch x_KEY", "GOOD_KEY"], target)
             self.assertEqual(target.read_text().splitlines()[-1], "unset GOOD_KEY")
 
+    def test_antigravity_keeps_the_adc_file_only_in_adc_mode(self):
+        env = {"GEMINI_API_KEY": "g", "GOOGLE_APPLICATION_CREDENTIALS": "/f"}
+        self.assertEqual(sorted(worker_env.worker_env(env, "antigravity")[0]), ["GEMINI_API_KEY"])  # no switch
+        env["AGY_ADC_AUTH"] = "true"
+        self.assertEqual(sorted(worker_env.worker_env(env, "antigravity")[0]),
+                         ["AGY_ADC_AUTH", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"])
+
 
 class HookProbeTests(unittest.TestCase):
 

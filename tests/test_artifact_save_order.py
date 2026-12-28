@@ -16,6 +16,9 @@ import hermetic_env  # noqa: F401
 from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.store import SwarmStore
+from puppetmaster.hermes_spawn_tree import _latest_artifact
+from puppetmaster.orchestrator import Orchestrator
+from puppetmaster.quality_loop import _failed_review_ids
 
 SECOND = "2026-12-24T00:00:00+00:00"
 
@@ -70,6 +73,18 @@ class SaveOrderTests(unittest.TestCase):
                 found = {task.id: expected} if expected else {}
                 self.assertEqual(store.recoverable_failures(job.id), found)
                 self.assertEqual(store._latest_failure_reason(task), names[1])
+
+    def test_the_later_review_of_one_second_decides(self) -> None:
+        for passed in (True, False):
+            for store, job, task in self.stores():
+                for value in (not passed, passed):
+                    store.save_artifact(self.artifact(task, {"kind": "review", "gate": "review", "passed": value},
+                                                      ArtifactType.GATE))
+                artifacts = store.list_artifacts(job.id)
+                expected = set() if passed else {task.id}
+                self.assertEqual(Orchestrator._failed_review_task_ids(artifacts), expected)
+                self.assertEqual(_failed_review_ids(artifacts), expected)
+                self.assertEqual(_latest_artifact(artifacts).payload["passed"], passed)
 
 
 if __name__ == "__main__":

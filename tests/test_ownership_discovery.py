@@ -14,6 +14,7 @@ import hermetic_env  # noqa: F401
 from puppetmaster import state
 from puppetmaster.identity import StoreIdentityError
 from puppetmaster.sqlite_store import SQLiteSwarmStore
+from puppetmaster import readonly, state
 
 
 class OwnershipDiscoveryTests(unittest.TestCase):
@@ -77,3 +78,8 @@ class OwnershipDiscoveryTests(unittest.TestCase):
             thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
+
+    def test_other_operational_errors_are_not_silently_skipped(self):
+        with patch.object(readonly, 'connect', side_effect=sqlite3.OperationalError('no such table: jobs')):
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'no such table'):
+                self.resolve()

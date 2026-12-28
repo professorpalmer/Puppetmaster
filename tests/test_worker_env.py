@@ -68,6 +68,11 @@ class SignInTests(unittest.TestCase):
                 self.assertEqual(child.get("ACME_KEY"), "k")
                 self.assertEqual(withheld, ["GH_TOKEN"])
 
+    def test_a_cli_with_any_provider_keeps_each_model_key_and_no_other_secret(self):
+        env, withheld = worker_env.worker_env(SECRETS, "hermes")
+        self.assertEqual(sorted(env), ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY_2"])
+        self.assertIn("PYPI_API_TOKEN", withheld)
+
 
 class SpawnTests(unittest.TestCase):
     """The real spawn points give the child the filtered env."""

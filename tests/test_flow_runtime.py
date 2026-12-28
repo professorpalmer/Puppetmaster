@@ -173,6 +173,27 @@ class WalkerSemanticsTests(Base):
         self.assertEqual(summary["last_problem"]["reason"], "x.py:3 broken")
         self.assertEqual(summary["next_since"], 2)
 
+    def test_a_cut_aimed_at_an_earlier_visit_is_ignored(self):
+        run = flow.new_run(self.state, graph([agent("a"), agent("b")], [{"from": "a", "to": "b"}]),
+                           cwd=str(self.work))
+        path = flow.run_path(self.state, run.run_id).with_name("cut")
+        path.write_text(json.dumps({"node": "a", "visit": 1, "reason": "late"}), encoding="utf-8")
+
+        def execute(node, current, prev):
+            return NodeOutcome(ok=True)
+
+        finished = flow.walk(self.state, run.run_id, execute=execute)
+        self.assertEqual(finished.steps[0]["error"], "cut off by the user: late")
+        # a stale marker for a visit that is no longer in flight never fails "b"
+        path.write_text(json.dumps({"node": "a", "visit": 1, "reason": "stale"}), encoding="utf-8")
+        g = graph([agent("a"), agent("b")], [{"from": "a", "to": "b"}])
+        second = flow.new_run(self.state, g, cwd=str(self.work))
+        flow.run_path(self.state, second.run_id).with_name("cut").write_text(
+            json.dumps({"node": "b", "visit": 7, "reason": "stale"}), encoding="utf-8")
+        clean = flow.walk(self.state, second.run_id, execute=execute)
+        self.assertEqual(clean.status, "done")
+        self.assertTrue(all(step.get("error") is None for step in clean.steps))
+
 
 class HonestEndTests(Base):
     def test_failed_node_carried_to_an_implicit_end_fails_the_run(self):
@@ -380,6 +401,55 @@ class JobIntegrationTests(Base):
         self.assertEqual(run.status, "failed")
         self.assertIn("not safe in a shell command", run.steps[-1]["error"])
 
+    def test_parallel_reruns_only_the_branch_the_feedback_names(self):
+        # Outside the workspace: a counter in it is a write outside b's scope.
+        flaky = self.root / "flaky"
+        b_code = ("import pathlib;p=pathlib.Path(%r);n=int(p.read_text()) if p.exists() else 0;"
+                  "p.write_text(str(n+1));print('VERDICT: PASS - b ok' if n else 'VERDICT: FAIL - b broken')"
+                  % str(flaky))
+        g = graph([{"id": "fan", "kind": "parallel", "branches": ["a", "b"]},
+                   self.shell_node("a", "print('VERDICT: PASS - a ok')", files=["a.py"]),
+                   self.shell_node("b", b_code, files=["b.py"]),
+                   {"id": "done", "kind": "end"}],
+                  [{"from": "fan", "to": "done", "when": "PASS"},
+                   {"from": "fan", "to": "fan", "when": "FAIL"}])
+        run = self.start(g, self.executor())
+        self.assertEqual(run.status, "done", run.reason)
+        first, second = run.steps[0], run.steps[1]
+        self.assertEqual(first["verdict"], "FAIL")
+        self.assertIn("b: b broken", first["reason"])
+        self.assertEqual(second["verdict"], "PASS")
+        store = SQLiteSwarmStore(self.state)
+        rerun_roles = [task.role for job_id in second["job_ids"] for task in store.list_tasks(job_id)]
+        self.assertEqual(rerun_roles, ["b"])
+
+    def test_build_review_repair_loop_on_real_jobs(self):
+        counter = self.work / "reviews"
+        review = ("import pathlib;p=pathlib.Path(%r);n=int(p.read_text()) if p.exists() else 0;"
+                  "p.write_text(str(n+1));print('VERDICT: FAIL - x.py:1 wrong' if n==0 else 'VERDICT: PASS - fixed')"
+                  % str(counter))
+        g = graph([self.shell_node("build", "print('built\\nVERDICT: PASS - ok')", files=["x.py"]),
+                   self.shell_node("review", review, kind="judge"),
+                   {"id": "done", "kind": "end"}],
+                  [{"from": "build", "to": "review"},
+                   {"from": "review", "to": "done", "when": "PASS"},
+                   {"from": "review", "to": "build", "when": "FAIL"}])
+        run = self.start(g, self.executor())
+        self.assertEqual(run.status, "done", run.reason)
+        self.assertEqual([step["node"] for step in run.steps], ["build", "review", "build", "review", "done"])
+        self.assertEqual([step.get("verdict") for step in run.steps[:4]], ["PASS", "FAIL", "PASS", "PASS"])
+        jobs = [step["job_ids"][0] for step in run.steps[:4]]
+        self.assertEqual(len(set(jobs)), 4)  # one durable job per node visit
+        store = SQLiteSwarmStore(self.state)
+        keys = {store.get_job(job_id).launch_key for job_id in jobs}
+        self.assertEqual(len(keys), 4)
+        self.assertIn("build", run.sessions)
+        # The second build visit asked to resume the first (shell has no sessions,
+        # so the worker ran fresh and recorded why).
+        second = [task for task in store.list_tasks(jobs[2])][0]
+        self.assertEqual(second.payload["resume_from"]["task_id"], run.steps[0] and
+                         store.list_tasks(jobs[0])[0].id)
+
 
 
 class ProcessFactoryTests(Base):
@@ -536,6 +606,17 @@ class MapTests(Base):
         self.assertEqual(sorted(started), ["r1", "r2"])
         statuses = {flow.load_run(self.state, child).status for child in run.inflight["children"].values()}
         self.assertEqual(statuses, {"stopped"})
+
+    def test_a_cut_before_items_start_creates_none(self):
+        run = flow.new_run(self.state, self.map_graph(), cwd=str(self.work))
+        run.inflight = {"node": "regions", "visit": 1, "attempt": 0, "job_ids": []}
+        flow.save_run(self.state, run)
+        flow.cut_node(self.state, run.run_id, "enough")
+        outcome = self.map_executor(self.item_executor())._run_map(run.graph["nodes"][0], run, "")
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.error, "cut off by the user: enough")
+        self.assertEqual(run.inflight.get("children") or {}, {})
+        self.assertEqual(self.child_calls, [])
 
 
 class ReviewFixTests(Base):
@@ -817,6 +898,24 @@ class SecondPassTests(Base):
             job_id, error, _ = JobNodeExecutor(self.state)._launch(run, [], "flow:x:a:1:1", "goal")
         self.assertIsNone(job_id)
         self.assertEqual(error, "RuntimeError: boom")
+
+
+class AdoptTests(Base):
+    def test_adopt_drives_a_dead_coordinators_queued_tasks(self):
+        from puppetmaster.orchestrator import Orchestrator
+
+        store = SQLiteSwarmStore(self.state)
+        store.init()
+        job = store.create_job("orphaned job")
+        store.save_tasks([Task(job_id=job.id, role="check", instruction="i", adapter="shell",
+                               payload={"command": py("print('ok')"), "cwd": str(self.work)})])
+        result = Orchestrator(store).adopt(job.id, worker_mode="inline")
+        self.assertEqual(result.job.status, JobStatus.COMPLETE)
+        self.assertEqual(store.list_tasks(job.id)[0].status, TaskStatus.COMPLETE)
+        again = Orchestrator(store).adopt(job.id, worker_mode="inline")
+        self.assertEqual(again.job.status, JobStatus.COMPLETE)
+
+
 
 
 if __name__ == "__main__":

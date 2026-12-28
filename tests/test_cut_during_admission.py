@@ -97,6 +97,39 @@ class CutDuringAdmissionTests(unittest.TestCase):
         return [e for e in self.store.read_events(self.job.id) if e.get("event") == "edit_admission.waiting"]
 
 
+class StopSettlesTests(unittest.TestCase):
+    def test_wait_recuts_and_settles_what_a_stop_left_open(self):
+        from puppetmaster import flow
+        from puppetmaster.cli.commands_flow import flow_action
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            store = SQLiteSwarmStore(state)
+            job = store.create_job("build")
+            queued = Task(job_id=job.id, role="build", instruction="x", adapter="codex", payload={})
+            store.save_task(queued)
+            graph = {"id": "g", "entry": "build", "defaults": {"adapter": "codex"},
+                     "nodes": [{"id": "build", "kind": "agent", "task": "x"}], "edges": []}
+            run = flow.new_run(state, graph, cwd=tmp)
+            run.inflight = {"node": "build", "visit": 1, "attempt": 0, "job_ids": [job.id]}
+            flow.save_run(state, run)
+            # The stop's own cut fails on a busy store, as in the benchmark.
+            with patch.object(SQLiteSwarmStore, "request_cancellation",
+                              side_effect=sqlite3.OperationalError("database is locked")):
+                body, _ = flow_action(state, "stop", {"run_id": run.run_id})
+            self.assertEqual(body["status"], "stopped")
+            self.assertFalse(body["settled"])
+            self.assertEqual(body["open_work"][0]["task_id"], queued.id)
+            self.assertIn("cooperative", body["note"])
+
+            body, _ = flow_action(state, "wait", {"run_id": run.run_id, "timeout": 10})
+            self.assertTrue(body["settled"])
+            self.assertNotIn("open_work", body)
+            self.assertEqual(store.get_task_by_id(queued.id).status.value, "skipped")
+
+
+
+
 
 if __name__ == "__main__":
     unittest.main()
