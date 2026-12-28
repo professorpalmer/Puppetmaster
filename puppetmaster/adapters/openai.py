@@ -296,7 +296,7 @@ class OpenAIAdapter:
             total_tokens = prompt_tokens + completion_tokens
 
         parsed_artifacts = cursor_result_artifacts(task, worker_id, result_text, adapter="openai")
-        degraded = not parsed_artifacts and bool(result_text)
+        degraded = not parsed_artifacts
         failed = finish_reason not in (None, "stop", "length") and not parsed_artifacts
 
         stdout_capture = capture_subprocess_stdout(

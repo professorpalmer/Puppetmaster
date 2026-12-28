@@ -1,0 +1,72 @@
+"""Faults around a paid model call that the last audit of 1.59.0 found."""
+from __future__ import annotations
+
+import io
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest.mock import patch
+
+from puppetmaster import bedrock
+from puppetmaster.adapters import agentic
+from puppetmaster.models import Task
+from puppetmaster.provider_waits import _is_spent_quota
+from puppetmaster.providers import AssistantTurn, ProviderError
+
+
+class PaidAnswerTests(unittest.TestCase):
+    def loop(self, turns):
+        adapter, seen, answers = agentic.AgenticAdapter(), [], iter(turns)
+
+        def call(**more):
+            seen.append([(m["role"], m.get("content")) for m in more["messages"]])
+            return next(answers)
+
+        adapter._provider_call = call
+        tools = [{"type": "function", "function": {"name": "submit_findings"}}]
+        with tempfile.TemporaryDirectory() as folder:
+            return adapter._agent_loop(Task("j", "r", "i"), Path(folder), "openai", "m", "x", tools, implement=False), seen
+
+    def test_a_report_that_the_output_cap_cuts_stays_whole(self):
+        out, seen = self.loop([AssistantTurn(text="one, ", finish_reason="length"),
+                               AssistantTurn(text="two, ", finish_reason="length"),
+                               AssistantTurn(text="three", finish_reason="stop")])
+        self.assertEqual((out[0], out[4]), ("one, two, three", "model_stopped"))
+        self.assertIn(("assistant", "one, "), seen[1])
+        self.assertIn(("assistant", "two, "), seen[2])
+
+    def test_a_rejected_key_is_not_used_again(self):
+        calls = []
+
+        def chat(**more):
+            calls.append(more.get("api_key", "a"))
+            if len(calls) == 1:
+                raise ProviderError("rate", reason="http_status:429", status=429, retry_after=1.0)
+            raise ProviderError("bad key", reason="http_status:401", status=401, body="invalid api key")
+
+        with patch.object(agentic, "provider_chat", side_effect=chat), \
+                patch.object(agentic, "wait_for_provider", lambda *_a, **_k: None), \
+                self.assertRaises(ProviderError) as refused:
+            agentic.AgenticAdapter()._provider_call(
+                provider="openai", model="m-rejected-keys", messages=[], tools=None, extra={}, timeout=5,
+                max_retries=0, key_pool=["a", "b"], rate_limit_wait=60.0)
+        self.assertEqual((calls, refused.exception.status), (["a", "b", "a"], 401))
+
+    def test_bedrock_says_how_long_to_wait(self):
+        error = urllib.error.HTTPError("https://x.example", 429, "slow", {"Retry-After": "7"}, io.BytesIO(b"{}"))
+        for call in (lambda: bedrock._post_bedrock("https://x.example", headers={}, body={}, timeout=1),
+                     lambda: bedrock._open_bedrock_event_stream("https://x.example", headers={}, body={}, timeout=1)):
+            with patch("urllib.request.urlopen", side_effect=error), self.assertRaises(ProviderError) as refused:
+                call()
+            self.assertEqual(refused.exception.retry_after, 7)
+
+    def test_a_limit_for_a_short_time_is_no_spent_quota(self):
+        for text, spent in (("quota: 5 per 1.5 seconds", False), ("quota: 5 per 60s", False),
+                            ("quota per 5-minute window", False), ("quota exceeded for this month", True)):
+            with self.subTest(text=text):
+                self.assertIs(_is_spent_quota(ProviderError("x", reason="r", status=429, body=text)), spent)
+
+
+if __name__ == "__main__":
+    unittest.main()

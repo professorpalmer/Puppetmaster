@@ -18,6 +18,10 @@
 - An agentic worker that edits a file with Windows line ends keeps them. Before, one edit changed each line of the file. A file that is not UTF-8 is refused; before, its other characters were damaged.
 - A Stop ends an agentic worker that waits for a model. One thread of the process looks once a second, with one read for each job, and closes the connections of the stopped workers. Before, a silent provider could hold a Stop until the timeout of the call. The lookup of a host name is the one part that cannot be cut.
 - A stopped agentic worker counts as stopped, as a stopped CLI worker does. It has one receipt (`check: cancellation`) with the tokens of the calls that ended, and an editor keeps its patch. `usage_unknown_reason: last_call_stopped` says that the cost of the cut call is not known. Before, the task was `complete`, with a RISK about missing findings.
+- When the output cap cuts a long report of an agentic worker, the first part stays, and the model sees it when it goes on. Before, only the last part was kept.
+- Bedrock workers wait as long as the `Retry-After` of a 429 says. A key that the provider rejected is not tried again in the same call.
+- The `openai` adapter reports an empty answer as `degraded`, not as `passed`.
+- `cut_task` does not fail on Windows while a worker writes to the store. A caller that stops a busy job can use `store.session_job_ref(job_id)` in place of `job_ref`.
 - With `allow_api_billing: false`, auto-routing uses a model of the plan also when only a paid model has the tag `tools`. Before, it found no model.
 
 ## v1.58.0 — 2026-12-27

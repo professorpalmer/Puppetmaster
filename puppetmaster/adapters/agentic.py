@@ -1269,7 +1269,8 @@ class AgenticAdapter(FullEditWorkerAdapter):
                             continue
                     # The last key can be a rejected one while an earlier key
                     # only has to wait.
-                    refusal = throttled if key_index in rejected and throttled is not None else exc
+                    waiting = key_index in rejected and next_key(0) is not None
+                    refusal = throttled if waiting and throttled is not None else exc
                     wait = waits.next_wait(refusal)
                     if wait is None:
                         raise
@@ -1369,6 +1370,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         submitted_criteria: Optional[list[dict]] = None
         empty_recoveries = 0
         length_continuations = 0
+        cut_text = ""  # The start of a reply that the output cap cut.
         force_submit_next = False
         budget_force_pending = False
         budget_force_attempted = False
@@ -1483,7 +1485,9 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     usage_total[key] += float(turn.usage.get(key, 0.0) or 0.0)
                 else:
                     usage_total[key] += int(turn.usage.get(key, 0) or 0)
-            final_text = turn.text or final_text
+            if turn.text:
+                final_text = cut_text + turn.text
+            cut_text = ""
             total_tool_calls += len(turn.tool_calls)
             # Persist only schema tool names, never arguments or arbitrary names.
             last_tool_names = (last_tool_names + [
@@ -1520,6 +1524,9 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     and length_continuations < _MAX_LENGTH_CONTINUATIONS
                 ):
                     length_continuations += 1
+                    if text_present:
+                        cut_text = final_text
+                        messages.append({"role": "assistant", "content": turn.text})
                     messages.append({"role": "user", "content": _LENGTH_CONTINUATION_NUDGE})
                     continue
                 # Prose/reasoning with zero tool_calls. Count consecutive misses
@@ -2905,7 +2912,8 @@ def _detect_verify_command(cwd: Path) -> Optional[str]:
 def _verify_evidence_tag(verify_state: dict) -> str:
     """The ``verify:<tag>`` evidence suffix summarizing a run's verification.
 
-    ``skipped`` (no command), ``passed`` / ``failed`` (gating), or
+    ``skipped`` (no command), ``passed`` / ``failed`` (gating), ``not-run``
+    (gating, but the worker ended before the command ran), or
     ``advisory-passed`` / ``advisory-failed`` / ``advisory`` when the clean-tree
     baseline was already red so the result is reported but not gated on.
     """
@@ -2919,6 +2927,8 @@ def _verify_evidence_tag(verify_state: dict) -> str:
         if passed is False:
             return "advisory-failed"
         return "advisory"
+    if passed is None:
+        return "not-run"
     return "passed" if passed else "failed"
 
 

@@ -135,7 +135,7 @@ class _PooledResponse(http.client.HTTPResponse):
         conn, self._pool_conn = self._pool_conn, None
         if conn is None:
             return
-        if finished:
+        if finished and _healthy(conn):  # A cut body also ends at EOF, and it is not reusable.
             stoppable_net.release(conn.sock)
             _checkin(self._pool_key, conn)
         else:
@@ -204,11 +204,12 @@ def urlopen(req: urllib.request.Request, timeout: Optional[float] = None) -> Any
     resp._pool_conn = conn
     resp.url = req.full_url
     resp.msg = resp.reason
-    if 300 <= resp.status < 400:
+    followed = {301, 302, 303} | ({307, 308} if req.get_method() in ("GET", "HEAD") else set())
+    if resp.status in followed:
         resp.read()
         resp.close()
         return _plain_urlopen(req, timeout)
-    if resp.status >= 400:
+    if resp.status >= 300:
         body = resp.read()
         resp.close()
         raise urllib.error.HTTPError(req.full_url, resp.status, resp.reason, resp.headers, io.BytesIO(body))

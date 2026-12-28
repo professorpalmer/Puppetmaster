@@ -104,6 +104,7 @@ class StopTests(unittest.TestCase):
             "cwd": str(self.root), "read_only": True, **payload}) for n in range(workers)])
         threads = [threading.Thread(target=WorkerRuntime(self.store, job.id, f"r{n}", f"w{n}", lease_seconds=60).run_once,
                                     daemon=True) for n in range(workers)]
+        ref = self.store.job_ref(job.id)  # A read-only look; with busy writers it has to be tried again.
         for thread in threads:
             thread.start()
         deadline = time.monotonic() + 60
@@ -117,7 +118,7 @@ class StopTests(unittest.TestCase):
                 self.store.cut_task(job.id, task.id)
         else:
             receipt = self.store.request_cancellation(
-                self.store.job_ref(job.id), "stop", [task_binding(task) for task in tasks])
+                ref, "stop", [task_binding(task) for task in tasks])
             self.assertEqual(receipt.outcome, "requested")
         for thread in threads:
             thread.join(30)

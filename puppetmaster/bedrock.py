@@ -580,7 +580,7 @@ def _post_bedrock(
     body: dict,
     timeout: int,
 ) -> dict:
-    from puppetmaster.providers import ProviderError
+    from puppetmaster.providers import ProviderError, retry_after_seconds
 
     payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
@@ -604,6 +604,7 @@ def _post_bedrock(
             reason=f"http_status:{exc.code}",
             status=exc.code,
             body=err_body,
+            retry_after=retry_after_seconds(getattr(exc, "headers", None)),
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
@@ -623,7 +624,7 @@ def _get_bedrock(
     headers: dict,
     timeout: int,
 ) -> dict:
-    from puppetmaster.providers import ProviderError
+    from puppetmaster.providers import ProviderError, retry_after_seconds
 
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
@@ -641,6 +642,7 @@ def _get_bedrock(
             reason=f"http_status:{exc.code}",
             status=exc.code,
             body=err_body,
+            retry_after=retry_after_seconds(getattr(exc, "headers", None)),
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
@@ -1035,7 +1037,7 @@ def _open_bedrock_event_stream(
     timeout: int,
 ):
     """POST ``body`` and return the raw streaming response for eventstream iteration."""
-    from puppetmaster.providers import ProviderError
+    from puppetmaster.providers import ProviderError, retry_after_seconds
 
     payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
@@ -1058,6 +1060,7 @@ def _open_bedrock_event_stream(
             reason=f"http_status:{exc.code}",
             status=exc.code,
             body=err_body,
+            retry_after=retry_after_seconds(getattr(exc, "headers", None)),
         ) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc

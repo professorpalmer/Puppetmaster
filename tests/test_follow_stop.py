@@ -57,6 +57,16 @@ class FollowStopTests(unittest.TestCase):
                                     generation=seen.generation + 2, lease_id=None, lease_owner=None))
             self.assertEqual(store.request_cancellation(ref, "stop", [seen], follow=True).outcome, "stale_binding")
 
+    def test_a_cut_does_not_need_the_read_only_look(self) -> None:
+        """On Windows that look can fail while a worker writes, and the cut failed with it."""
+        from puppetmaster.readonly import ReadUnavailable
+
+        for store, job, ref, tasks in self.each_store(1):
+            store.claim_task(tasks[0].id, "w", 60)
+            with patch.object(type(store), "job_ref", side_effect=ReadUnavailable("source changed")):
+                self.assertEqual(store.cut_task(job.id, tasks[0].id)["cancellation_outcome"], "requested")
+            self.assertEqual(store.session_job_ref(job.id), ref)
+
     def test_a_task_that_ended_and_was_reset_is_a_successor(self) -> None:
         for store, job, ref, tasks in self.each_store(1):
             first = store.claim_task(tasks[0].id, "w", 60)

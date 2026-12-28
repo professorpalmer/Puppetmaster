@@ -17,13 +17,9 @@ _context = ContextVar("cancellation_scope", default=None)
 @contextmanager
 def cancellation_scope(store, task):
     from puppetmaster.store_contracts import task_binding
-    from puppetmaster.identity import make_ref, read_identity
-    from puppetmaster.projections import connection
     # Execution is a supervisor operation. Use its normal store session, which
     # can read committed WAL while another worker holds a write reservation.
-    with connection(store) as c:
-        ref = make_ref(store.root, task.job_id, read_identity(c, store.backend_name))
-        store.validate_job_ref(ref, connection=c, strict=True)
+    ref = store.session_job_ref(task.job_id)
     binding = task_binding(task)
     key = (ref, binding)
     with _lock:
