@@ -5,6 +5,10 @@ Pull requests always run. A tag or main push of dest-into-main bytes that
 already passed on the PR is a third flake lottery; Puppetmaster has no
 installer-adopt path, so that lottery blocks the tag. Lookup failure
 writes skip_suite=false (run the suite).
+
+A push to a branch with an open pull request also skips: the pull request
+run tests the same commit. Such a push run ends as "success" with no tests,
+so only a run that is not a push run is proof for a tree.
 """
 from __future__ import annotations
 
@@ -31,7 +35,21 @@ def matching_green_run(target_tree, runs, tree_for_sha):
 
 
 def filter_successful_runs(runs):
-    return [run for run in runs if run.get("conclusion") == "success"]
+    return [
+        run
+        for run in runs
+        if run.get("conclusion") == "success" and run.get("event") != "push"
+    ]
+
+
+def open_pull_request_for(ref, sha, pulls):
+    """The open pull request whose run tests this pushed commit, or None."""
+    if not (ref or "").startswith("refs/heads/") or not sha:
+        return None
+    for pull in pulls:
+        if pull.get("headRefOid") == sha:
+            return pull
+    return None
 
 
 def should_skip_push_suite(
@@ -147,6 +165,24 @@ def cmd_skip_if_green(args):
         repo = args.repo or _detect_repo()
         current_run = args.run_id or os.environ.get("GITHUB_RUN_ID") or ""
         target_tree = git_tree_sha(args.sha)
+        ref = os.environ.get("GITHUB_REF") or ""
+        if ref.startswith("refs/heads/") and ref != "refs/heads/main":
+            branch = ref[len("refs/heads/") :]
+            pulls = _gh_json(
+                ["pr", "list", "--head", branch, "--state", "open"]
+                + ["--json", "number,headRefOid"],
+                repo=repo,
+            )
+            sha = os.environ.get("GITHUB_SHA") or ""
+            pull = open_pull_request_for(ref, sha, pulls)
+            if pull is not None:
+                write_github_output("skip_suite", "true")
+                sys.stdout.write(
+                    "skip_suite=true pull request {} tests this commit\n".format(
+                        pull.get("number")
+                    )
+                )
+                return 0
         runs = list_workflow_runs(repo, args.workflow, args.limit)
         skip = should_skip_push_suite(
             event_name,

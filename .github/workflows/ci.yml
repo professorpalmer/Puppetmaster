@@ -32,8 +32,8 @@ jobs:
     # check names, so a runner pin must not change them.
     name: test (${{ matrix.os }}, ${{ matrix.python-version }})
     runs-on: ${{ matrix.runner || matrix.os }}
-    # Linux and macOS stay unsharded here. Windows is the sharded
-    # test-windows job below and remains a required green leg.
+    # One job runs four shards at the same time (UNITTEST_JOBS). Windows is
+    # the test-windows job below and remains a required green leg.
     strategy:
       fail-fast: false
       matrix:
@@ -68,7 +68,9 @@ jobs:
       - name: Smoke check Cursor runner syntax
         run: npm run smoke:cursor-runner
       - name: Run Python tests
-        run: python -m unittest discover -s tests -v
+        env:
+          UNITTEST_JOBS: "4"
+        run: python -m tests.ci_shard
       - name: Smoke check CLI metadata
         run: |
           python -m puppetmaster --help
@@ -137,7 +139,13 @@ jobs:
       - name: Run Python tests (shard ${{ matrix.shard }}/4)
         env:
           UNITTEST_SHARD: ${{ matrix.shard }}/4
-        run: python -m tests.ci_shard
+          # The D: drive of the runner is about two times as fast as C: for the
+          # many small files of the tests.
+          TMP: D:\tmp
+          TEMP: D:\tmp
+        run: |
+          mkdir -p "$TMP"
+          python -m tests.ci_shard
       - name: Smoke check CLI metadata
         if: ${{ matrix.shard == 1 }}
         run: |

@@ -350,7 +350,16 @@ def apply_hermetic_isolation(*, register_atexit: bool = True) -> None:
             reset_workspace_scope()
         except Exception:
             pass
-        outcome = _ORIG_TESTCASE_RUN(self, result)
+        # A test that calls the worker entry point sets the environment of a
+        # worker process. Left in place, it changed the results of later tests.
+        environ = dict(os.environ)
+        try:
+            outcome = _ORIG_TESTCASE_RUN(self, result)
+        finally:
+            if os.environ != environ:
+                for name in set(os.environ) - set(environ):
+                    del os.environ[name]
+                os.environ.update(environ)
         # Reap AFTER the test, not before: this attributes the leak to the test
         # that actually wrote the registry, instead of the isolation silently
         # absorbing it and the damage surfacing hundreds of tests later as an

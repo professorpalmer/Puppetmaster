@@ -1,13 +1,18 @@
-"""Stdlib-only unittest sharding for Windows CI.
+"""Stdlib-only unittest sharding for CI.
 
 ``UNITTEST_SHARD=2/4`` (1-based) keeps tests whose sorted index satisfies
 ``i % total == (idx - 1)``. Empty or invalid specs are a no-op so a local
 ``python -m unittest discover -s tests -v`` run is unchanged.
+
+``UNITTEST_JOBS=4`` splits the shard (or the whole suite) again and runs the
+parts at the same time, each in its own process.
 """
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from typing import Iterator, List, Optional, Sequence, Tuple
 
@@ -59,8 +64,40 @@ def filter_suite(suite: unittest.TestSuite, spec: Optional[str]) -> unittest.Tes
     return unittest.TestSuite(case for case in cases if case.id() in keep)
 
 
+def split_shard(spec: Optional[str], jobs: int) -> List[str]:
+    """The ``jobs`` smaller shards that together are exactly ``spec``."""
+    idx, total = parse_unittest_shard(spec) or (1, 1)
+    return ["{}/{}".format(idx + total * part, total * jobs) for part in range(jobs)]
+
+
+def run_parts(specs: Sequence[str]) -> int:
+    """Run each shard in its own process and print their output in order."""
+    parts = []
+    for spec in specs:
+        env = dict(os.environ, UNITTEST_SHARD=spec, UNITTEST_JOBS="")
+        log = tempfile.TemporaryFile()
+        command = [sys.executable, "-m", "tests.ci_shard"]
+        parts.append((spec, log, subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)))
+    failed = []
+    for spec, log, process in parts:
+        code = process.wait()
+        log.seek(0)
+        sys.stdout.write("===== shard {} exit {}\n".format(spec, code))
+        sys.stdout.flush()
+        sys.stdout.buffer.write(log.read())
+        sys.stdout.flush()
+        log.close()
+        if code:
+            failed.append(spec)
+    sys.stdout.write("===== {} shards, failed: {}\n".format(len(parts), ", ".join(failed) or "none"))
+    return 1 if failed else 0
+
+
 def discover_and_run() -> None:
     spec = os.environ.get("UNITTEST_SHARD")
+    jobs = int(os.environ.get("UNITTEST_JOBS") or 1)
+    if jobs > 1:
+        sys.exit(run_parts(split_shard(spec, jobs)))
     suite = unittest.TestLoader().discover("tests")
     if spec:
         suite = filter_suite(suite, spec)
