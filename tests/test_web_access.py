@@ -45,7 +45,7 @@ class WebTestCase(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         for patcher in (
             patch("puppetmaster.state.app_state_root", return_value=Path(folder.name)),
-            patch.dict(os.environ, {web_access.SEARCH_URL_ENV: "", web_access.SEARCH_INTERVAL_ENV: ""}),
+            patch.dict(os.environ, {web_access.SEARCH_URL_ENV: "", web_access.SEARCH_TOKEN_ENV: ""}),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -68,7 +68,8 @@ class WebTestCase(unittest.TestCase):
         def connect(address, *args, **kwargs):
             return real(server.server_address if address[0] == "93.184.216.34" else address, *args, **kwargs)
 
-        names = {"site.example": "93.184.216.34", "inside.example": "10.0.0.7", "html.duckduckgo.com": "93.184.216.34"}
+        names = {"site.example": "93.184.216.34", "inside.example": "10.0.0.7", "html.duckduckgo.com": "93.184.216.34",
+                 "en.wikipedia.org": "93.184.216.34"}
 
         def look_up(host, port, *_args, **_kwargs):
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (names.get(host, host), port))]
@@ -181,39 +182,95 @@ class SearchTests(WebTestCase):
         self.assertEqual(server.seen, ["/s?format=json&q=a+b%26c"])
         self.assertEqual(web_access.web_search("  "), "error: the query is empty")
 
-    def test_fifty_searches_pass_a_site_that_refuses_a_burst(self):
-        """The site takes 6 searches in 0.5 s; the queue starts one each 0.1 s."""
-        lock, recent, refused = threading.Lock(), [], []
+    def test_own_server_with_a_key(self):
+        body = b'{"web": {"results": [{"title": "B", "url": "https://b.example/", "description": "a <strong>b</strong>"}]}}'
+        headers = []
+        server = self.site(lambda path: (302, {"Location": "/other"}, b"") if path.startswith("/moved") else (200, {}, body))
+        real = _Site.do_GET
+        with patch.object(_Site, "do_GET", lambda handler: (headers.append(handler.headers.get("X-Key")), real(handler))):
+            os.environ[web_access.SEARCH_TOKEN_ENV] = "X-Key: k:1"
+            os.environ[web_access.SEARCH_URL_ENV] = f"http://127.0.0.1:{server.server_port}/search"
+            self.assertEqual(web_access.web_search("a"), "1. B\n   https://b.example/\n   a b")
+            os.environ[web_access.SEARCH_URL_ENV] = f"http://127.0.0.1:{server.server_port}/moved"
+            self.assertEqual(web_access.web_search("a"), "error: the search failed: HTTP 302 Found")
+        self.assertEqual(headers, ["k:1", "k:1"])
+
+    def test_fifty_searches_pass_an_own_server_with_no_room(self):
+        lock, busy, refused = threading.Lock(), [0], []
 
         def answer(path):
             with lock:
-                now = time.monotonic()
-                recent[:] = [at for at in recent if now - at < 0.5]
-                if len(recent) >= 6:
+                if busy[0] >= 5:
                     refused.append(path)
-                    return 202, {}, b"puzzle"
-                recent.append(now)
-            query = path.rsplit("=", 1)[1]
-            return 200, {}, f'<div class="result"><a class="result__a" href="https://{query}.example/">{query}</a></div>'.encode()
+                    return 429, {}, b""
+                busy[0] += 1
+            time.sleep(0.05)
+            with lock:
+                busy[0] -= 1
+            return 200, {}, ('{"results": [{"title": "T", "url": "https://%s.example/"}]}' % path[-3:]).encode()
+
+        server = self.site(answer)
+        os.environ[web_access.SEARCH_URL_ENV] = f"http://127.0.0.1:{server.server_port}/s"
+        self.assertEqual(self._fifty(), {n: f"1. T\n   https://n{n}.example/" for n in range(10, 60)})
+        self.assertGreater(len(refused), 0)
+
+    def _fifty(self):
+        found = {}
+        threads = [threading.Thread(target=lambda n=n: found.update({n: web_access.web_search(f"n{n}")}))
+                   for n in range(10, 60)]
+        [thread.start() for thread in threads]
+        [thread.join(60) for thread in threads]
+        return found
+
+    def test_one_refusal_sends_all_fifty_to_wikipedia(self):
+        """The general site takes 3 searches and then asks for a person."""
+        lock, asked = threading.Lock(), []
+
+        def answer(path):
+            if path.startswith("/w/"):
+                return 200, {}, b'{"query": {"search": [{"title": "An article", "snippet": "a <span>b</span>"}]}}'
+            with lock:
+                asked.append(path)
+                if len(asked) > 3:
+                    return 202, {}, b"select the ducks"
+            return 200, {}, _RESULTS.encode()
 
         self.public(self.site(answer))
-        os.environ[web_access.SEARCH_INTERVAL_ENV] = "0.1"
-        found = {}
         with patch.object(web_access, "DEFAULT_SEARCH_URL", "http://html.duckduckgo.com/html/?q={query}"), \
-                patch.object(web_access, "SEARCH_PAUSE_SECONDS", 0.6):
-            threads = [threading.Thread(target=lambda n=n: found.update({n: web_access.web_search(f"n{n}")})) for n in range(50)]
-            [thread.start() for thread in threads]
-            [thread.join(60) for thread in threads]
-        self.assertEqual(found, {n: f"1. n{n}\n   https://n{n}.example/" for n in range(50)})
-        self.assertLess(len(refused), 25)
+                patch.object(web_access, "WIKIPEDIA_SEARCH_URL", "http://en.wikipedia.org/w/api.php?q={query}"), \
+                patch.object(web_access, "SEARCH_INTERVAL_SECONDS", 0.2):
+            started = time.monotonic()
+            found = self._fifty()
+            self.assertLess(time.monotonic() - started, 15)
+        wikipedia = [text for text in found.values() if "from Wikipedia only" in text]
+        self.assertEqual(len(found), 50)
+        self.assertEqual(len(wikipedia), 47)
+        self.assertIn("1. An article\n   https://en.wikipedia.org/wiki/An_article\n   a b", wikipedia[0])
+        self.assertLessEqual(len(asked), 8, "the site gets no search during its pause")
 
-    def test_a_site_that_refuses_each_search_ends_with_a_message(self):
+    def test_the_pause_of_the_site_grows_and_ends(self):
+        clock = [1_000_000.0]
+        with patch("puppetmaster.web_access.time.time", lambda: clock[0]):
+            for expected in (600, 1200, 2400, 3600, 3600):
+                self.assertTrue(web_access._site_turn())
+                web_access._site_answered(True)
+                web_access._site_answered(True)
+                self.assertFalse(web_access._site_turn())
+                clock[0] += expected - 1
+                self.assertFalse(web_access._site_turn())
+                clock[0] += 2
+            web_access._site_answered(False)
+            web_access._site_answered(True)
+            clock[0] += 601
+            self.assertTrue(web_access._site_turn())
+
+    def test_a_server_that_always_refuses_ends_with_a_message(self):
         waited = []
+        os.environ[web_access.SEARCH_URL_ENV] = "http://127.0.0.1:1/"
         with patch.object(web_access, "_ask", return_value=(429, "")), \
-                patch.object(web_access, "sleep_or_cancel", waited.append), \
-                patch.object(web_access, "SEARCH_PAUSE_SECONDS", 400.0), patch.object(web_access, "SEARCH_PAUSE_MAX_SECONDS", 400.0):
+                patch.object(web_access, "sleep_or_cancel", waited.append):
             text = web_access.web_search("x")
-        self.assertTrue(text.startswith("error: the search queue is"), text)
+        self.assertTrue(text.startswith("error: the search server refuses more searches (HTTP 429)"), text)
         self.assertLessEqual(sum(waited), web_access.SEARCH_WAIT_SECONDS)
 
     def test_a_damaged_or_far_queue_file_is_not_followed(self):

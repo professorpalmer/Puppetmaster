@@ -4,17 +4,18 @@ Two functions, both with the standard library only and with no key:
 
 - :func:`web_search` asks a search page and gives titles, addresses and
   snippets. All workers of this machine share one queue for it, because a
-  search site refuses a burst: each search starts at its own time, and a
-  refusal makes all of them wait.
+  search site refuses a burst. When it asks for a check that only a person can
+  do, a wait does not help and nothing here goes around it: for some time all
+  searches then use the search of Wikipedia, which is open to programs.
 - :func:`web_fetch` reads one page and gives its text. It connects only to
   public addresses. The address that passed the check is the address that it
   connects to, and each redirect is checked again.
 
 ``PUPPETMASTER_WEB_SEARCH_URL`` names another search page, for example an own
 SearXNG server: ``http://127.0.0.1:8888/search?format=json&q={query}``. The
-person who sets it trusts it, so it can be on this machine, and it has no queue
-unless ``PUPPETMASTER_WEB_SEARCH_INTERVAL`` (seconds between two searches) asks
-for one.
+person who sets it trusts it, so it can be on this machine, and it gets each
+search at once. ``PUPPETMASTER_WEB_SEARCH_AUTH_TOKEN`` is a header line for it
+when it needs a key, for example ``X-Subscription-Token: ...``.
 """
 from __future__ import annotations
 
@@ -39,20 +40,24 @@ from puppetmaster import http_pool
 from puppetmaster.cancellation import check_cancellation, sleep_or_cancel
 
 SEARCH_URL_ENV = "PUPPETMASTER_WEB_SEARCH_URL"
-SEARCH_INTERVAL_ENV = "PUPPETMASTER_WEB_SEARCH_INTERVAL"
+SEARCH_TOKEN_ENV = "PUPPETMASTER_WEB_SEARCH_AUTH_TOKEN"
 DEFAULT_SEARCH_URL = "https://html.duckduckgo.com/html/?q={query}"
-DEFAULT_SEARCH_INTERVAL_SECONDS = 1.0
-# How long one search waits for its turn, and for a site that refuses.
+WIKIPEDIA_SEARCH_URL = (
+    "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json"
+    "&srprop=snippet&srlimit=8&srsearch={query}"
+)
+# Seconds between the starts of two searches on the default site.
+SEARCH_INTERVAL_SECONDS = 1.0
+# How long one search waits for its turn, or for a server that has no room.
 SEARCH_WAIT_SECONDS = 300.0
 SEARCH_RESULTS = 8
-# The pause after the first refusal; it doubles up to the maximum. An own search
-# server gets a short one: its limit is a load limit and not a ban.
-SEARCH_PAUSE_SECONDS = 20.0
-OWN_SEARCH_PAUSE_SECONDS = 1.0
-SEARCH_PAUSE_MAX_SECONDS = 120.0
+# How long the default site gets no search after a refusal; it doubles up to the maximum.
+SITE_PAUSE_SECONDS = 600.0
+SITE_PAUSE_MAX_SECONDS = 3600.0
+_RETRY_MAX_SECONDS = 20.0
 _SEARCH_CACHE_SECONDS = 600.0
 _SEARCH_CACHE_MAX = 256
-# DuckDuckGo answers a refused search with 202 and a page that has a puzzle.
+# DuckDuckGo answers a refused search with 202 and a check for a person.
 _REFUSED_STATUSES = frozenset({202, 403, 429, 503})
 
 FETCH_CHAR_LIMIT = 16_000
@@ -468,10 +473,19 @@ class _ResultPage(html.parser.HTMLParser):
 
 
 def _parse_results(text: str) -> list[dict]:
+    """The rows of a page of the default site, or of a JSON answer (SearXNG, Brave, Wikipedia)."""
     if text.lstrip()[:1] == "{":
-        found = json.loads(text).get("results") or []
-        rows = [{"title": item.get("title"), "url": item.get("url"),
-                 "snippet": item.get("content") or item.get("snippet")} for item in found if isinstance(item, dict)]
+        answer = json.loads(text)
+        articles = _dict(answer.get("query")).get("search")
+        found = articles or answer.get("results") or _dict(answer.get("web")).get("results")
+        rows = [
+            {
+                "title": item.get("title"),
+                "url": _article_url(item.get("title")) if articles else item.get("url"),
+                "snippet": page_text(str(item.get("content") or item.get("description") or item.get("snippet") or "")),
+            }
+            for item in (found if isinstance(found, list) else []) if isinstance(item, dict)
+        ]
     else:
         parser = _ResultPage()
         parser.feed(text)
@@ -481,35 +495,32 @@ def _parse_results(text: str) -> list[dict]:
     return [row for row in clean if row["url"].startswith(("http://", "https://"))][:SEARCH_RESULTS]
 
 
-def _search_target(query: str) -> "tuple[str, bool]":
-    """The address for *query*, and True when it is the public default site."""
-    own = os.environ.get(SEARCH_URL_ENV, "").strip()
-    template = own or DEFAULT_SEARCH_URL
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _article_url(title) -> str:
+    return "https://en.wikipedia.org/wiki/" + urllib.parse.quote(str(title or "").replace(" ", "_"))
+
+
+def _with_query(template: str, query: str) -> str:
     if "{query}" not in template:
         template += ("&" if "?" in template else "?") + "q={query}"
-    return template.replace("{query}", urllib.parse.quote_plus(query)), not own
+    return template.replace("{query}", urllib.parse.quote_plus(query))
 
 
-def _search_interval(public: bool) -> float:
-    default = DEFAULT_SEARCH_INTERVAL_SECONDS if public else 0.0
-    try:
-        value = float(os.environ.get(SEARCH_INTERVAL_ENV, "").strip() or default)
-    except ValueError:
-        return default
-    return value if 0 <= value <= 3600 else default
-
-
+_QUEUE_FILE = "web-search-queue.json"
 _queue_lock = threading.Lock()
 
 
 @contextlib.contextmanager
 def _queue() -> Iterator[dict]:
-    """The search queue of this machine: ``next_at``, ``paused_until``, ``refusals``."""
+    """The queue for the default site, shared by this machine: ``next_at``, ``paused_until``, ``refusals``."""
     from puppetmaster.fs_permissions import mkdir_private, write_private_text
     from puppetmaster.interprocess_lock import InterProcessFileLock
     from puppetmaster.state import app_state_root
 
-    path = app_state_root() / "web-search-queue.json"
+    path = app_state_root() / _QUEUE_FILE
     with _queue_lock:
         mkdir_private(path.parent)
         with InterProcessFileLock.for_target(path):
@@ -526,68 +537,66 @@ def _queue_state(path) -> dict:
         stored = json.loads(path.read_text(encoding="utf-8"))
         state.update({key: float(stored[key]) for key in state if key in stored})
         # A clock that was set back must not stop each search for hours.
-        if all(0 <= value <= time.time() + 3600 for value in state.values()):
+        if all(0 <= value <= time.time() + 2 * SITE_PAUSE_MAX_SECONDS for value in state.values()):
             return state
     except (OSError, ValueError, TypeError, OverflowError):
         pass
     return dict.fromkeys(state, 0.0)
 
 
-class _SearchTurns:
-    """The turns of one search in the shared queue, within one wait limit."""
+def _site_turn() -> bool:
+    """Wait for the turn of one search on the default site; False when the site gets none now."""
+    from puppetmaster.state import app_state_root
 
-    def __init__(self, interval: float, limit: float):
-        self.interval, self.left = interval, limit
-
-    def wait(self) -> None:
-        if not self.interval:
-            return
-        while True:
-            with _queue() as state:
-                now = time.time()
-                start = max(now, state["next_at"], state["paused_until"])
-                if start - now > self.left:
-                    raise SearchRefused(f"the search queue is {start - now:.0f} s long")
-                state["next_at"] = start + self.interval
-            self._sleep(start - now)
-            with _queue() as state:
-                if state["paused_until"] <= time.time():
-                    return
-
-    def refused(self, attempt: int) -> None:
-        """Make each search of this machine pause, then come back for a new turn."""
-        if self.interval:
-            with _queue() as state:
-                now = time.time()
-                if state["paused_until"] <= now:
-                    # One pause for the searches that were refused together.
-                    state["refusals"] += 1
-                    pause = min(SEARCH_PAUSE_MAX_SECONDS, SEARCH_PAUSE_SECONDS * 2 ** min(state["refusals"] - 1, 8))
-                    state["paused_until"] = now + pause
-            return
-        longest = min(SEARCH_PAUSE_MAX_SECONDS, OWN_SEARCH_PAUSE_SECONDS * 2 ** min(attempt + 1, 8))
-        pause = random.uniform(OWN_SEARCH_PAUSE_SECONDS, longest)
-        if pause > self.left:
-            raise SearchRefused("the search server refuses more searches")
-        self._sleep(pause)
-
-    def answered(self) -> None:
-        if self.interval:
-            with _queue() as state:
-                state["refusals"] = 0.0
-
-    def _sleep(self, seconds: float) -> None:
-        self.left -= seconds
-        sleep_or_cancel(seconds)
+    with _queue() as state:
+        now = time.time()
+        start = max(now, state["next_at"])
+        if state["paused_until"] > now or start - now > SEARCH_WAIT_SECONDS:
+            return False
+        state["next_at"] = start + SEARCH_INTERVAL_SECONDS
+    path = app_state_root() / _QUEUE_FILE
+    left = start - now
+    while left > 0:
+        # The search of another worker can be refused in the meantime.
+        sleep_or_cancel(min(1.0, left))
+        left -= 1.0
+        if _queue_state(path)["paused_until"] > time.time():
+            return False
+    return True
 
 
-def _ask(url: str, public: bool) -> "tuple[int, str]":
+def _site_answered(refused: bool) -> None:
+    """Note the answer of the default site for all workers of this machine."""
+    with _queue() as state:
+        now = time.time()
+        if not refused:
+            state["refusals"] = 0.0
+        elif state["paused_until"] <= now:
+            # Searches that were refused together count once.
+            pause = min(SITE_PAUSE_MAX_SECONDS, SITE_PAUSE_SECONDS * 2 ** min(state["refusals"], 8))
+            state.update(refusals=state["refusals"] + 1, paused_until=now + pause, next_at=0.0)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _ask(url: str, *, own: bool = False) -> "tuple[int, str]":
+    """The status and the text of one search; a refusal has no text."""
+    token = os.environ.get(SEARCH_TOKEN_ENV, "").strip() if own else ""
+    name, _colon, value = token.partition(":")
+    headers = {**_HEADERS, **({name.strip(): value.strip()} if value.strip() else {})}
     try:
-        if public:
-            with _open(url) as response:
-                return response.status, _decode(_read(response, FETCH_MAX_BYTES)[0], response.headers)
-        with urllib.request.urlopen(urllib.request.Request(url, headers=_HEADERS),
-                                    timeout=CONNECT_TIMEOUT_SECONDS) as response:
+        if own:
+            # A redirect would carry the key to another host.
+            opener = urllib.request.build_opener(*([_NoRedirects()] if token else []))
+            opened = opener.open(urllib.request.Request(url, headers=headers), timeout=CONNECT_TIMEOUT_SECONDS)
+        else:
+            opened = _open(url)
+        with opened as response:
+            if response.status in _REFUSED_STATUSES:
+                return response.status, ""
             return response.status, _decode(_read(response, FETCH_MAX_BYTES)[0], response.headers)
     except urllib.error.HTTPError as exc:
         with exc:
@@ -596,29 +605,46 @@ def _ask(url: str, public: bool) -> "tuple[int, str]":
         raise
 
 
+def _ask_until_served(url: str, *, own: bool = False) -> str:
+    """Ask a server that is open to programs; when it has no room, wait and ask again."""
+    left, longest = SEARCH_WAIT_SECONDS, 2.0
+    while True:
+        status, text = _ask(url, own=own)
+        if status not in _REFUSED_STATUSES:
+            return text
+        pause = random.uniform(0.5, longest)
+        left, longest = left - pause, min(_RETRY_MAX_SECONDS, longest * 2)
+        if left < 0:
+            raise SearchRefused(f"the search server refuses more searches (HTTP {status})")
+        sleep_or_cancel(pause)
+
+
 _cache: "dict[str, tuple[float, str]]" = {}
 
 
 def _search(query: str) -> str:
-    url, public = _search_target(query)
+    own = os.environ.get(SEARCH_URL_ENV, "").strip()
+    url = _with_query(own or DEFAULT_SEARCH_URL, query)
     with _queue_lock:
         kept = _cache.get(url)
     if kept is not None and time.monotonic() - kept[0] < _SEARCH_CACHE_SECONDS:
         return kept[1]
-    turns = _SearchTurns(_search_interval(public), SEARCH_WAIT_SECONDS)
-    attempt = 0
-    while True:
-        turns.wait()
-        status, text = _ask(url, public)
-        if status not in _REFUSED_STATUSES:
-            break
-        turns.refused(attempt)
-        attempt += 1
-    turns.answered()
+    note, text = "", None
+    if own:
+        text = _ask_until_served(url, own=True)
+    elif _site_turn():
+        status, text = _ask(url)
+        refused = status in _REFUSED_STATUSES
+        _site_answered(refused)
+        text = None if refused else text
+    if text is None:
+        note = ("The general search site does not answer this machine now. "
+                "These results are from Wikipedia only.\n\n")
+        text = _ask_until_served(_with_query(WIKIPEDIA_SEARCH_URL, query))
     rows = _parse_results(text)
     if not rows:
-        return "No results. Try other words."
-    answer = "\n\n".join(
+        return note + "No results. Try other words."
+    answer = note + "\n\n".join(
         f"{number}. {row['title'] or row['url']}\n   {row['url']}" + (f"\n   {row['snippet']}" if row["snippet"] else "")
         for number, row in enumerate(rows, 1)
     )
