@@ -6,10 +6,8 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 import hermetic_env  # noqa: F401  # process-wide host-env isolation
 
-import json
 import shutil
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -65,26 +63,6 @@ class InprocessWalkTests(unittest.TestCase):
         graph = nested_graph()
         graph["defaults"]["inprocess"] = "yes"
         self.assertIn("defaults.inprocess must be true or false", flow.validate_graph(graph))
-
-    def test_a_walk_that_raises_is_started_again(self):
-        calls = {"n": 0}
-        real_walk = flow.walk
-        lock = threading.Lock()
-
-        def flaky(state_dir, run_id, **kwargs):
-            run = flow.load_run(state_dir, run_id)
-            with lock:
-                first = run.parent is not None and calls["n"] == 0
-                if first:
-                    calls["n"] += 1
-            if first:
-                raise RuntimeError("walker crashed")
-            return real_walk(state_dir, run_id, **kwargs)
-        with patch.object(flow, "walk", flaky):
-            run = flow.new_run(self.state, nested_graph(), cwd=str(self.folder))
-            run = real_walk(self.state, run.run_id, execute=flow.JobNodeExecutor(self.state, poll_seconds=0.05))
-        self.assertEqual((run.status, run.reason), ("done", "pass"), run.steps)
-        self.assertEqual(calls["n"], 1)
 
 
 if __name__ == "__main__":

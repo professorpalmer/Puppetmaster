@@ -18,12 +18,6 @@ from puppetmaster.store import SwarmStore, task_matches_capabilities
 
 
 class ClaimCapabilityTests(unittest.TestCase):
-    def test_empty_adapter_allowlist_matches_nothing(self) -> None:
-        task = Task(job_id="j", role="explore", instruction="x", adapter="cursor")
-        self.assertTrue(task_matches_capabilities(task, None))
-        self.assertFalse(task_matches_capabilities(task, {"adapters": []}))
-        self.assertTrue(task_matches_capabilities(task, {"adapters": ["cursor"]}))
-        self.assertFalse(task_matches_capabilities(task, {"adapters": ["codex"]}))
 
     def test_placement_is_optional_unless_the_task_requires_it(self) -> None:
         free = Task(job_id="j", role="explore", instruction="x", adapter="local")

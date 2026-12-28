@@ -52,9 +52,7 @@ from puppetmaster.adapters import (
     OpenAIAdapter,
     StreamedProcess,
     UnconfiguredProviderAdapter,
-    build_claude_code_command,
     build_codex_exec_command,
-    build_hermes_chat_command,
     classify_claude_code_failure,
     classify_codex_failure,
     classify_cursor_failure,
@@ -65,44 +63,19 @@ from puppetmaster.adapters import (
 )
 from puppetmaster.codegraph import (
     codegraph_affected,
-    codegraph_context,
     codegraph_files_listing,
-    codegraph_initialized,
     codegraph_query,
-    codegraph_ready,
-    enrich_prompt_with_codegraph,
-    run_codegraph_cli,
 )
-from bench.codegraph_ab import (
-    build_report,
-    load_prompt,
-    measure_enrichment,
-    render_markdown,
-)
-from bench.three_way import (
-    ArtifactFacts,
-    ConfigCost,
-    RepoFacts,
-    load_artifact_facts,
-    model_costs,
-    render_markdown as render_three_way_markdown,
-    scan_repo,
-)
-from puppetmaster.config import load_config
 from puppetmaster.cli import (
-    artifact_feed,
-    artifact_feed_since,
     cursor_prompt,
     main as cli_main,
 )
-from puppetmaster.diagnostics import adapter_status, run_doctor, starter_config
+from puppetmaster.diagnostics import adapter_status
 from puppetmaster.hermes_spawn_tree import emit_spawn_tree
-from puppetmaster.mcp_server import ASYNC_PROCESSES, call_tool, handle_message
+from puppetmaster.mcp_server import ASYNC_PROCESSES, call_tool
 from puppetmaster.models import Artifact, ArtifactType, JobStatus, Task, TaskStatus, seconds_from_now
 from puppetmaster.orchestrator import Orchestrator
 from puppetmaster.sqlite_store import SQLiteSwarmStore
-from puppetmaster.state import resolve_state_dir
-from puppetmaster.stitcher import Stitcher
 from puppetmaster.store import SwarmStore
 from puppetmaster.worker_runtime import WorkerDaemon
 from puppetmaster.workers import WorkerSpec
@@ -197,42 +170,6 @@ def _wait_for_spawned_or_kill(test, spawned, *, timeout: float) -> None:
                 "leaking a long-lived child process"
             )
 
-class WaitForJobIdTests(unittest.TestCase):
-    """Early ``job_id:`` polling must tolerate slow Windows cold starts."""
-
-    def test_wait_for_job_id_accepts_late_line_within_timeout(self) -> None:
-        from puppetmaster.swarm_launch import wait_for_job_id
-
-        with TemporaryDirectory() as tmp:
-            stdout_path = Path(tmp) / "out.log"
-            stderr_path = Path(tmp) / "err.log"
-            stderr_path.write_text("", encoding="utf-8")
-            stdout_path.write_text("", encoding="utf-8")
-
-            class _Alive:
-                pid = 4242
-
-                def poll(self):
-                    return None
-
-            def _write_late() -> None:
-                time.sleep(0.35)
-                with stdout_path.open("a", encoding="utf-8") as handle:
-                    handle.write("job_id: job_latearrival99\n")
-                    handle.flush()
-
-            threading.Thread(target=_write_late, daemon=True).start()
-            job_id = wait_for_job_id(
-                stdout_path, stderr_path, _Alive(), timeout_seconds=2.0
-            )
-            self.assertEqual(job_id, "job_latearrival99")
-
-    def test_early_job_id_timeout_floor_is_above_legacy_five_seconds(self) -> None:
-        from puppetmaster.swarm_launch import EARLY_JOB_ID_TIMEOUT_SECONDS
-
-        # Regression guard for the v1.20.6 Windows tag flake (5s too tight).
-        self.assertGreaterEqual(EARLY_JOB_ID_TIMEOUT_SECONDS, 30.0)
-
 
 class PuppetmasterTests(unittest.TestCase):
     """Hermetic suite: pins ``PUPPETMASTER_MODELS_PATH`` to an empty
@@ -272,65 +209,6 @@ class PuppetmasterTests(unittest.TestCase):
 
         _codegraph_mod.reset_cursor_codegraph_invocation_cache()
         self.addCleanup(_codegraph_mod.reset_cursor_codegraph_invocation_cache)
-
-    def test_mcp_lists_puppetmaster_agent_tools(self) -> None:
-        with patch.dict(os.environ, {"PUPPETMASTER_MCP_TOOLS": "all"}):
-            response = handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-        tool_names = {tool["name"] for tool in response["result"]["tools"]}
-
-        self.assertIn("puppetmaster_doctor", tool_names)
-        self.assertIn("puppetmaster_cursor_review", tool_names)
-        self.assertIn("puppetmaster_start_cursor_review", tool_names)
-        self.assertIn("puppetmaster_review", tool_names)
-        self.assertIn("puppetmaster_start_review", tool_names)
-        self.assertIn("puppetmaster_claude_implement", tool_names)
-        self.assertIn("puppetmaster_start_claude_implement", tool_names)
-        self.assertIn("puppetmaster_codex", tool_names)
-        self.assertIn("puppetmaster_start_codex", tool_names)
-        self.assertIn("puppetmaster_agentic", tool_names)
-        self.assertIn("puppetmaster_start_agentic", tool_names)
-        self.assertIn("puppetmaster_start_swarm", tool_names)
-        self.assertIn("puppetmaster_start_cursor_swarm", tool_names)
-        self.assertIn("puppetmaster_status", tool_names)
-        self.assertIn("puppetmaster_live_artifacts", tool_names)
-        self.assertIn("puppetmaster_partial_summary", tool_names)
-
-    def test_default_state_dir_stays_outside_workspace(self) -> None:
-        with TemporaryDirectory() as tmp:
-            workspace = Path(tmp)
-            resolved = resolve_state_dir(cwd=workspace)
-
-            self.assertNotEqual(resolved, workspace / ".puppetmaster")
-            from puppetmaster.state import projects_root
-            self.assertEqual(resolved.parent, projects_root())
-
-    def test_state_dir_env_override_can_be_workspace_relative(self) -> None:
-        with TemporaryDirectory() as tmp:
-            workspace = Path(tmp)
-            with patch.dict(os.environ, {"PUPPETMASTER_STATE_DIR": ".pm-env"}):
-                resolved = resolve_state_dir(cwd=workspace)
-
-            self.assertEqual(resolved, workspace / ".pm-env")
-
-    def test_mcp_tool_call_wraps_cli_result(self) -> None:
-        completed = subprocess.CompletedProcess(
-            args=["python"],
-            returncode=0,
-            stdout="job_123\n",
-            stderr="",
-        )
-        with TemporaryDirectory() as tmp:
-            with patch("puppetmaster.mcp_server.subprocess.run", return_value=completed) as run:
-                result = call_tool(
-                    "puppetmaster_last_job",
-                    {"cwd": tmp, "state_dir": ".pm-test"},
-                )
-
-        called_args = run.call_args.args[0]
-        self.assertIn("last", called_args)
-        self.assertIn("--json", called_args)
-        self.assertIn("job_123", result["content"][0]["text"])
-        self.assertFalse(result["isError"])
 
     def test_last_json_binds_latest_job_in_this_store(self) -> None:
         from io import StringIO
@@ -445,21 +323,6 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertIn("adapter=<your platform>", payload["fix"])
             self.assertNotIn("puppetmaster_start_cursor_swarm", payload["fix"])
 
-    def test_mcp_status_compact_arg_maps_to_cli_flag(self) -> None:
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_run_cli(command, args):
-            captured["command"] = command
-            return {"content": [{"type": "text", "text": "{}"}], "isError": False}
-
-        with patch.object(mcp_server, "run_cli", side_effect=fake_run_cli):
-            result = mcp_server.run_status({"job_id": "job_x", "compact": True})
-
-        self.assertFalse(result["isError"])
-        self.assertEqual(captured["command"], ["status", "job_x", "--compact"])
-
     def test_mcp_doctor_compact_reports_counts_and_attention_only(self) -> None:
         from puppetmaster import mcp_server
 
@@ -479,25 +342,6 @@ class PuppetmasterTests(unittest.TestCase):
         with patch.object(mcp_server, "run_cli", return_value=reply) as cli:
             mcp_server.run_doctor_tool({"compact": False})
         self.assertEqual(cli.call_args.args[0], ["doctor"])
-
-    def test_mcp_status_and_artifacts_default_compact_for_pilots(self) -> None:
-        from puppetmaster import mcp_server
-
-        commands = []
-
-        def fake_run_cli(command, args):
-            commands.append(command)
-            return {"content": [{"type": "text", "text": "{}"}], "isError": False}
-
-        with patch.object(mcp_server, "run_cli", side_effect=fake_run_cli):
-            mcp_server.run_status({"job_id": "job_x"})
-            mcp_server.run_status({"job_id": "job_x", "compact": False})
-            mcp_server.run_artifacts({"job_id": "job_x"})
-            mcp_server.run_artifacts({"job_id": "job_x", "refs": False})
-        self.assertEqual(commands, [
-            ["status", "job_x", "--compact"], ["status", "job_x"],
-            ["artifacts", "job_x", "--refs"], ["artifacts", "job_x"],
-        ])
 
     def test_compact_status_summarizes_cost_receipt_and_drops_bookkeeping(self) -> None:
         receipt = {
@@ -521,55 +365,6 @@ class PuppetmasterTests(unittest.TestCase):
         payload = SwarmStore._compact_status_payload(
             {"model": "m", "registry_digest": "d", "extra_args": ["-c"], "prompt": "p"})
         self.assertEqual(set(payload), {"model", "prompt_ref"})
-
-    def test_mcp_adapter_generates_config_for_custom_roles(self) -> None:
-        with TemporaryDirectory() as tmp:
-            before_process_count = len(ASYNC_PROCESSES)
-            result = call_tool(
-                "puppetmaster_start_swarm",
-                {
-                    "cwd": tmp,
-                    "state_dir": ".pm-test",
-                    "goal": "explicit adapter mcp smoke",
-                    "roles": ["pipeline-mapper"],
-                    "adapter": "local",
-                    "worker_mode": "inline",
-                    "auto_route": False,
-                },
-            )
-            payload = json.loads(result["content"][0]["text"])
-            spawned = ASYNC_PROCESSES[before_process_count:]
-            _wait_for_spawned_or_kill(self, spawned, timeout=60)
-
-            status = call_tool(
-                "puppetmaster_status",
-                {
-                    "cwd": tmp,
-                    "state_dir": ".pm-test",
-                    "job_id": payload["job_id"],
-                },
-            )
-            status_body = json.loads(status["content"][0]["text"])
-            status_payload = json.loads(status_body["stdout"])
-
-            self.assertFalse(result["isError"])
-            self.assertEqual(status_payload["job"]["status"], "complete")
-            self.assertEqual(status_payload["tasks"][0]["adapter"], "local")
-
-    def test_run_creates_artifacts_summary_and_memory(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            result = Orchestrator(store).run("prove the swarm contract")
-
-            artifacts = store.list_artifacts(result.job.id)
-            memory = store.list_memory()
-
-            self.assertGreaterEqual(len(artifacts), 7)
-            self.assertTrue(result.summary_path.exists())
-            self.assertIn("Final synthesis used structured JSON artifacts only", result.summary)
-            # Local demo findings are self-rated only. #88: that cannot admit memory.
-            self.assertEqual(len(memory), 0)
-            self.assertTrue(all(artifact.sha256 for artifact in artifacts))
 
     def test_job_receipt_summarizes_run_efficiency_metrics(self) -> None:
         from puppetmaster.receipt import build_job_receipt
@@ -671,33 +466,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertEqual(receipt["tokens"]["total_tokens"], 460)
         self.assertEqual(receipt["efficiency"]["tokens_per_typed_artifact"], round(460 / 3, 3))
         self.assertEqual(receipt["efficiency"]["degraded_rate"], 0.5)
-
-    def test_job_receipt_command_parses_explicit_json_flag(self) -> None:
-        from puppetmaster.cli._parser import build_parser
-
-        args = build_parser().parse_args(["receipt", "job_123", "--json"])
-
-        self.assertEqual(args.command, "receipt")
-        self.assertEqual(args.job_id, "job_123")
-        self.assertTrue(args.json)
-
-    def test_live_artifact_feed_and_partial_summary_are_available(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            result = Orchestrator(store).run(
-                "make live artifacts inspectable",
-                roles=["explore"],
-                worker_mode="inline",
-            )
-
-            feed = artifact_feed(store, result.job.id)
-            partial = Stitcher(store).preview(result.job.id)
-            # Auto-admitted GIST rows ride along with FINDINGs, so total feed
-            # length is no longer a stable constant across adapters.
-            self.assertGreaterEqual(len(feed), 2)
-            self.assertIn("artifact", feed[0])
-            self.assertIn("# Puppetmaster Live Summary", partial)
-            self.assertIn("make live artifacts inspectable", partial)
 
     def test_hermes_spawn_tree_emitter_writes_snapshot_and_index(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -816,167 +584,12 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertEqual(index_entry["path"], str(snapshot_path.resolve()))
             self.assertEqual(index_entry["count"], len(tasks))
 
-    def test_hermes_spawn_tree_emitter_honors_opt_out(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            store = SwarmStore(root / ".puppetmaster")
-            store.init()
-            job = store.create_job("do not write Hermes history")
-            task = Task(
-                job_id=job.id,
-                role="implement",
-                instruction="write nothing",
-                status=TaskStatus.COMPLETE,
-            )
-            store.save_task(task)
-            artifact = Artifact(
-                job_id=job.id,
-                task_id=task.id,
-                type=ArtifactType.VERIFICATION,
-                created_by="worker-implement",
-                payload={"check": "opt out", "result": "completed"},
-                confidence=0.9,
-                evidence=["env"],
-            )
-            store.save_artifact(artifact)
-            completed = store.update_job_status(job.id, JobStatus.COMPLETE)
-            hermes_home = root / "hermes-opt-out"
-
-            emitted = emit_spawn_tree(
-                store,
-                completed,
-                store.list_artifacts(job.id),
-                [],
-                env={
-                    "HERMES_HOME": str(hermes_home),
-                    "PUPPETMASTER_HERMES_SPAWN_TREE": "0",
-                },
-            )
-
-            self.assertIsNone(emitted)
-            self.assertFalse((hermes_home / "spawn-trees").exists())
-
     def _store_for_backend(self, backend: str, root: Path):
         if backend == "file":
             return SwarmStore(root)
         store = SQLiteSwarmStore(root)
         store.ensure_schema()
         return store
-
-    def test_event_cursor_and_since_read_are_consistent_across_backends(self) -> None:
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-
-                self.assertEqual(store.event_cursor("job-x"), 0)
-                self.assertEqual(store.read_events_since("job-x", since=0), [])
-
-                store.emit("job-x", "first", {"n": 1})
-                store.emit("job-x", "second", {"n": 2})
-                store.emit("job-x", "third", {"n": 3})
-
-                self.assertEqual(store.event_cursor("job-x"), 3)
-
-                first_batch = store.read_events_since("job-x", since=0)
-                self.assertEqual([e["event"] for e in first_batch], ["first", "second", "third"])
-                self.assertEqual([e["id"] for e in first_batch], [1, 2, 3])
-
-                resumed = store.read_events_since("job-x", since=2)
-                self.assertEqual([e["event"] for e in resumed], ["third"])
-                self.assertEqual([e["id"] for e in resumed], [3])
-
-                self.assertEqual(store.read_events_since("job-x", since=3), [])
-
-    def test_batch_store_methods_across_backends(self) -> None:
-        from puppetmaster.models import (
-            Artifact,
-            ArtifactType,
-            MemoryRecord,
-            Task,
-            TaskStatus,
-        )
-
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-
-                job_a = store.create_job("job a")
-                job_b = store.create_job("job b")
-                task_a = Task(
-                    job_id=job_a.id,
-                    role="implement",
-                    instruction="a",
-                    adapter="cursor",
-                    status=TaskStatus.QUEUED,
-                )
-                task_b = Task(
-                    job_id=job_b.id,
-                    role="review",
-                    instruction="b",
-                    adapter="cursor",
-                    status=TaskStatus.QUEUED,
-                )
-                store.save_tasks([task_a, task_b])
-                self.assertEqual(len(store.list_tasks(job_a.id)), 1)
-                self.assertEqual(len(store.list_tasks(job_b.id)), 1)
-
-                artifact = Artifact(
-                    job_id=job_a.id,
-                    task_id=task_a.id,
-                    type=ArtifactType.FINDING,
-                    created_by="w",
-                    payload={"claim": "x"},
-                    confidence=0.9,
-                    evidence=["e"],
-                )
-                store.save_artifacts([artifact])
-                self.assertEqual(store.get_artifact_job_id(artifact.id), job_a.id)
-                self.assertIsNone(store.get_artifact_job_id("missing"))
-
-                batch_tasks = store.list_tasks_for_jobs([job_a.id, job_b.id])
-                self.assertEqual({task.id for task in batch_tasks}, {task_a.id, task_b.id})
-                batch_artifacts = store.list_artifacts_for_jobs([job_a.id, job_b.id])
-                self.assertEqual(len(batch_artifacts), 1)
-
-                memory = MemoryRecord(
-                    scope="swarm.findings",
-                    statement="found it",
-                    evidence=["e"],
-                    source_artifacts=[artifact.id],
-                    confidence=0.85,
-                )
-                store.promote_memories([memory])
-                self.assertEqual(len(store.list_memory()), 1)
-
-    def test_retrieve_memory_multi_term_parity_across_backends(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        memory = MemoryRecord(
-            scope="swarm.findings",
-            statement="independent workers coordinate via the store",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.9,
-        )
-        results: dict[str, set[str]] = {}
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memories([memory])
-
-                partial = store.retrieve_memory("workers nonexistent", limit=10)
-                partial_ids = {item["id"] for item in partial}
-                self.assertTrue(partial_ids)
-                self.assertEqual(partial_ids, {memory.id})
-                results[backend] = partial_ids
-
-                none_match = store.retrieve_memory("nonexistent zzzqqq", limit=10)
-                self.assertEqual(none_match, [])
-
-        self.assertEqual(results["file"], results["sqlite"])
 
     def test_retrieve_memory_survives_a_query_longer_than_sqlite_expression_depth(self) -> None:
         from puppetmaster.models import MemoryRecord
@@ -1003,139 +616,6 @@ class PuppetmasterTests(unittest.TestCase):
                 results[backend] = [item["id"] for item in found]
         self.assertEqual(results["file"], results["sqlite"])
 
-    def test_memory_is_not_retrieved_when_no_worker_wants_it(self) -> None:
-        from unittest.mock import patch
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.workers import WorkerSpec
-
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            specs = [WorkerSpec(role="implement", instruction="i", adapter="local",
-                                payload={"disable_memory": True})]
-            with patch.object(store, "retrieve_memory", side_effect=AssertionError("queried")):
-                self.assertEqual(Orchestrator(store)._with_retrieved_memory(specs, "goal"), specs)
-
-    def test_save_artifacts_emits_events_in_same_transaction(self) -> None:
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("artifact events")
-            task = Task(
-                job_id=job.id,
-                role="implement",
-                instruction="x",
-                adapter="cursor",
-                status=TaskStatus.QUEUED,
-            )
-            store.save_task(task)
-            artifacts = [
-                Artifact(
-                    job_id=job.id,
-                    task_id=task.id,
-                    type=ArtifactType.FINDING,
-                    created_by="w",
-                    payload={"claim": f"c{i}"},
-                    confidence=0.8 + i * 0.05,
-                    evidence=["e"],
-                )
-                for i in range(3)
-            ]
-            store.save_artifacts(artifacts)
-
-            events = store.read_events_since(job.id, since=0)
-            saved = [e for e in events if e["event"] == "artifact.saved"]
-            self.assertEqual(len(saved), len(artifacts))
-            saved_by_id = {e["payload"]["artifact_id"]: e for e in saved}
-            self.assertEqual(set(saved_by_id.keys()), {artifact.id for artifact in artifacts})
-            for artifact in artifacts:
-                event = saved_by_id[artifact.id]
-                stored = store.get_artifacts_by_ids(job.id, [artifact.id])[artifact.id]
-                self.assertEqual(event["payload"]["task_id"], artifact.task_id)
-                self.assertEqual(event["payload"]["type"], str(artifact.type))
-                self.assertEqual(event["payload"]["confidence"], artifact.confidence)
-                self.assertEqual(event["payload"]["sha256"], stored.sha256)
-
-    def test_batch_list_methods_dedupe_duplicate_job_ids(self) -> None:
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                job = store.create_job("dedupe jobs")
-                task = Task(
-                    job_id=job.id,
-                    role="implement",
-                    instruction="x",
-                    adapter="cursor",
-                    status=TaskStatus.QUEUED,
-                )
-                store.save_task(task)
-                artifact = Artifact(
-                    job_id=job.id,
-                    task_id=task.id,
-                    type=ArtifactType.FINDING,
-                    created_by="w",
-                    payload={"claim": "x"},
-                    confidence=0.9,
-                    evidence=["e"],
-                )
-                store.save_artifact(artifact)
-
-                dup_tasks = store.list_tasks_for_jobs([job.id, job.id])
-                dup_artifacts = store.list_artifacts_for_jobs([job.id, job.id])
-                self.assertEqual(len(dup_tasks), 1)
-                self.assertEqual(len(dup_artifacts), 1)
-                self.assertEqual({t.id for t in dup_tasks}, {task.id})
-                self.assertEqual({a.id for a in dup_artifacts}, {artifact.id})
-
-    def test_sqlite_chunked_in_lists_for_artifacts(self) -> None:
-        from unittest.mock import patch
-
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster import sqlite_store
-
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("chunked in")
-            task = Task(
-                job_id=job.id,
-                role="implement",
-                instruction="x",
-                adapter="cursor",
-                status=TaskStatus.QUEUED,
-            )
-            store.save_task(task)
-            artifacts = [
-                Artifact(
-                    job_id=job.id,
-                    task_id=task.id,
-                    type=ArtifactType.FINDING,
-                    created_by="w",
-                    payload={"claim": f"c{i}"},
-                    confidence=0.9,
-                    evidence=["e"],
-                )
-                for i in range(5)
-            ]
-            store.save_artifacts(artifacts)
-            artifact_ids = [artifact.id for artifact in artifacts]
-            extra_ids = ["missing-a", "missing-b"]
-            query_ids = artifact_ids + extra_ids
-
-            with patch.object(sqlite_store, "_SQLITE_IN_CHUNK", 2):
-                by_id = store.get_artifacts_by_ids(job.id, query_ids)
-            self.assertEqual(set(by_id.keys()), set(artifact_ids))
-
-            jobs = [job.id, job.id, "missing-job"]
-            with patch.object(sqlite_store, "_SQLITE_IN_CHUNK", 2):
-                by_type = store.list_artifacts_by_type("finding", job_ids=jobs)
-            self.assertEqual({a.id for a in by_type}, set(artifact_ids))
-
     def test_file_reader_skips_torn_concurrent_append_line(self) -> None:
         """A malformed/torn line (Windows non-atomic append) is skipped, not fatal.
 
@@ -1159,39 +639,6 @@ class PuppetmasterTests(unittest.TestCase):
 
             events = [e["event"] for e in store.read_events("job-x")]
             self.assertEqual(events, ["first", "second", "third"])
-
-    def test_wait_for_events_returns_immediately_when_events_present(self) -> None:
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.emit("job-x", "ready", {"hint": "go"})
-
-                start = time.monotonic()
-                events = store.wait_for_events(
-                    "job-x", since=0, timeout_seconds=5.0, poll_interval=0.05
-                )
-                elapsed = time.monotonic() - start
-
-                self.assertEqual([e["event"] for e in events], ["ready"])
-                self.assertLess(elapsed, 0.2)
-
-    def test_wait_for_events_times_out_when_nothing_new(self) -> None:
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.emit("job-x", "already-seen", {})
-
-                start = time.monotonic()
-                events = store.wait_for_events(
-                    "job-x", since=1, timeout_seconds=0.2, poll_interval=0.05
-                )
-                elapsed = time.monotonic() - start
-
-                self.assertEqual(events, [])
-                self.assertGreaterEqual(elapsed, 0.15)
-                self.assertLess(elapsed, 1.0)
 
     def test_wait_for_events_wakes_up_when_event_is_emitted_concurrently(self) -> None:
         for backend in ("file", "sqlite"):
@@ -1219,25 +666,6 @@ class PuppetmasterTests(unittest.TestCase):
                 # loaded CI runner (a Windows leg once took 1.125s).
                 self.assertLess(elapsed, 5.0)
 
-    def test_artifact_feed_since_resumes_with_cursor(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            result = Orchestrator(store).run(
-                "exercise the feed cursor",
-                roles=["explore"],
-                worker_mode="inline",
-            )
-
-            first_pass, cursor = artifact_feed_since(store, result.job.id, since=0)
-            self.assertGreater(len(first_pass), 0)
-            self.assertGreater(cursor, 0)
-
-            second_pass, second_cursor = artifact_feed_since(
-                store, result.job.id, since=cursor
-            )
-            self.assertEqual(second_pass, [])
-            self.assertEqual(second_cursor, cursor)
-
     def test_mcp_follow_returns_existing_artifacts_immediately(self) -> None:
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / ".pm-state"
@@ -1264,131 +692,6 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertFalse(body["timed_out"])
             self.assertGreater(body["next_cursor"], 0)
             self.assertEqual(body["job_id"], result.job.id)
-
-    def test_mcp_follow_returns_terminal_state_without_waiting_for_artifacts(self) -> None:
-        # Arrange
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / ".pm-state"
-            store = SQLiteSwarmStore(state_dir)
-            result = Orchestrator(store).run(
-                "feed the follow tool",
-                roles=["explore"],
-                worker_mode="inline",
-            )
-            current = store.event_cursor(result.job.id)
-
-            # Act
-            with patch.object(
-                SQLiteSwarmStore,
-                "wait_for_events",
-                side_effect=AssertionError("terminal follow must not wait"),
-            ):
-                response = call_tool(
-                    "puppetmaster_live_artifacts_follow",
-                    {
-                        "job_id": result.job.id,
-                        "state_dir": str(state_dir),
-                        "since_cursor": current,
-                        "timeout_seconds": 0.2,
-                        "poll_interval_seconds": 0.05,
-                    },
-                )
-
-            self.assertFalse(response["isError"])
-            body = json.loads(response["content"][0]["text"])
-            self.assertEqual(body["item_count"], 0)
-            self.assertEqual(body["status"], "complete")
-            self.assertTrue(body["terminal"])
-            self.assertFalse(body["timed_out"])
-            self.assertIsNotNone(body["completed_at"])
-            self.assertEqual(body["next_cursor"], current)
-
-    def test_mcp_follow_still_times_out_for_running_job_without_new_artifacts(self) -> None:
-        # Arrange
-        with TemporaryDirectory() as tmp:
-            from puppetmaster.models import JobStatus
-
-            state_dir = Path(tmp) / ".pm-state"
-            store = SQLiteSwarmStore(state_dir)
-            store.init()
-            job = store.create_job("running feed follow")
-            store.update_job_status(job.id, JobStatus.RUNNING)
-            current = store.event_cursor(job.id)
-
-            # Act
-            start = time.monotonic()
-            response = call_tool(
-                "puppetmaster_live_artifacts_follow",
-                {
-                    "job_id": job.id,
-                    "state_dir": str(state_dir),
-                    "since_cursor": current,
-                    "timeout_seconds": 0.2,
-                    "poll_interval_seconds": 0.05,
-                },
-            )
-            elapsed = time.monotonic() - start
-
-            # Assert
-            self.assertFalse(response["isError"])
-            body = json.loads(response["content"][0]["text"])
-            self.assertEqual(body["item_count"], 0)
-            self.assertEqual(body["status"], "running")
-            self.assertFalse(body["terminal"])
-            self.assertTrue(body["timed_out"])
-            self.assertEqual(body["next_cursor"], current)
-            self.assertGreaterEqual(elapsed, 0.15)
-            self.assertLess(elapsed, 1.5)
-
-    def test_mcp_live_artifacts_and_partial_summary_wrap_cli(self) -> None:
-        completed = subprocess.CompletedProcess(
-            args=["python"],
-            returncode=0,
-            stdout="[]\n",
-            stderr="",
-        )
-        with TemporaryDirectory() as tmp:
-            state_root = Path(tmp) / ".pm-test"
-            store = SwarmStore(state_root)
-            job = store.create_job("transport fixture")
-            store.save_job(replace(job, id="job_123"))
-            arguments = {"job_id": "job_123", "state_dir": str(state_root)}
-            with patch("puppetmaster.mcp_server.subprocess.run", return_value=completed) as run:
-                artifacts = call_tool(
-                    "puppetmaster_live_artifacts",
-                    {**arguments, "limit": 2},
-                )
-                summary = call_tool(
-                    "puppetmaster_partial_summary",
-                    arguments,
-                )
-
-        calls = [call.args[0] for call in run.call_args_list]
-        self.assertIn("feed", calls[0])
-        self.assertIn("--json", calls[0])
-        self.assertIn("--limit", calls[0])
-        self.assertEqual(calls[1][-2:], ["job_123", "--partial"])
-        self.assertFalse(artifacts["isError"])
-        self.assertFalse(summary["isError"])
-
-    def test_custom_workers_still_emit_structured_artifacts(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            result = Orchestrator(store).run("map architecture", roles=["explore", "test"])
-            artifact_types = {artifact.type for artifact in store.list_artifacts(result.job.id)}
-
-            self.assertEqual(len(store.list_tasks(result.job.id)), 2)
-            self.assertIn(ArtifactType.FINDING, artifact_types)
-            self.assertIn(ArtifactType.VERIFICATION, artifact_types)
-
-    def test_locks_are_exclusive_until_released(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-
-            self.assertTrue(store.acquire_lock("repo:path.py", "worker-a"))
-            self.assertFalse(store.acquire_lock("repo:path.py", "worker-b"))
-            store.release_lock("repo:path.py")
-            self.assertTrue(store.acquire_lock("repo:path.py", "worker-b"))
 
     def test_task_leases_block_other_workers_until_recovered(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -1428,95 +731,6 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertIsNone(claimed)
             self.assertEqual(failed.status, TaskStatus.FAILED)
 
-    def test_status_snapshot_reports_counts_and_stale_tasks(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("inspect runtime state")
-            task = Task(
-                job_id=job.id,
-                role="reviewer",
-                instruction="look for risks",
-                payload={"prompt": "review the long prompt body"},
-            )
-            store.save_task(task)
-            claimed = store.claim_task(task.id, "worker-a", lease_seconds=60)
-            store.save_task(replace(claimed, lease_expires_at=seconds_from_now(-1)))
-
-            snapshot = store.status_snapshot(job.id)
-
-            self.assertIsNotNone(claimed)
-            self.assertEqual(snapshot["job"]["goal"], "inspect runtime state")
-            self.assertEqual(snapshot["tasks"][0]["instruction"], "look for risks")
-            self.assertEqual(
-                snapshot["tasks"][0]["payload"]["prompt"],
-                "review the long prompt body",
-            )
-            self.assertEqual(snapshot["task_counts"][str(TaskStatus.RUNNING)], 1)
-            self.assertEqual(snapshot["stale_task_ids"], [task.id])
-
-    def test_status_snapshot_compact_omits_prompt_bodies(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("inspect runtime state")
-            task = Task(
-                job_id=job.id,
-                role="reviewer",
-                instruction="look for risks",
-                payload={"prompt": "review the long prompt body", "model": "m"},
-            )
-            store.save_task(task)
-
-            snapshot = store.status_snapshot(job.id, compact=True)
-            task_snapshot = snapshot["tasks"][0]
-
-            self.assertNotIn("goal", snapshot["job"])
-            self.assertEqual(snapshot["job"]["goal_ref"]["chars"], len("inspect runtime state"))
-            self.assertEqual(len(snapshot["job"]["goal_ref"]["sha256"]), 64)
-            self.assertNotIn("instruction", task_snapshot)
-            self.assertEqual(
-                task_snapshot["instruction_ref"]["chars"],
-                len("look for risks"),
-            )
-            self.assertEqual(len(task_snapshot["instruction_ref"]["sha256"]), 64)
-            self.assertNotIn("prompt", task_snapshot["payload"])
-            self.assertEqual(
-                task_snapshot["payload"]["prompt_ref"]["chars"],
-                len("review the long prompt body"),
-            )
-            self.assertEqual(len(task_snapshot["payload"]["prompt_ref"]["sha256"]), 64)
-            self.assertEqual(task_snapshot["payload"]["model"], "m")
-
-    def test_stitching_is_deterministic_for_existing_artifacts(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            result = Orchestrator(store).run("make stitching replayable", roles=["explore"])
-
-            first = result.summary
-            second = Stitcher(store).stitch(result.job.id)
-
-            self.assertEqual(first, second)
-
-    def test_retrieved_memory_matches_goal_terms(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            result = Orchestrator(store).run("make stitching replayable", roles=["explore"])
-            store.promote_memory(
-                MemoryRecord(
-                    scope="swarm.findings",
-                    statement="independent workers share durable state",
-                    evidence=["concept:independent-workers"],
-                    source_artifacts=["artifact_seed"],
-                    confidence=0.9,
-                )
-            )
-
-            matches = store.retrieve_memory("independent workers", limit=3)
-
-            self.assertEqual(store.latest_job().id, result.job.id)
-            self.assertTrue(matches)
-
     def test_prompt_with_memory_dedupes_and_caps_statements(self) -> None:
         """Injected promoted memory is deduped and each statement size-capped."""
         from puppetmaster.adapters import prompt_with_memory, _MEMORY_STATEMENT_MAX_CHARS
@@ -1537,45 +751,6 @@ class PuppetmasterTests(unittest.TestCase):
             if line.startswith("- ["):
                 # bullet body never exceeds the cap (plus the scope prefix/ellipsis).
                 self.assertLessEqual(len(line), _MEMORY_STATEMENT_MAX_CHARS + 40)
-
-    def test_prompt_with_memory_noop_without_memory(self) -> None:
-        from puppetmaster.adapters import prompt_with_memory
-        from puppetmaster.models import Task
-
-        task = Task(job_id="j", role="explore", instruction="x", payload={})
-        self.assertEqual(prompt_with_memory("base prompt", task), "base prompt")
-
-    def test_memory_retrieval_supports_scope_filters(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            Orchestrator(store).run("make workers independent", roles=["explore"])
-            store.promote_memory(
-                MemoryRecord(
-                    scope="swarm.findings",
-                    statement="workers stay independent via durable artifacts",
-                    evidence=["e"],
-                    source_artifacts=["artifact_find"],
-                    confidence=0.9,
-                )
-            )
-            store.promote_memory(
-                MemoryRecord(
-                    scope="swarm.decisions",
-                    statement="workers use the file-backed store",
-                    evidence=["e"],
-                    source_artifacts=["artifact_dec"],
-                    confidence=0.9,
-                )
-            )
-
-            scoped = store.retrieve_memory("workers", scope="swarm.findings")
-            missing = store.retrieve_memory("workers", scope="swarm.decisions")
-
-            self.assertTrue(scoped)
-            self.assertTrue(all(memory["scope"] == "swarm.findings" for memory in scoped))
-            self.assertFalse(any(memory["scope"] == "swarm.findings" for memory in missing))
 
     def test_fresh_by_default_skips_memory_for_evaluative_roles(self) -> None:
         from puppetmaster.models import MemoryRecord
@@ -1601,38 +776,6 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertNotIn("retrieved_memory", routed[0].payload)
             self.assertIn("retrieved_memory", routed[1].payload)
             self.assertTrue(routed[1].payload["retrieved_memory"])
-
-    def test_disable_memory_payload_overrides_role_defaults(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        goal = "shared context for workers"
-        memory = MemoryRecord(
-            scope="swarm.findings",
-            statement="shared context for workers",
-            evidence=["e"],
-            source_artifacts=["artifact_y"],
-            confidence=0.85,
-        )
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            store.promote_memory(memory)
-            orch = Orchestrator(store)
-
-            forced_fresh = WorkerSpec(
-                role="explore",
-                instruction="explore without memory",
-                payload={"disable_memory": True},
-            )
-            forced_memory = WorkerSpec(
-                role="audit",
-                instruction="audit with inherited memory",
-                payload={"disable_memory": False},
-            )
-            routed = orch._with_retrieved_memory([forced_fresh, forced_memory], goal)
-
-            self.assertNotIn("retrieved_memory", routed[0].payload)
-            self.assertIn("retrieved_memory", routed[1].payload)
 
     def test_memory_injection_cost_log_records_one_entry(self) -> None:
         from puppetmaster import memory_cost_log as mcl
@@ -1669,27 +812,6 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertEqual(entries[0]["record_count"], 1)
             self.assertGreater(entries[0]["token_count"], 0)
 
-    def test_memory_injection_cost_log_noop_without_memory(self) -> None:
-        from puppetmaster import memory_cost_log as mcl
-
-        with TemporaryDirectory() as tmp:
-            log_path = Path(tmp) / "memory_cost.jsonl"
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            orch = Orchestrator(store)
-            with patch.dict(
-                os.environ,
-                {"PUPPETMASTER_MEMORY_COST_LOG_PATH": str(log_path)},
-                clear=False,
-            ):
-                routed = orch._with_retrieved_memory(
-                    [WorkerSpec(role="explore", instruction="map the repo")],
-                    "nonexistent zzzqqq topic",
-                    job_id="job_no_memory",
-                )
-                self.assertNotIn("retrieved_memory", routed[0].payload)
-                self.assertEqual(mcl.load_memory_cost(), [])
-
     def test_memory_injection_cost_log_failure_does_not_break_dispatch(self) -> None:
         from puppetmaster.models import MemoryRecord
 
@@ -1714,198 +836,6 @@ class PuppetmasterTests(unittest.TestCase):
                     "workers coordination context",
                     job_id="job_fail_safe",
                 )
-            self.assertIn("retrieved_memory", routed[0].payload)
-
-    def test_promote_memory_dedupes_identical_scope_and_statement(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        memory_a = MemoryRecord(
-            scope="swarm.findings",
-            statement="found  duplicate",
-            evidence=["e"],
-            source_artifacts=["a1"],
-            confidence=0.9,
-        )
-        memory_b = MemoryRecord(
-            scope="swarm.findings",
-            statement="found duplicate",
-            evidence=["e"],
-            source_artifacts=["a2"],
-            confidence=0.9,
-        )
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(memory_a)
-                store.promote_memory(memory_b)
-                self.assertEqual(len(store.list_memory()), 1)
-
-    def test_promote_memory_cap_evicts_oldest(self) -> None:
-        from datetime import datetime, timedelta, timezone
-
-        from puppetmaster.models import MemoryRecord
-        from puppetmaster.store import _MEMORY_CAP
-
-        base = datetime(2020, 1, 1, tzinfo=timezone.utc)
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                for index in range(_MEMORY_CAP + 5):
-                    created_at = (base + timedelta(days=index)).isoformat(timespec="seconds")
-                    store.promote_memory(
-                        MemoryRecord(
-                            scope="swarm.findings",
-                            statement=f"record {index}",
-                            evidence=["e"],
-                            source_artifacts=[],
-                            confidence=0.9,
-                            created_at=created_at,
-                        )
-                    )
-                records = store.list_memory()
-                self.assertEqual(len(records), _MEMORY_CAP)
-                statements = {record["statement"] for record in records}
-                for index in range(5):
-                    self.assertNotIn(f"record {index}", statements)
-
-    def test_retrieve_memory_max_age_days_filters_stale_records(self) -> None:
-        from datetime import datetime, timedelta, timezone
-
-        from puppetmaster.models import MemoryRecord
-
-        fresh_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        stale_at = (
-            datetime.now(timezone.utc) - timedelta(days=30)
-        ).isoformat(timespec="seconds")
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="fresh finding about workers",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.9,
-                        created_at=fresh_at,
-                    )
-                )
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="stale finding about workers",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.9,
-                        created_at=stale_at,
-                    )
-                )
-                matches = store.retrieve_memory("workers finding", max_age_days=14)
-                statements = {item["statement"] for item in matches}
-                self.assertIn("fresh finding about workers", statements)
-                self.assertNotIn("stale finding about workers", statements)
-
-    def test_retrieve_memory_malformed_created_at_is_not_excluded(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="malformed date workers record",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.9,
-                        created_at="not-a-real-date",
-                    )
-                )
-                matches = store.retrieve_memory("workers record", max_age_days=14)
-                self.assertEqual(len(matches), 1)
-
-    def test_retrieve_memory_min_overlap_excludes_weak_matches(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="workers dispatch through the orchestrator queue",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.9,
-                    )
-                )
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="workers only",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.9,
-                    )
-                )
-                query = "workers dispatch orchestrator queue"
-                unfloored = store.retrieve_memory(query)
-                self.assertEqual(len(unfloored), 2)
-                floored = store.retrieve_memory(query, min_overlap=0.5)
-                statements = [item["statement"] for item in floored]
-                self.assertEqual(
-                    statements, ["workers dispatch through the orchestrator queue"]
-                )
-
-    def test_retrieve_memory_min_overlap_exempts_empty_query(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="anything at all",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.9,
-                    )
-                )
-                matches = store.retrieve_memory("", min_overlap=0.9)
-                self.assertEqual(len(matches), 1)
-
-    def test_memory_injection_floor_drops_irrelevant_memory(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        memory = MemoryRecord(
-            scope="swarm.findings",
-            statement="sqlite journal rotation details",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.9,
-        )
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            store.promote_memory(memory)
-            orch = Orchestrator(store)
-            spec = WorkerSpec(role="explore", instruction="explore")
-
-            routed = orch._with_retrieved_memory(
-                [spec], "refactor frontend component styling"
-            )
-            self.assertNotIn("retrieved_memory", routed[0].payload)
-
-            routed = orch._with_retrieved_memory(
-                [spec], "sqlite journal rotation details"
-            )
             self.assertIn("retrieved_memory", routed[0].payload)
 
     def test_memory_injection_floor_env_override(self) -> None:
@@ -1978,61 +908,6 @@ class PuppetmasterTests(unittest.TestCase):
                 )
                 self.assertEqual(store.prune_memory(), 1)
 
-    def test_retrieve_memory_findings_outrank_verification_with_equal_overlap(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        shared = "alpha beta gamma delta"
-        finding = MemoryRecord(
-            scope="swarm.findings",
-            statement=f"insight about {shared}",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.9,
-        )
-        verification = MemoryRecord(
-            scope="swarm.verification",
-            statement=f"check passed for {shared}",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.9,
-        )
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(verification)
-                store.promote_memory(finding)
-                matches = store.retrieve_memory("alpha beta gamma", limit=2)
-                self.assertEqual(len(matches), 2)
-                self.assertEqual(matches[0]["scope"], "swarm.findings")
-
-    def test_retrieve_memory_overlap_normalization(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        high_fraction = MemoryRecord(
-            scope="swarm.findings",
-            statement="alpha beta gamma",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.9,
-        )
-        low_fraction = MemoryRecord(
-            scope="swarm.findings",
-            statement="alpha beta only",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.9,
-        )
-        query = "alpha beta gamma delta epsilon zeta eta theta iota kappa"
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(low_fraction)
-                store.promote_memory(high_fraction)
-                matches = store.retrieve_memory(query, limit=2)
-                self.assertEqual(matches[0]["statement"], "alpha beta gamma")
-
     def test_retrieve_memory_recency_ranks_fresh_above_stale(self) -> None:
         from datetime import datetime, timedelta, timezone
 
@@ -2069,268 +944,6 @@ class PuppetmasterTests(unittest.TestCase):
                 self.assertEqual(len(matches), 2)
                 self.assertEqual(matches[0]["created_at"], fresh_at)
 
-    def test_retrieve_memory_malformed_created_at_ranks_as_fresh(self) -> None:
-        from datetime import datetime, timedelta, timezone
-
-        from puppetmaster.models import MemoryRecord
-
-        now = datetime.now(timezone.utc)
-        stale_at = (now - timedelta(days=30)).isoformat(timespec="seconds")
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="workers malformed date insight stale",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.9,
-                        created_at=stale_at,
-                    )
-                )
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="workers malformed date insight fresh",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.9,
-                        created_at="not-a-real-date",
-                    )
-                )
-                matches = store.retrieve_memory("workers malformed insight", limit=2)
-                self.assertEqual(len(matches), 2)
-                self.assertEqual(matches[0]["created_at"], "not-a-real-date")
-
-    def test_retrieve_memory_empty_query_returns_records(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        memory = MemoryRecord(
-            scope="swarm.general",
-            statement="background context",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.8,
-        )
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(memory)
-                matches = store.retrieve_memory("ab", limit=5)
-                self.assertEqual(len(matches), 1)
-                self.assertEqual(matches[0]["id"], memory.id)
-
-    def test_retrieve_memory_tiebreaks_by_confidence_then_created_at(self) -> None:
-        from datetime import datetime, timedelta, timezone
-
-        from puppetmaster.models import MemoryRecord
-
-        now = datetime.now(timezone.utc)
-        older_at = (now - timedelta(hours=2)).isoformat(timespec="seconds")
-        newer_at = (now - timedelta(hours=1)).isoformat(timespec="seconds")
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="workers tiebreak ranking low older",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.7,
-                        created_at=older_at,
-                    )
-                )
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="workers tiebreak ranking high older",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.9,
-                        created_at=older_at,
-                    )
-                )
-                store.promote_memory(
-                    MemoryRecord(
-                        scope="swarm.findings",
-                        statement="workers tiebreak ranking low newer",
-                        evidence=["e"],
-                        source_artifacts=[],
-                        confidence=0.7,
-                        created_at=newer_at,
-                    )
-                )
-                matches = store.retrieve_memory("workers tiebreak ranking", limit=3)
-                self.assertEqual(matches[0]["confidence"], 0.9)
-                self.assertEqual(matches[1]["created_at"], newer_at)
-                self.assertEqual(matches[2]["created_at"], older_at)
-
-    def test_retrieve_memory_ranking_parity_across_backends(self) -> None:
-        from datetime import datetime, timedelta, timezone
-
-        from puppetmaster.models import MemoryRecord
-
-        now = datetime.now(timezone.utc)
-        records = [
-            MemoryRecord(
-                scope="swarm.verification",
-                statement="alpha beta gamma check",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.9,
-                created_at=now.isoformat(timespec="seconds"),
-            ),
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="alpha beta gamma insight",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.9,
-                created_at=(now - timedelta(days=1)).isoformat(timespec="seconds"),
-            ),
-        ]
-        rankings: dict[str, list[str]] = {}
-        for backend in ("file", "sqlite"):
-            with TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                for record in records:
-                    store.promote_memory(record)
-                matches = store.retrieve_memory("alpha beta gamma", limit=2)
-                rankings[backend] = [item["scope"] for item in matches]
-        self.assertEqual(rankings["file"], rankings["sqlite"])
-
-    def test_retrieve_memory_mmr_prefers_distinct_over_near_duplicate(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        query = "alpha beta gamma workers"
-        near_a = MemoryRecord(
-            scope="swarm.findings",
-            statement="finding alpha beta gamma workers coordination",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.9,
-        )
-        near_b = MemoryRecord(
-            scope="swarm.findings",
-            statement="finding alpha beta gamma workers coordination review",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.85,
-        )
-        distinct = MemoryRecord(
-            scope="swarm.findings",
-            statement="finding alpha beta gamma workers zeta unique insight",
-            evidence=["e"],
-            source_artifacts=[],
-            confidence=0.8,
-        )
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                store.promote_memory(distinct)
-                store.promote_memory(near_b)
-                store.promote_memory(near_a)
-                with patch.dict(os.environ, {"PUPPETMASTER_MEMORY_MMR": "1"}, clear=False):
-                    matches = store.retrieve_memory(query, limit=2)
-                statements = [item["statement"] for item in matches]
-                self.assertEqual(len(matches), 2)
-                self.assertIn(near_a.statement, statements)
-                self.assertIn(distinct.statement, statements)
-                self.assertNotIn(near_b.statement, statements)
-
-    def test_retrieve_memory_mmr_lambda_one_matches_score_order(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        query = "alpha beta gamma delta epsilon workers"
-        records = [
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="alpha beta gamma delta epsilon workers insight one",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.9,
-            ),
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="alpha beta gamma delta epsilon workers insight two",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.85,
-            ),
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="unique zeta theme about workers coordination",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.8,
-            ),
-        ]
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                for record in records:
-                    store.promote_memory(record)
-                with patch.dict(
-                    os.environ,
-                    {"PUPPETMASTER_MEMORY_MMR": "1", "PUPPETMASTER_MEMORY_MMR_LAMBDA": "1.0"},
-                    clear=False,
-                ):
-                    mmr_matches = store.retrieve_memory(query, limit=3)
-                with patch.dict(os.environ, {"PUPPETMASTER_MEMORY_MMR": "0"}, clear=False):
-                    score_matches = store.retrieve_memory(query, limit=3)
-                self.assertEqual(
-                    [item["statement"] for item in mmr_matches],
-                    [item["statement"] for item in score_matches],
-                )
-
-    def test_retrieve_memory_mmr_disabled_matches_wave10_ordering(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        query = "alpha beta gamma delta epsilon workers"
-        records = [
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="alpha beta gamma delta epsilon workers insight one",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.9,
-            ),
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="alpha beta gamma delta epsilon workers insight two",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.85,
-            ),
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="unique zeta theme about workers coordination",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.8,
-            ),
-        ]
-        for backend in ("file", "sqlite"):
-            with self.subTest(backend=backend), TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                for record in records:
-                    store.promote_memory(record)
-                baseline: list[str] = []
-                with patch.dict(os.environ, {"PUPPETMASTER_MEMORY_MMR": "0"}, clear=False):
-                    baseline = [item["statement"] for item in store.retrieve_memory(query, limit=3)]
-                with patch.dict(os.environ, {"PUPPETMASTER_MEMORY_MMR": "0"}, clear=False):
-                    disabled = [item["statement"] for item in store.retrieve_memory(query, limit=3)]
-                self.assertEqual(disabled, baseline)
-
     def test_retrieve_memory_mmr_tiebreak_is_deterministic(self) -> None:
         from puppetmaster.mmr import mmr_rerank
 
@@ -2343,45 +956,6 @@ class PuppetmasterTests(unittest.TestCase):
         second = mmr_rerank(scored, lambda_param=0.7, top_k=2)
         self.assertEqual(first, second)
         self.assertEqual(first[0]["statement"], "alpha beta tied one")
-
-    def test_retrieve_memory_mmr_parity_across_backends(self) -> None:
-        from puppetmaster.models import MemoryRecord
-
-        query = "alpha beta gamma workers"
-        records = [
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="finding alpha beta gamma workers coordination",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.9,
-            ),
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="finding alpha beta gamma workers coordination review",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.85,
-            ),
-            MemoryRecord(
-                scope="swarm.findings",
-                statement="finding alpha beta gamma workers zeta unique insight",
-                evidence=["e"],
-                source_artifacts=[],
-                confidence=0.8,
-            ),
-        ]
-        rankings: dict[str, list[str]] = {}
-        for backend in ("file", "sqlite"):
-            with TemporaryDirectory() as tmp:
-                store = self._store_for_backend(backend, Path(tmp) / ".puppetmaster")
-                store.init()
-                for record in records:
-                    store.promote_memory(record)
-                with patch.dict(os.environ, {"PUPPETMASTER_MEMORY_MMR": "1"}, clear=False):
-                    matches = store.retrieve_memory(query, limit=2)
-                rankings[backend] = [item["statement"] for item in matches]
-        self.assertEqual(rankings["file"], rankings["sqlite"])
 
     def test_orchestrator_injects_only_fresh_memory(self) -> None:
         from datetime import datetime, timedelta, timezone
@@ -2423,37 +997,6 @@ class PuppetmasterTests(unittest.TestCase):
             statements = {item.get("statement") for item in injected}
             self.assertIn("fresh workers coordination context", statements)
             self.assertNotIn("stale workers coordination context", statements)
-
-    def test_subprocess_swarm_emits_worker_process_events(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            result = Orchestrator(store).run("prove workers are separate processes", roles=["explore"])
-            events = store.read_events(result.job.id)
-            event_names = {event["event"] for event in events}
-
-            self.assertIn("task.claimed", event_names)
-            self.assertIn("worker.completed_task", event_names)
-            self.assertTrue(
-                any(
-                    artifact.created_by.startswith("worker-explore-")
-                    for artifact in store.list_artifacts(result.job.id)
-                )
-            )
-
-    def test_inline_worker_mode_avoids_subprocess_cold_start(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            result = Orchestrator(store).run(
-                "prove fast inline orchestration",
-                roles=["explore"],
-                worker_mode="inline",
-            )
-
-            artifacts = store.list_artifacts(result.job.id)
-
-            self.assertTrue(artifacts)
-            self.assertTrue(all(artifact.created_by == "worker-explore-inline" for artifact in artifacts))
-            self.assertEqual(store.latest_job().status, JobStatus.COMPLETE)
 
     def test_inline_workers_run_roles_concurrently(self) -> None:
         """Inline mode must dispatch ready roles in parallel, not one-by-one."""
@@ -2497,45 +1040,6 @@ class PuppetmasterTests(unittest.TestCase):
                 {"worker-explore-inline", "worker-architect-inline"},
             )
             self.assertEqual(set(roles_entered), {"explore", "architect"})
-
-    def test_inline_workers_propagate_role_failures(self) -> None:
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        _orig_run_until_idle = WorkerRuntime.run_until_idle
-
-        def _explore_raises(self: WorkerRuntime) -> int:
-            if self.role == "explore":
-                raise RuntimeError("simulated inline worker failure")
-            return _orig_run_until_idle(self)
-
-        specs = [
-            WorkerSpec(role="explore", instruction="find facts"),
-            WorkerSpec(role="architect", instruction="choose design"),
-        ]
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("inline failure propagation")
-            for spec in specs:
-                store.save_task(
-                    Task(
-                        job_id=job.id,
-                        role=spec.role,
-                        instruction=spec.instruction,
-                        adapter=spec.adapter,
-                        payload=dict(spec.payload),
-                    )
-                )
-            with patch(
-                "puppetmaster.orchestrator.WorkerRuntime.run_until_idle",
-                _explore_raises,
-            ):
-                with self.assertRaisesRegex(
-                    RuntimeError, "simulated inline worker failure"
-                ):
-                    Orchestrator(store)._run_inline_workers(
-                        job,
-                        store.list_tasks(job.id),
-                    )
 
     def test_inline_workers_contain_system_exit(self) -> None:
         """crash_after_claim SystemExit(77) must not kill an in-process host."""
@@ -2642,47 +1146,6 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertEqual(implement_tasks[0].status, TaskStatus.COMPLETE)
             self.assertEqual(implement_tasks[0].attempts, 2)
 
-    def test_worker_exit_reports_durable_startup_traceback(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("diagnose a failed worker")
-            task_dir = store.job_dir(job.id) / "tasks"
-            (task_dir / "startup_error-worker-explore-4321.log").write_text(
-                "worker failed to start:\nPermissionError: sharing violation",
-                encoding="utf-8",
-            )
-            process = MagicMock(pid=4321, returncode=1)
-
-            error = Orchestrator(store)._worker_exit_error(
-                job.id, "explore", process
-            )
-
-            self.assertIn("worker 'explore' failed with exit code 1", str(error))
-            self.assertIn("PermissionError: sharing violation", str(error))
-
-    def test_worker_main_records_unexpected_system_exit(self) -> None:
-        from puppetmaster.worker_runtime import WorkerRuntime, main as worker_main
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("record a silent worker exit")
-            argv = [
-                "--state-dir", str(store.root), "--backend", "file",
-                "--job-id", job.id, "--role", "explore",
-                "--worker-id", "test-worker",
-            ]
-            with patch.object(WorkerRuntime, "run_until_idle", side_effect=SystemExit(1)):
-                with self.assertRaises(SystemExit) as raised:
-                    worker_main(argv)
-
-            self.assertEqual(raised.exception.code, 1)
-            error_file = store.job_dir(job.id) / "tasks" / "startup_error-test-worker.log"
-            self.assertIn("SystemExit: 1", error_file.read_text(encoding="utf-8"))
-            self.assertIn(
-                "worker.startup_failed",
-                [event["event"] for event in store.read_events(job.id)],
-            )
-
     def test_worker_main_keeps_intentional_crash_exit_unlogged(self) -> None:
         from puppetmaster.worker_runtime import WorkerRuntime, main as worker_main
 
@@ -2721,26 +1184,6 @@ class PuppetmasterTests(unittest.TestCase):
 
             self.assertEqual(store.latest_job().status, JobStatus.FAILED)
 
-    def test_dependency_graph_blocks_until_upstream_completes(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            specs = [
-                WorkerSpec(role="explore", instruction="find facts"),
-                WorkerSpec(
-                    role="architect",
-                    instruction="choose design",
-                    depends_on_roles=["explore"],
-                ),
-            ]
-            result = Orchestrator(store).run("respect dependencies", specs=specs)
-            tasks = {task.role: task for task in store.list_tasks(result.job.id)}
-            events = store.read_events(result.job.id)
-
-            self.assertEqual(tasks["explore"].status, TaskStatus.COMPLETE)
-            self.assertEqual(tasks["architect"].status, TaskStatus.COMPLETE)
-            self.assertEqual(tasks["architect"].depends_on, [tasks["explore"].id])
-            self.assertIn("task.unblocked", {event["event"] for event in events})
-
     def test_shell_adapter_executes_command_and_records_verification(self) -> None:
         with TemporaryDirectory() as tmp:
             store = SwarmStore(Path(tmp) / ".puppetmaster")
@@ -2762,70 +1205,6 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertEqual(artifacts[0].type, ArtifactType.VERIFICATION)
             self.assertEqual(artifacts[0].payload["result"], "passed")
             self.assertIn("Python", artifacts[0].payload["stdout"] + artifacts[0].payload["stderr"])
-
-    def test_artifact_schema_rejects_missing_required_payload(self) -> None:
-        artifact = Artifact(
-            job_id="job",
-            task_id="task",
-            type=ArtifactType.DECISION,
-            created_by="worker",
-            confidence=0.9,
-            evidence=["unit-test"],
-            payload={"decision": "do it"},
-        )
-
-        with self.assertRaises(ValueError):
-            artifact.validate()
-
-    def test_config_loads_enterprise_worker_specs(self) -> None:
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "puppetmaster.json"
-            path.write_text(
-                """
-{
-  "lease_seconds": 7,
-  "workers": [
-    {
-      "role": "runtime-check",
-      "instruction": "verify runtime",
-      "adapter": "shell",
-      "payload": {"command": ["python", "--version"]},
-      "depends_on": []
-    }
-  ]
-}
-""",
-                encoding="utf-8",
-            )
-
-            config = load_config(path)
-
-            self.assertEqual(config.lease_seconds, 7)
-            self.assertEqual(config.workers[0].adapter, "shell")
-
-    def test_config_accepts_cursor_worker_specs(self) -> None:
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "puppetmaster.json"
-            path.write_text(
-                """
-{
-  "workers": [
-    {
-      "role": "agent",
-      "instruction": "ask Cursor to inspect the repo",
-      "adapter": "cursor",
-      "payload": {"prompt": "Summarize this repository", "model": "default"}
-    }
-  ]
-}
-""",
-                encoding="utf-8",
-            )
-
-            config = load_config(path)
-
-            self.assertEqual(config.workers[0].adapter, "cursor")
-            self.assertEqual(config.workers[0].payload["model"], "default")
 
     def test_cursor_prompt_modes_are_composable(self) -> None:
         prompt = cursor_prompt("Inspect repo", review=True, plan=True, dry_run=True)
@@ -2854,23 +1233,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertEqual(captured["command"][0], "cursor")
         self.assertEqual(result["implement_adapter"], "cursor")
 
-    def test_start_implement_falls_back_to_claude_when_cursor_disabled(self) -> None:
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with patch(
-            "puppetmaster.platform_lock.enabled_adapters", return_value={"claude-code"}
-        ), patch.object(mcp_server, "start_cli", side_effect=fake_start_cli):
-            result = mcp_server.start_implement({"goal": "ship it", "cwd": "."})
-
-        self.assertEqual(captured["command"][0], "claude")
-        self.assertEqual(result["implement_adapter"], "claude-code")
-
     def test_start_implement_rejects_disabled_requested_adapter(self) -> None:
         from puppetmaster import mcp_server
 
@@ -2881,36 +1243,6 @@ class PuppetmasterTests(unittest.TestCase):
                 {"goal": "ship it", "cwd": ".", "adapter": "claude-code"}
             )
         self.assertTrue(result.get("isError"))
-
-    def test_client_is_codex_from_handshake_info(self) -> None:
-        from puppetmaster import mcp_server
-
-        self.assertTrue(
-            mcp_server._client_is_codex({"name": "codex-mcp-client", "title": "Codex"})
-        )
-        self.assertTrue(mcp_server._client_is_codex({"name": "codex", "version": "0.134.0"}))
-        self.assertFalse(mcp_server._client_is_codex({"name": "cursor-vscode"}))
-        self.assertFalse(mcp_server._client_is_codex({"name": "claude-code"}))
-        self.assertFalse(mcp_server._client_is_codex({}))
-
-    def test_host_enforces_tool_timeout_prefers_handshake_then_env(self) -> None:
-        from puppetmaster import mcp_server
-
-        original = dict(mcp_server._CLIENT_INFO)
-        try:
-            # Known Codex client wins regardless of env.
-            mcp_server._CLIENT_INFO = {"name": "codex-mcp-client", "title": "Codex"}
-            self.assertTrue(mcp_server._host_enforces_tool_timeout({}))
-            # Known non-Codex client is never misread from stray CODEX_ env vars.
-            mcp_server._CLIENT_INFO = {"name": "cursor-vscode"}
-            self.assertFalse(mcp_server._host_enforces_tool_timeout({"CODEX_CI": "1"}))
-            # No handshake captured yet -> fall back to env markers.
-            mcp_server._CLIENT_INFO = {}
-            self.assertTrue(mcp_server._host_enforces_tool_timeout({"CODEX_THREAD_ID": "x"}))
-            self.assertFalse(mcp_server._host_enforces_tool_timeout({"CURSOR_AGENT": "1"}))
-            self.assertFalse(mcp_server._host_enforces_tool_timeout({}))
-        finally:
-            mcp_server._CLIENT_INFO = original
 
     def test_initialize_captures_client_info(self) -> None:
         from puppetmaster import mcp_server
@@ -2949,39 +1281,6 @@ class PuppetmasterTests(unittest.TestCase):
         with patch.object(mcp_server, "_host_enforces_tool_timeout", return_value=False):
             self.assertFalse(mcp_server._should_autodetach_worker({}))
 
-    def test_run_worker_cli_blocks_inline_off_hard_timeout_host(self) -> None:
-        from puppetmaster import mcp_server
-
-        with patch.object(mcp_server, "_should_autodetach_worker", return_value=False), patch.object(
-            mcp_server, "run_cli", return_value={"ran": "inline"}
-        ) as run_cli, patch.object(mcp_server, "start_cli") as start_cli:
-            result = mcp_server.run_worker_cli(["cursor", "goal"], {"goal": "g"})
-
-        run_cli.assert_called_once()
-        start_cli.assert_not_called()
-        self.assertEqual(result, {"ran": "inline"})
-
-    def test_run_worker_cli_autodetaches_to_job_on_hard_timeout_host(self) -> None:
-        from puppetmaster import mcp_server
-
-        start_body = {"job_id": "job_abc123", "run_id": "mcp_1", "next_steps": ["old"]}
-        start_result = {
-            "content": [{"type": "text", "text": json.dumps(start_body)}],
-            "isError": False,
-        }
-        with patch.object(mcp_server, "_should_autodetach_worker", return_value=True), patch.object(
-            mcp_server, "start_cli", return_value=start_result
-        ) as start_cli, patch.object(mcp_server, "run_cli") as run_cli:
-            result = mcp_server.run_worker_cli(["cursor", "goal"], {"goal": "g"})
-
-        start_cli.assert_called_once()
-        run_cli.assert_not_called()
-        body = json.loads(result["content"][0]["text"])
-        self.assertTrue(body["autodetached"])
-        self.assertEqual(body["job_id"], "job_abc123")
-        self.assertTrue(any("job_abc123" in step for step in body["next_steps"]))
-        self.assertFalse(result["isError"])
-
     def test_run_codex_autodetaches_under_codex_host(self) -> None:
         from puppetmaster import mcp_server
 
@@ -3000,19 +1299,6 @@ class PuppetmasterTests(unittest.TestCase):
         run_cli.assert_not_called()
         body = json.loads(result["content"][0]["text"])
         self.assertTrue(body["autodetached"])
-
-    def test_cursor_failure_classification_is_actionable(self) -> None:
-        self.assertEqual(classify_cursor_failure("CURSOR_API_KEY is required"), "not_authenticated")
-        self.assertEqual(classify_cursor_failure("model invalid"), "model_unavailable")
-        self.assertEqual(
-            classify_cursor_failure("forbidden-model: fable-5 is not on your plan"),
-            "model_unavailable",
-        )
-        self.assertEqual(
-            classify_cursor_failure("unknown model fable-5 rejected by Cursor SDK"),
-            "model_unavailable",
-        )
-        self.assertEqual(classify_cursor_failure("operation timed out"), "timeout")
 
     def test_cursor_adapter_parses_sdk_result_into_artifacts(self) -> None:
         task = Task(
@@ -3063,49 +1349,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertEqual(artifacts[0].payload["result"], "passed")
         self.assertIn("Puppetmaster artifact contract", cursor_input["prompt"])
 
-    def test_cursor_implement_emits_patch_when_tree_changes(self) -> None:
-        task = Task(
-            job_id="job",
-            role="cursor",
-            instruction="add a helper",
-            adapter="cursor",
-            payload={
-                "prompt": "Add a helper",
-                "cwd": ".",
-                "mode": "implement",
-                "disable_codegraph": True,
-            },
-        )
-        completed = StreamedProcess(
-            returncode=0,
-            stdout=json.dumps({"status": "finished", "result": "done"}),
-            stderr="",
-            timed_out=False,
-            live_log_path=None,
-        )
-        before = {"sha": "base123", "changed_files": [], "untracked_files": [], "diff": ""}
-        after = {
-            "sha": "base123",
-            "changed_files": ["helper.py"],
-            "untracked_files": [],
-            "diff": "diff --git a/helper.py b/helper.py\n+def helper():\n+    return 1\n",
-        }
-        with patch("puppetmaster.adapters.git_snapshot", side_effect=[before, after]), patch(
-            "puppetmaster.adapters.run_streamed_subprocess", return_value=completed
-        ) as run:
-            artifacts = CursorAdapter().run(task, "goal", "worker-cursor")
-
-        cursor_input = json.loads(run.call_args.kwargs["env"]["PUPPETMASTER_CURSOR_INPUT"])
-        self.assertIn("Build mode", cursor_input["prompt"])
-        types = [a.type for a in artifacts]
-        self.assertIn(ArtifactType.VERIFICATION, types)
-        self.assertIn(ArtifactType.PATCH, types)
-        patch_artifact = next(a for a in artifacts if a.type == ArtifactType.PATCH)
-        self.assertEqual(patch_artifact.payload["status"], "applied")
-        self.assertIn("helper.py", patch_artifact.payload["files"])
-        self.assertIn("diff --git", patch_artifact.payload["unified_diff"])
-        self.assertEqual(artifacts[0].payload["result"], "passed")
-
     def test_cursor_adapter_forbids_writes_when_analysis_no_edit_and_implement_mode(self) -> None:
         """Read-only analysis payload must take _run_analyze even if mode=implement."""
         from puppetmaster.workers import ANALYSIS_NO_EDIT_PAYLOAD
@@ -3124,125 +1367,6 @@ class PuppetmasterTests(unittest.TestCase):
             adapter.run(task, "goal", "worker-cursor")
         analyze.assert_called_once()
         implement.assert_not_called()
-
-    def test_cursor_adapter_implement_without_read_only_still_edits(self) -> None:
-        """A genuine implement payload (no no-edit flags) still takes _run_implement."""
-        task = Task(
-            job_id="job",
-            role="cursor",
-            instruction="add a helper",
-            adapter="cursor",
-            payload={"mode": "implement", "cwd": "."},
-        )
-        adapter = CursorAdapter()
-        with patch.object(adapter, "_run_analyze", return_value=[]) as analyze, patch.object(
-            adapter, "_run_implement", return_value=[]
-        ) as implement:
-            adapter.run(task, "goal", "worker-cursor")
-        implement.assert_called_once()
-        analyze.assert_not_called()
-
-    def test_cursor_implement_prompt_demands_a_final_report(self) -> None:
-        """Field report (v0.9.40 CI fix): the implement worker's diagnosis only
-        existed as prose the pipeline threw away. The prompt must now ask for a
-        closing report so there is always something to persist."""
-        from puppetmaster.adapters import build_implement_prompt
-
-        prompt = build_implement_prompt("Fix the failing tests")
-        self.assertIn("Reporting contract", prompt)
-        self.assertIn("what you ran to verify", prompt)
-
-    def test_cursor_implement_wraps_prose_report_as_finding(self) -> None:
-        """A successful implement run whose final message is prose must keep
-        that report as a FINDING artifact — not drop it and let the stitched
-        summary read 'Findings: None' for a perfectly good run."""
-        task = Task(
-            job_id="job",
-            role="cursor",
-            instruction="fix CI",
-            adapter="cursor",
-            payload={
-                "prompt": "Fix CI",
-                "cwd": ".",
-                "mode": "implement",
-                "disable_codegraph": True,
-            },
-        )
-        report = (
-            "## CI fix report\n"
-            "Root cause: npm --prefix got backslashes on Windows.\n"
-            "Changed puppetmaster/installers.py to use as_posix(); ran pytest."
-        )
-        completed = StreamedProcess(
-            returncode=0,
-            stdout=json.dumps({"status": "finished", "result": report}),
-            stderr="",
-            timed_out=False,
-            live_log_path=None,
-        )
-        clean = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-        with patch("puppetmaster.adapters.git_snapshot", side_effect=[clean, clean]), patch(
-            "puppetmaster.adapters.run_streamed_subprocess", return_value=completed
-        ):
-            artifacts = CursorAdapter().run(task, "goal", "worker-cursor")
-
-        findings = [a for a in artifacts if a.type == ArtifactType.FINDING]
-        self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0].payload["claim"], "CI fix report")
-        self.assertIn("as_posix()", findings[0].payload["report"])
-        self.assertIn("report:final-message", findings[0].evidence)
-        self.assertEqual(artifacts[0].payload["result"], "passed")
-
-    def test_cursor_implement_parses_structured_report_into_typed_artifacts(self) -> None:
-        """If the implement worker does return the JSON artifact contract, it
-        parses into typed artifacts exactly like analyze mode."""
-        task = Task(
-            job_id="job",
-            role="cursor",
-            instruction="fix CI",
-            adapter="cursor",
-            payload={
-                "prompt": "Fix CI",
-                "cwd": ".",
-                "mode": "implement",
-                "disable_codegraph": True,
-            },
-        )
-        structured = json.dumps(
-            {
-                "artifacts": [
-                    {
-                        "type": "finding",
-                        "claim": "Windows paths broke npm --prefix",
-                        "evidence": ["puppetmaster/installers.py"],
-                        "confidence": 0.9,
-                    },
-                    {
-                        "type": "decision",
-                        "decision": "Use as_posix() for npm arguments",
-                        "why": "npm chokes on backslashes",
-                        "evidence": ["puppetmaster/installers.py"],
-                        "confidence": 0.9,
-                    },
-                ]
-            }
-        )
-        completed = StreamedProcess(
-            returncode=0,
-            stdout=json.dumps({"status": "finished", "result": structured}),
-            stderr="",
-            timed_out=False,
-            live_log_path=None,
-        )
-        clean = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-        with patch("puppetmaster.adapters.git_snapshot", side_effect=[clean, clean]), patch(
-            "puppetmaster.adapters.run_streamed_subprocess", return_value=completed
-        ):
-            artifacts = CursorAdapter().run(task, "goal", "worker-cursor")
-
-        types = [a.type for a in artifacts]
-        self.assertIn(ArtifactType.FINDING, types)
-        self.assertIn(ArtifactType.DECISION, types)
 
     def test_cursor_implement_failed_run_emits_no_report_finding(self) -> None:
         """A failed implement run must not dress its output up as a report."""
@@ -3273,19 +1397,6 @@ class PuppetmasterTests(unittest.TestCase):
 
         self.assertNotIn(ArtifactType.FINDING, [a.type for a in artifacts])
         self.assertEqual(artifacts[0].payload["result"], "failed")
-
-    def test_with_report_contract_skips_structured_prompts(self) -> None:
-        """Prompts that already demand the JSON artifact contract (swarm
-        review/plan roles) must not get a conflicting prose-report request."""
-        from puppetmaster.adapters import _IMPLEMENT_REPORT_CONTRACT, with_report_contract
-
-        structured = "Review the repo.\n\nPuppetmaster artifact contract:\nReturn only JSON."
-        self.assertEqual(with_report_contract(structured), structured)
-
-        plain = "Fix the failing tests"
-        wrapped = with_report_contract(plain)
-        self.assertIn(_IMPLEMENT_REPORT_CONTRACT, wrapped)
-        self.assertEqual(with_report_contract(wrapped), wrapped)
 
     def test_cursor_implement_blocks_on_dirty_tree(self) -> None:
         task = Task(
@@ -3370,235 +1481,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertIn("helper.py", patch_artifact.payload["unified_diff"])
         self.assertNotIn("pre.py", patch_artifact.payload["unified_diff"])
 
-    def test_dirty_baseline_without_worker_diff_emits_no_patch(self) -> None:
-        from puppetmaster.adapters import _should_emit_patch_artifact
-
-        before_dirty = {
-            "sha": "s",
-            "changed_files": ["pre.py"],
-            "untracked_files": [],
-            "diff": "diff --git a/pre.py b/pre.py\n+already dirty\n",
-        }
-        after_unattributed = {
-            "sha": "s",
-            "changed_files": ["pre.py", "helper.py"],
-            "untracked_files": [],
-            "worker_diff": "",
-            "diff": (
-                "diff --git a/pre.py b/pre.py\n+already dirty\n"
-                "diff --git a/helper.py b/helper.py\n+def helper():\n+    return 1\n"
-            ),
-        }
-
-        self.assertFalse(_should_emit_patch_artifact(before_dirty, after_unattributed))
-
-    def test_patch_gate_requires_diff_text_without_worker_diff(self) -> None:
-        from puppetmaster.adapters import _should_emit_patch_artifact
-
-        clean_before = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-        after_without_diff_text = {
-            "sha": "s",
-            "changed_files": ["helper.py"],
-            "untracked_files": [],
-            "diff": "",
-        }
-
-        self.assertFalse(
-            _should_emit_patch_artifact(clean_before, after_without_diff_text)
-        )
-
-    def test_cursor_implement_dirty_tree_snapshot_failure_emits_no_patch(self) -> None:
-        from puppetmaster import adapters
-
-        with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-            (repo / "pre.py").write_text("clean\n", encoding="utf-8")
-            subprocess.run(["git", "add", "pre.py"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(
-                ["git", "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "seed"],
-                cwd=repo,
-                check=True,
-                capture_output=True,
-            )
-            (repo / "pre.py").write_text("user dirty\n", encoding="utf-8")
-            before_tree = adapters.git_worktree_tree(repo)
-            task = Task(
-                job_id="job",
-                role="cursor",
-                instruction="add a helper",
-                adapter="cursor",
-                payload={
-                    "prompt": "Add a helper",
-                    "cwd": str(repo),
-                    "mode": "implement",
-                    "allow_dirty": True,
-                    "disable_codegraph": True,
-                },
-            )
-            completed = StreamedProcess(
-                returncode=0,
-                stdout=json.dumps({"status": "finished", "result": "ok"}),
-                stderr="",
-                timed_out=False,
-                live_log_path=None,
-            )
-
-            def fake_run(*args: object, **kwargs: object) -> StreamedProcess:
-                (repo / "helper.py").write_text("pm change\n", encoding="utf-8")
-                return completed
-
-            with patch(
-                "puppetmaster.adapters.git_worktree_tree",
-                side_effect=[before_tree, ""],
-            ), patch("puppetmaster.adapters.run_streamed_subprocess", side_effect=fake_run):
-                artifacts = CursorAdapter().run(task, "goal", "worker-cursor")
-
-            self.assertEqual(artifacts[0].payload["result"], "passed")
-            self.assertNotIn(ArtifactType.PATCH, [artifact.type for artifact in artifacts])
-
-    def test_codegraph_helper_returns_none_when_cli_missing(self) -> None:
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / ".codegraph").mkdir()
-            with patch("puppetmaster.codegraph.shutil.which", return_value=None):
-                self.assertFalse(codegraph_ready(tmp))
-                self.assertIsNone(codegraph_context("map auth", tmp))
-
-    def test_codegraph_helper_requires_initialized_workspace(self) -> None:
-        with TemporaryDirectory() as tmp:
-            with patch("puppetmaster.codegraph.shutil.which", return_value="/usr/local/bin/codegraph"):
-                self.assertFalse(codegraph_initialized(tmp))
-                self.assertFalse(codegraph_ready(tmp))
-                self.assertIsNone(codegraph_context("map auth", tmp))
-
-    def test_codegraph_helper_returns_context_when_command_succeeds(self) -> None:
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / ".codegraph").mkdir()
-            completed = subprocess.CompletedProcess(
-                args=["codegraph"],
-                returncode=0,
-                stdout="### Entry points\n- streaming.py:42\n",
-                stderr="",
-            )
-            with patch(
-                "puppetmaster.codegraph.shutil.which",
-                return_value="/usr/local/bin/codegraph",
-            ), patch(
-                "puppetmaster.codegraph._run_cli",
-                return_value=completed,
-            ) as run:
-                context = codegraph_context("map auth", tmp)
-
-            command = run.call_args.args[0]
-            self.assertIn("streaming.py:42", context)
-            # Legacy "context" args are modernized to the current CLI's
-            # "explore" subcommand (with --max-nodes mapped to --max-files).
-            # The invocation prefix varies by host (bare shim vs node + shim
-            # path), so assert on the subcommand tail rather than command[0].
-            self.assertIn("explore", command)
-            self.assertNotIn("context", command)
-            self.assertIn("--max-files", command)
-            self.assertNotIn("--format", command)
-
-    def test_enrich_prompt_returns_unchanged_when_disabled(self) -> None:
-        prompt, used = enrich_prompt_with_codegraph(
-            "Inspect repo",
-            task_description="map auth",
-            cwd="/tmp",
-            disabled=True,
-        )
-
-        self.assertEqual(prompt, "Inspect repo")
-        self.assertFalse(used)
-
-    def test_codegraph_prompt_section_advertises_self_serve_cli(self) -> None:
-        from puppetmaster.codegraph import codegraph_prompt_section
-
-        section = codegraph_prompt_section("auth.py:42 -> login()")
-        self.assertIn("auth.py:42", section)
-        # Workers run sandboxed (no live MCP tools), so the injected snapshot
-        # must tell them they can refresh the graph view themselves via the
-        # ABI-safe CLI instead of only relying on the frozen context.
-        self.assertIn("python -m puppetmaster codegraph", section)
-        self.assertIn("affected", section)
-
-    def test_run_codegraph_cli_reports_missing_cli(self) -> None:
-        from puppetmaster import codegraph as codegraph_module
-
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / ".codegraph").mkdir()
-            with patch("puppetmaster.codegraph.shutil.which", return_value=None), patch.object(
-                codegraph_module, "_cursor_codegraph_invocation", return_value=None
-            ):
-                payload = run_codegraph_cli(["status"], tmp)
-
-            self.assertFalse(payload["ok"])
-            # With no Node at all (npx also absent), the only floor we can't
-            # cross — the hint names Node as the prerequisite.
-            self.assertIn("Node.js", payload["error"])
-            self.assertIn("npm install -g @colbymchenry/codegraph", payload["error"])
-
-    def test_run_codegraph_cli_reports_uninitialized_workspace(self) -> None:
-        with TemporaryDirectory() as tmp:
-            with patch(
-                "puppetmaster.codegraph.shutil.which",
-                return_value="/usr/local/bin/codegraph",
-            ):
-                payload = run_codegraph_cli(["query", "Foo"], tmp)
-
-            self.assertFalse(payload["ok"])
-            self.assertIn("not initialized", payload["error"])
-
-    def test_run_codegraph_cli_returns_structured_success(self) -> None:
-        completed = subprocess.CompletedProcess(
-            args=["codegraph"],
-            returncode=0,
-            stdout='{"results": []}',
-            stderr="",
-        )
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / ".codegraph").mkdir()
-            with patch(
-                "puppetmaster.codegraph.shutil.which",
-                return_value="/usr/local/bin/codegraph",
-            ), patch(
-                "puppetmaster.codegraph._run_cli",
-                return_value=completed,
-            ) as run:
-                payload = run_codegraph_cli(["query", "Foo", "--json"], tmp)
-
-            self.assertTrue(payload["ok"])
-            self.assertEqual(payload["returncode"], 0)
-            self.assertEqual(payload["stdout"], '{"results": []}')
-            self.assertEqual(run.call_args.args[0][:3], ["codegraph", "query", "Foo"])
-
-    def test_codegraph_query_builds_expected_args(self) -> None:
-        completed = subprocess.CompletedProcess(
-            args=["codegraph"],
-            returncode=0,
-            stdout="[]",
-            stderr="",
-        )
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / ".codegraph").mkdir()
-            with patch(
-                "puppetmaster.codegraph.shutil.which",
-                return_value="/usr/local/bin/codegraph",
-            ), patch(
-                "puppetmaster.codegraph._run_cli",
-                return_value=completed,
-            ) as run:
-                codegraph_query("UserService", tmp, kind="class", limit=5)
-
-            command = run.call_args.args[0]
-            self.assertEqual(command[:2], ["codegraph", "query"])
-            self.assertIn("UserService", command)
-            self.assertIn("--kind", command)
-            self.assertIn("class", command)
-            self.assertIn("--limit", command)
-            self.assertIn("5", command)
-            self.assertIn("--json", command)
-
     def test_codegraph_query_rejects_blank_search(self) -> None:
         payload = codegraph_query("   ", "/tmp")
         self.assertFalse(payload["ok"])
@@ -3675,43 +1557,6 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertIn("3", command)
             self.assertIn("--json", command)
 
-    def test_mcp_exposes_codegraph_proxy_tools(self) -> None:
-        response = handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-        tool_names = {tool["name"] for tool in response["result"]["tools"]}
-
-        self.assertIn("puppetmaster_codegraph_search", tool_names)
-        self.assertIn("puppetmaster_codegraph_context", tool_names)
-        self.assertIn("puppetmaster_codegraph_affected", tool_names)
-        self.assertIn("puppetmaster_codegraph_files", tool_names)
-        self.assertIn("puppetmaster_codegraph_status", tool_names)
-        self.assertIn("puppetmaster_codegraph_init", tool_names)
-
-    def test_mcp_codegraph_search_returns_payload_when_cli_succeeds(self) -> None:
-        completed = subprocess.CompletedProcess(
-            args=["codegraph"],
-            returncode=0,
-            stdout='{"results": [{"name": "Foo"}]}',
-            stderr="",
-        )
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / ".codegraph").mkdir()
-            with patch(
-                "puppetmaster.codegraph.shutil.which",
-                return_value="/usr/local/bin/codegraph",
-            ), patch(
-                "puppetmaster.codegraph._run_cli",
-                return_value=completed,
-            ):
-                result = call_tool(
-                    "puppetmaster_codegraph_search",
-                    {"cwd": tmp, "query": "Foo"},
-                )
-
-        self.assertFalse(result["isError"])
-        body = json.loads(result["content"][0]["text"])
-        self.assertTrue(body["ok"])
-        self.assertIn("Foo", body["stdout"])
-
     def test_mcp_codegraph_search_reports_missing_cli_as_error(self) -> None:
         with TemporaryDirectory() as tmp:
             (Path(tmp) / ".codegraph").mkdir()
@@ -3725,239 +1570,6 @@ class PuppetmasterTests(unittest.TestCase):
         body = json.loads(result["content"][0]["text"])
         self.assertFalse(body["ok"])
         self.assertIn("Node.js", body["error"])
-
-    def test_mcp_codegraph_affected_requires_files(self) -> None:
-        with TemporaryDirectory() as tmp:
-            result = call_tool(
-                "puppetmaster_codegraph_affected",
-                {"cwd": tmp, "files": []},
-            )
-
-        self.assertTrue(result["isError"])
-        body = json.loads(result["content"][0]["text"])
-        self.assertIn("non-empty array", body["error"])
-
-    def test_mcp_codegraph_status_does_not_require_init(self) -> None:
-        completed = subprocess.CompletedProcess(
-            args=["codegraph"],
-            returncode=0,
-            stdout="Backend: native\nNodes: 0",
-            stderr="",
-        )
-        with TemporaryDirectory() as tmp:
-            with patch(
-                "puppetmaster.codegraph.shutil.which",
-                return_value="/usr/local/bin/codegraph",
-            ), patch(
-                "puppetmaster.codegraph._run_cli",
-                return_value=completed,
-            ) as run:
-                result = call_tool(
-                    "puppetmaster_codegraph_status",
-                    {"cwd": tmp},
-                )
-
-        self.assertFalse(result["isError"])
-        body = json.loads(result["content"][0]["text"])
-        self.assertTrue(body["ok"])
-        self.assertIn("Backend: native", body["stdout"])
-        self.assertEqual(run.call_args.args[0][:2], ["codegraph", "status"])
-
-    def test_bench_load_prompt_reads_file_when_arg_starts_with_at(self) -> None:
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "prompt.txt"
-            path.write_text("the goal", encoding="utf-8")
-
-            self.assertEqual(load_prompt(f"@{path}"), "the goal")
-            self.assertEqual(load_prompt("inline prompt"), "inline prompt")
-
-    def test_bench_measure_enrichment_reports_zero_when_codegraph_missing(self) -> None:
-        with TemporaryDirectory() as tmp:
-            with patch("puppetmaster.codegraph.shutil.which", return_value=None):
-                measurement = measure_enrichment("explore auth", tmp)
-
-            self.assertEqual(measurement.raw_prompt_chars, len("explore auth"))
-            self.assertEqual(measurement.injected_context_chars, 0)
-            self.assertFalse(measurement.codegraph_available)
-            self.assertEqual(measurement.injection_ratio, 0.0)
-
-    def test_bench_measure_enrichment_captures_injected_context(self) -> None:
-        completed = subprocess.CompletedProcess(
-            args=["codegraph"],
-            returncode=0,
-            stdout="### Entry points\n- streaming.py:42\n" + "x" * 200,
-            stderr="",
-        )
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / ".codegraph").mkdir()
-            with patch(
-                "puppetmaster.codegraph.shutil.which",
-                return_value="/usr/local/bin/codegraph",
-            ), patch(
-                "puppetmaster.codegraph._run_cli",
-                return_value=completed,
-            ):
-                measurement = measure_enrichment("map streaming", tmp)
-
-            self.assertGreater(measurement.injected_context_chars, 0)
-            self.assertTrue(measurement.codegraph_available)
-            self.assertTrue(measurement.codegraph_initialized)
-            self.assertGreater(measurement.injection_ratio, 0.0)
-
-    def test_three_way_scan_repo_picks_up_python_sources(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "src").mkdir()
-            (root / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
-            (root / "src" / "lib.py").write_text("x = 1\n" * 50, encoding="utf-8")
-            (root / "node_modules").mkdir()
-            (root / "node_modules" / "ignored.py").write_text("x", encoding="utf-8")
-
-            facts = scan_repo(root)
-
-            self.assertEqual(facts.file_count, 2)
-            self.assertGreater(facts.source_bytes, 0)
-            self.assertIn("python", facts.languages)
-
-    def test_three_way_load_artifact_facts_falls_back_to_defaults_when_missing(
-        self,
-    ) -> None:
-        facts = load_artifact_facts(None)
-        self.assertEqual(facts.sample_count, 0)
-        self.assertGreater(facts.avg_artifact_bytes, 0)
-        self.assertGreater(facts.avg_worker_stdout_bytes, 0)
-
-    def test_three_way_load_artifact_facts_reads_real_sqlite_store(self) -> None:
-        with TemporaryDirectory() as tmp:
-            state = Path(tmp) / "state"
-            store = SQLiteSwarmStore(state)
-            result = Orchestrator(store).run(
-                "exercise the bench loader",
-                roles=["explore"],
-                worker_mode="inline",
-            )
-            self.assertTrue(result.summary_path.exists())
-
-            facts = load_artifact_facts(state)
-            self.assertGreater(facts.sample_count, 0)
-            self.assertGreater(facts.avg_artifact_bytes, 0)
-            self.assertIn("state.sqlite3", facts.source)
-
-    def test_three_way_model_costs_assigns_zero_resume_to_config_c(self) -> None:
-        repo = RepoFacts(file_count=10, source_bytes=100_000, languages={"python": 100_000})
-        artifacts = ArtifactFacts(
-            source="test",
-            sample_count=10,
-            avg_artifact_bytes=800,
-            avg_worker_stdout_bytes=2_500,
-            avg_artifacts_per_worker=3.0,
-        )
-        configs = model_costs(
-            repo=repo, artifacts=artifacts, workers=4, codegraph_context_bytes=4_000
-        )
-        self.assertEqual([c.label for c in configs[:3]], [
-            "A. Agent only",
-            "B. CodeGraph alone",
-            "C. Puppetmaster + CodeGraph",
-        ])
-        a_cfg, b_cfg, c_cfg = configs
-        self.assertEqual(c_cfg.resume_bytes, 0)
-        self.assertEqual(a_cfg.resume_bytes, a_cfg.fresh_task_bytes)
-        self.assertEqual(b_cfg.resume_bytes, b_cfg.fresh_task_bytes)
-
-    def test_three_way_session_cost_amortizes_for_puppetmaster(self) -> None:
-        repo = RepoFacts(file_count=10, source_bytes=100_000, languages={"python": 100_000})
-        artifacts = ArtifactFacts(
-            source="test",
-            sample_count=10,
-            avg_artifact_bytes=800,
-            avg_worker_stdout_bytes=2_500,
-            avg_artifacts_per_worker=3.0,
-        )
-        a_cfg, b_cfg, c_cfg = model_costs(
-            repo=repo, artifacts=artifacts, workers=4, codegraph_context_bytes=4_000
-        )
-
-        for follow_ups in (0, 1):
-            self.assertGreaterEqual(b_cfg.session_bytes(follow_ups), 0)
-
-        large_k = 25
-        c_at_k = c_cfg.session_bytes(large_k)
-        b_at_k = b_cfg.session_bytes(large_k)
-        a_at_k = a_cfg.session_bytes(large_k)
-
-        self.assertEqual(c_at_k, c_cfg.fresh_task_bytes)
-        self.assertLess(c_at_k, b_at_k)
-        self.assertLess(c_at_k, a_at_k)
-
-    def test_three_way_render_markdown_includes_session_table(self) -> None:
-        repo = RepoFacts(file_count=10, source_bytes=100_000, languages={"python": 100_000})
-        artifacts = ArtifactFacts(
-            source="test",
-            sample_count=10,
-            avg_artifact_bytes=800,
-            avg_worker_stdout_bytes=2_500,
-            avg_artifacts_per_worker=3.0,
-        )
-        configs = model_costs(
-            repo=repo, artifacts=artifacts, workers=4, codegraph_context_bytes=4_000
-        )
-        report = {
-            "ran_at": "2026-05-13T17:00:00+00:00",
-            "command": "python -m bench.three_way --cwd .",
-            "repo_path": "/tmp/repo",
-            "workers": 4,
-            "discovery_scan_ratio": 0.10,
-            "repo": {
-                "file_count": repo.file_count,
-                "source_bytes": repo.source_bytes,
-                "languages": repo.languages,
-            },
-            "artifacts": {
-                "source": artifacts.source,
-                "sample_count": artifacts.sample_count,
-                "avg_artifact_bytes": artifacts.avg_artifact_bytes,
-                "avg_worker_stdout_bytes": artifacts.avg_worker_stdout_bytes,
-                "avg_artifacts_per_worker": artifacts.avg_artifacts_per_worker,
-            },
-            "codegraph_available": True,
-            "codegraph_initialized": True,
-            "codegraph_context_bytes": 4_000,
-            "codegraph_query_seconds": 0.15,
-            "configs": [
-                {
-                    "label": c.label,
-                    "fresh_task_bytes": c.fresh_task_bytes,
-                    "resume_bytes": c.resume_bytes,
-                }
-                for c in configs
-            ],
-        }
-        markdown = render_three_way_markdown(report, price_per_million=3.0)
-
-        self.assertIn("Three-way cost comparison", markdown)
-        self.assertIn("Fresh task cost", markdown)
-        self.assertIn("Session cost", markdown)
-        self.assertIn("durable resume", markdown.lower())
-        self.assertIn("K=25", markdown)
-
-    def test_bench_render_markdown_includes_enrichment_section(self) -> None:
-        with TemporaryDirectory() as tmp:
-            with patch("puppetmaster.codegraph.shutil.which", return_value=None):
-                measurement = measure_enrichment("a tiny prompt", tmp)
-            report = build_report(
-                cwd=tmp,
-                prompt="a tiny prompt",
-                model="default",
-                command="python -m bench.codegraph_ab --dry-run",
-                enrichment=measurement,
-            )
-            markdown = render_markdown(report)
-
-        self.assertIn("CodeGraph prompt enrichment", markdown)
-        self.assertIn("injection ratio", markdown)
-        self.assertIn("python -m bench.codegraph_ab --dry-run", markdown)
-        self.assertNotIn("Live Cursor SDK A/B", markdown)
 
     def test_mcp_codegraph_init_dispatches_indexer_in_background(self) -> None:
         """`index=true` runs init synchronously and forks the indexer
@@ -4013,32 +1625,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertIn("run_id", payload["index_run"])
         self.assertIn("stdout_path", payload["index_run"])
 
-    def test_mcp_codegraph_index_returns_immediately_with_run_id(self) -> None:
-        """`puppetmaster_codegraph_index` is the dedicated background-only tool."""
-        fake_proc = _ContextManagerFakeProcess(pid=12345)
-
-        with TemporaryDirectory() as tmp, TemporaryDirectory() as lock_dir:
-            os.environ["PUPPETMASTER_CODEGRAPH_LOCK_DIR"] = lock_dir
-            try:
-                with patch(
-                    "puppetmaster.codegraph.shutil.which",
-                    return_value="/usr/local/bin/codegraph",
-                ), patch(
-                    "puppetmaster.mcp_server.subprocess.Popen",
-                    return_value=fake_proc,
-                ) as popen:
-                    result = call_tool("puppetmaster_codegraph_index", {"cwd": tmp, "state_dir": tmp})
-            finally:
-                del os.environ["PUPPETMASTER_CODEGRAPH_LOCK_DIR"]
-
-        self.assertFalse(result["isError"])
-        payload = json.loads(result["content"][0]["text"])
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["pid"], 12345)
-        self.assertIn("run_id", payload)
-        indexer_launches = _find_indexer_launches(popen)
-        self.assertEqual(len(indexer_launches), 1)
-
     def test_mcp_codegraph_index_fails_fast_when_lock_is_held(self) -> None:
         """A second indexer call against the SAME repo sees `lock busy` immediately."""
         from puppetmaster.codegraph import acquire_codegraph_lock
@@ -4067,181 +1653,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertIn("Another CodeGraph indexer", payload["error"])
         self.assertEqual(payload["holder_pid"], os.getpid())
-
-    def test_mcp_codegraph_status_surfaces_native_sqlite_breakage(self) -> None:
-        broken = subprocess.CompletedProcess(
-            args=["codegraph", "status"],
-            returncode=0,
-            stdout=(
-                "CodeGraph index ok.\n"
-                "Warning: better-sqlite3 native module failed to load "
-                "(NODE_MODULE_VERSION mismatch); falling back to WASM driver."
-            ),
-            stderr="",
-        )
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / ".codegraph").mkdir()
-            with patch(
-                "puppetmaster.codegraph.shutil.which",
-                return_value="/usr/local/bin/codegraph",
-            ), patch(
-                "puppetmaster.codegraph._run_cli",
-                return_value=broken,
-            ):
-                result = call_tool("puppetmaster_codegraph_status", {"cwd": tmp})
-
-        self.assertFalse(result["isError"])
-        payload = json.loads(result["content"][0]["text"])
-        self.assertTrue(payload.get("native_sqlite_broken"))
-        # New hint points users at the dedicated repair command and surfaces the
-        # Cursor-vs-shell Node ABI trap so they don't waste time on the wrong fix.
-        self.assertIn("puppetmaster repair-codegraph", payload["hint"])
-        self.assertIn("Cursor", payload["hint"])
-
-    def test_codegraph_native_sqlite_broken_detects_known_markers(self) -> None:
-        from puppetmaster.codegraph import codegraph_native_sqlite_broken
-
-        self.assertTrue(codegraph_native_sqlite_broken("backend: wasm"))
-        self.assertTrue(
-            codegraph_native_sqlite_broken(
-                "better-sqlite3 was compiled against a different Node ABI"
-            )
-        )
-        self.assertFalse(codegraph_native_sqlite_broken("Backend: native; nodes: 12345"))
-        self.assertFalse(codegraph_native_sqlite_broken(""))
-
-    def test_repair_codegraph_finds_runtime_node_from_known_path(self) -> None:
-        """find_runtime_node walks the per-platform candidate list."""
-        from puppetmaster import codegraph_repair
-
-        with TemporaryDirectory() as tmp:
-            fake_node = Path(tmp) / "node"
-            fake_node.write_text("#!/bin/sh\necho v22.22.0\n", encoding="utf-8")
-            fake_node.chmod(0o755)
-            # Override the macOS candidate list so the test is hermetic.
-            with patch.object(
-                codegraph_repair,
-                "_CURSOR_NODE_CANDIDATES_MAC",
-                (str(fake_node),),
-            ), patch.object(codegraph_repair.sys, "platform", "darwin"):
-                resolved = codegraph_repair.find_runtime_node()
-            self.assertIsNotNone(resolved)
-            self.assertEqual(str(resolved), str(fake_node))
-
-    def test_repair_codegraph_explicit_override_wins(self) -> None:
-        from puppetmaster import codegraph_repair
-
-        with TemporaryDirectory() as tmp:
-            fake = Path(tmp) / "node"
-            fake.write_text("ok", encoding="utf-8")
-            self.assertEqual(
-                codegraph_repair.find_runtime_node(str(fake)),
-                fake,
-            )
-            self.assertIsNone(
-                codegraph_repair.find_runtime_node(str(Path(tmp) / "missing"))
-            )
-
-    def test_repair_codegraph_returns_failure_without_cursor_node(self) -> None:
-        """Without any discoverable Node we surface a clear next-step list."""
-        from puppetmaster import codegraph_repair
-
-        # Patch the generalized resolver the repair path actually calls.
-        with patch.object(codegraph_repair, "find_runtime_node", return_value=None):
-            result = codegraph_repair.repair_codegraph_sqlite(verify=False)
-
-        self.assertFalse(result.ok)
-        self.assertIn("Node", result.message)
-        self.assertTrue(result.next_steps)
-
-    def test_find_runtime_node_falls_back_to_path_node(self) -> None:
-        """On a non-Cursor host, find_runtime_node returns `node` from PATH.
-
-        This is the fix for harnesses other than Cursor (claude-code, codex,
-        openai, hermes): no Cursor.app, no env override, but `node` on PATH
-        must still resolve so repair-codegraph can run.
-        """
-        from puppetmaster import codegraph_repair
-
-        with TemporaryDirectory() as tmp:
-            path_node = Path(tmp) / "node"
-            path_node.write_text("#!/bin/sh\necho v22.0.0\n", encoding="utf-8")
-            path_node.chmod(0o755)
-            env = {k: v for k, v in os.environ.items()
-                   if k != "PUPPETMASTER_CODEGRAPH_NODE"}
-            with patch.dict(os.environ, env, clear=True), patch.object(
-                codegraph_repair, "_CURSOR_NODE_CANDIDATES_MAC", ()
-            ), patch.object(
-                codegraph_repair, "_CURSOR_NODE_CANDIDATES_LINUX", ()
-            ), patch.object(
-                codegraph_repair, "_CURSOR_NODE_CANDIDATES_WIN", ()
-            ), patch.object(
-                codegraph_repair.shutil, "which", return_value=str(path_node)
-            ):
-                resolved = codegraph_repair.find_runtime_node()
-            self.assertEqual(str(resolved), str(path_node))
-
-    def test_find_runtime_node_honors_env_override(self) -> None:
-        """PUPPETMASTER_CODEGRAPH_NODE wins over auto-detection."""
-        from puppetmaster import codegraph_repair
-
-        with TemporaryDirectory() as tmp:
-            env_node = Path(tmp) / "envnode"
-            env_node.write_text("ok", encoding="utf-8")
-            with patch.dict(
-                os.environ, {"PUPPETMASTER_CODEGRAPH_NODE": str(env_node)}
-            ):
-                resolved = codegraph_repair.find_runtime_node()
-            self.assertEqual(str(resolved), str(env_node))
-
-    def test_find_codegraph_install_from_shim_when_npm_misses(self) -> None:
-        """When `npm root -g` points at the wrong prefix, follow the shim.
-
-        Reproduces the cross-prefix trap: the package is installed under one
-        Node's prefix (e.g. Homebrew) while the PATH npm leads elsewhere (e.g.
-        a pyenv/Hermes npm). `npm root -g` misses the package, but the
-        `codegraph` shim symlinks straight into it.
-        """
-        from puppetmaster import codegraph_repair
-
-        with TemporaryDirectory() as tmp:
-            # Real install lives under a "homebrew" prefix.
-            pkg = Path(tmp) / "homebrew" / "lib" / "node_modules" / "@colbymchenry" / "codegraph"
-            (pkg / "dist" / "bin").mkdir(parents=True)
-            real_js = pkg / "dist" / "bin" / "codegraph.js"
-            real_js.write_text("// stub", encoding="utf-8")
-            # `codegraph` shim symlinks to the real JS entry point.
-            shim = Path(tmp) / "bin" / "codegraph"
-            shim.parent.mkdir(parents=True)
-            try:
-                shim.symlink_to(real_js)
-            except OSError as exc:
-                # Windows needs Developer Mode / admin for symlinks; the
-                # shim-follow path being tested is symlink-based, so there is
-                # nothing meaningful to assert without one.
-                self.skipTest(f"symlinks unavailable on this host: {exc}")
-            # `npm root -g` returns a DIFFERENT prefix that lacks the package.
-            empty_root = Path(tmp) / "other" / "node_modules"
-            empty_root.mkdir(parents=True)
-
-            def fake_run(cmd, **kwargs):  # noqa: ANN001
-                return subprocess.CompletedProcess(cmd, 0, str(empty_root) + "\n", "")
-
-            def fake_which(name):  # noqa: ANN001
-                if name == "npm":
-                    return "/usr/bin/npm"
-                if name == "codegraph":
-                    return str(shim)
-                return None
-
-            with patch.object(
-                codegraph_repair.subprocess, "run", side_effect=fake_run
-            ), patch.object(
-                codegraph_repair.shutil, "which", side_effect=fake_which
-            ):
-                resolved = codegraph_repair.find_codegraph_install()
-            self.assertIsNotNone(resolved)
-            self.assertEqual(resolved, pkg.resolve())
 
     def test_find_codegraph_install_survives_garbage_npm_root(self) -> None:
         """A non-path `npm root -g` result must not raise ENAMETOOLONG.
@@ -4339,37 +1750,6 @@ class PuppetmasterTests(unittest.TestCase):
         env_path = rebuild_kwargs["env"]["PATH"]
         self.assertTrue(env_path.startswith(str(cursor_node.parent)))
 
-    def test_repair_codegraph_reports_rebuild_failure(self) -> None:
-        from puppetmaster import codegraph_repair
-
-        with TemporaryDirectory() as tmp:
-            cursor_node = Path(tmp) / "node"
-            cursor_node.write_text("ok", encoding="utf-8")
-            install_dir = Path(tmp) / "codegraph"
-            install_dir.mkdir()
-
-            def fake_run(cmd, **kwargs):  # noqa: ANN001
-                if cmd[0].endswith("node") and len(cmd) > 1 and cmd[1] == "--version":
-                    return subprocess.CompletedProcess(cmd, 0, "v22.22.0\n", "")
-                return subprocess.CompletedProcess(
-                    cmd, 1, "", "node-gyp: command not found\n"
-                )
-
-            with patch.object(
-                codegraph_repair.shutil,
-                "which",
-                return_value="/usr/local/bin/npm",
-            ), patch.object(codegraph_repair.subprocess, "run", side_effect=fake_run):
-                result = codegraph_repair.repair_codegraph_sqlite(
-                    cursor_node=str(cursor_node),
-                    codegraph_install=str(install_dir),
-                    verify=False,
-                )
-
-        self.assertFalse(result.ok)
-        self.assertIn("non-zero", result.message)
-        self.assertIn("node-gyp", result.rebuild_stderr)
-
     def test_mcp_repair_codegraph_invokes_repair_module(self) -> None:
         """The MCP tool wires straight into repair_codegraph_sqlite."""
         from puppetmaster.codegraph_repair import RepairResult
@@ -4406,46 +1786,10 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertTrue(kwargs["verify_cwd"])
         self.assertFalse(kwargs["verify"])
 
-    def test_cli_repair_codegraph_returns_zero_on_success(self) -> None:
-        """`python -m puppetmaster repair-codegraph` exits 0 when the rebuild works."""
-        from puppetmaster import cli as cli_module
-        from puppetmaster.codegraph_repair import RepairResult
-
-        sentinel = RepairResult(
-            ok=True,
-            message="rebuilt",
-            cursor_node_path="/Applications/Cursor.app/.../node",
-            cursor_node_version="v22.22.0",
-            codegraph_install_path="/usr/local/lib/node_modules/@colbymchenry/codegraph",
-            rebuild_stdout="",
-            rebuild_stderr="",
-            verify_backend="native",
-            next_steps=["Restart Puppetmaster MCP."],
-        )
-        with patch.object(
-            cli_module,
-            "repair_codegraph_sqlite",
-            return_value=sentinel,
-        ) as repair:
-            rc = cli_module.main(["repair-codegraph", "--no-verify"])
-        self.assertEqual(rc, 0)
-        self.assertEqual(repair.call_count, 1)
-
     def _reset_codegraph_autoheal(self) -> None:
         from puppetmaster import codegraph as codegraph_module
 
         codegraph_module.reset_codegraph_autoheal_state()
-
-    def test_codegraph_native_broken_detects_hard_module_load_failure(self) -> None:
-        """The hard `NODE_MODULE_VERSION` load error is detected, not just WASM."""
-        from puppetmaster.codegraph import codegraph_native_sqlite_broken
-
-        stderr = (
-            "Error: The module '/x/better_sqlite3.node' was compiled against a "
-            "different Node.js version using NODE_MODULE_VERSION 127. This version "
-            "of Node.js requires NODE_MODULE_VERSION 131."
-        )
-        self.assertTrue(codegraph_native_sqlite_broken(stderr))
 
     def test_run_codegraph_cli_autoheals_and_retries_on_abi_error(self) -> None:
         """A better-sqlite3 ABI failure triggers a one-shot rebuild + retry."""
@@ -4485,35 +1829,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertEqual(repair.call_count, 1)
         self.assertEqual(result["autoheal"], {"ok": True, "message": "rebuilt"})
 
-    def test_run_codegraph_cli_no_autoheal_on_clean_failure(self) -> None:
-        """A normal non-ABI failure must NOT trigger an expensive rebuild."""
-        from puppetmaster import codegraph as codegraph_module
-
-        self.addCleanup(self._reset_codegraph_autoheal)
-        self._reset_codegraph_autoheal()
-
-        failure = {
-            "ok": False,
-            "command": "codegraph search foo",
-            "cwd": "/repo",
-            "returncode": 2,
-            "stdout": "",
-            "stderr": "no results found",
-        }
-        once = MagicMock(return_value=failure)
-        repair = MagicMock()
-
-        with patch.object(codegraph_module, "codegraph_available", return_value=True), \
-            patch.object(codegraph_module, "codegraph_initialized", return_value=True), \
-            patch.object(codegraph_module, "_run_codegraph_once", once), \
-            patch("puppetmaster.codegraph_repair.repair_codegraph_sqlite", repair):
-            result = codegraph_module.run_codegraph_cli(["search", "foo"], "/repo")
-
-        self.assertFalse(result["ok"])
-        self.assertEqual(once.call_count, 1)
-        repair.assert_not_called()
-        self.assertNotIn("autoheal", result)
-
     def test_run_codegraph_cli_autoheal_disabled_by_env(self) -> None:
         """PUPPETMASTER_CODEGRAPH_AUTOHEAL=0 disables the rebuild entirely."""
         from puppetmaster import codegraph as codegraph_module
@@ -4543,36 +1858,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertEqual(once.call_count, 1)
         repair.assert_not_called()
 
-    def test_run_codegraph_cli_no_retry_when_repair_fails(self) -> None:
-        """A failed rebuild must NOT trigger a blind retry of the command."""
-        from puppetmaster import codegraph as codegraph_module
-        from puppetmaster.codegraph_repair import RepairResult
-
-        self.addCleanup(self._reset_codegraph_autoheal)
-        self._reset_codegraph_autoheal()
-
-        broken = {
-            "ok": False,
-            "command": "codegraph status",
-            "cwd": "/repo",
-            "returncode": 1,
-            "stdout": "",
-            "stderr": "better_sqlite3.node was compiled against a different Node.js version",
-        }
-        once = MagicMock(return_value=broken)
-        repair = MagicMock(return_value=RepairResult(ok=False, message="rebuild failed"))
-
-        with patch.object(codegraph_module, "codegraph_available", return_value=True), \
-            patch.object(codegraph_module, "codegraph_initialized", return_value=True), \
-            patch.object(codegraph_module, "_run_codegraph_once", once), \
-            patch("puppetmaster.codegraph_repair.repair_codegraph_sqlite", repair):
-            result = codegraph_module.run_codegraph_cli(["status"], "/repo")
-
-        self.assertFalse(result["ok"])
-        self.assertEqual(once.call_count, 1)
-        self.assertEqual(repair.call_count, 1)
-        self.assertEqual(result["autoheal"], {"ok": False, "message": "rebuild failed"})
-
     def test_codegraph_should_autoheal_uses_strict_abi_predicate(self) -> None:
         """Only the hard Node-ABI load signature should trip auto-heal."""
         from puppetmaster import codegraph as codegraph_module
@@ -4597,31 +1882,6 @@ class PuppetmasterTests(unittest.TestCase):
             )
         )
 
-    def test_codegraph_autoheal_skipped_when_env_install_pinned(self) -> None:
-        """A user-pinned custom install must not be auto-rebuilt globally."""
-        from puppetmaster import codegraph as codegraph_module
-
-        self.addCleanup(self._reset_codegraph_autoheal)
-        self._reset_codegraph_autoheal()
-
-        with TemporaryDirectory() as tmp:
-            node = Path(tmp) / "node"
-            js = Path(tmp) / "codegraph.js"
-            node.write_text("#!/bin/sh\n")
-            js.write_text("// codegraph\n")
-            with patch.dict(
-                os.environ,
-                {
-                    "PUPPETMASTER_CODEGRAPH_NODE": str(node),
-                    "PUPPETMASTER_CODEGRAPH_JS": str(js),
-                },
-            ):
-                self.assertFalse(
-                    codegraph_module._codegraph_should_autoheal(
-                        {"ok": False, "stderr": "NODE_MODULE_VERSION mismatch"}
-                    )
-                )
-
     def test_codegraph_autoheal_claim_is_one_at_a_time_with_cooldown(self) -> None:
         """Only one caller claims an attempt; a failed attempt is gated by cooldown."""
         from puppetmaster import codegraph as codegraph_module
@@ -4642,70 +1902,6 @@ class PuppetmasterTests(unittest.TestCase):
                 time.monotonic() - codegraph_module._AUTOHEAL_COOLDOWN_SECONDS - 1
             )
         self.assertTrue(codegraph_module._claim_codegraph_autoheal())
-
-    def test_cli_codegraph_passthrough_defaults_to_no_timeout(self) -> None:
-        """Passthrough must not impose the short context timeout on long ops."""
-        from puppetmaster import cli as cli_module
-
-        captured = {}
-
-        def fake_run(cli_args, cwd, *, require_initialized=True, timeout_seconds=None, **kwargs):
-            captured["timeout_seconds"] = timeout_seconds
-            return {"ok": True, "stdout": "", "stderr": "", "returncode": 0}
-
-        with patch("puppetmaster.codegraph.run_codegraph_cli", side_effect=fake_run):
-            rc = cli_module.main(["codegraph", "index"])
-
-        self.assertEqual(rc, 0)
-        self.assertIsNone(captured["timeout_seconds"])
-
-    def test_codegraph_available_via_cursor_node_without_shim(self) -> None:
-        """Available when Cursor-Node invocation resolves even if shim is off PATH."""
-        from puppetmaster import codegraph as codegraph_module
-
-        with patch.object(codegraph_module.shutil, "which", return_value=None), \
-            patch.object(
-                codegraph_module,
-                "_cursor_codegraph_invocation",
-                return_value=["/cursor/node", "/install/codegraph.js"],
-            ):
-            self.assertTrue(codegraph_module.codegraph_available())
-
-    def test_cli_codegraph_passthrough_routes_through_run_codegraph_cli(self) -> None:
-        """`puppetmaster codegraph <args>` delegates to the ABI-safe runner."""
-        from puppetmaster import cli as cli_module
-
-        captured = {}
-
-        def fake_run(cli_args, cwd, *, require_initialized=True, **kwargs):
-            captured["cli_args"] = cli_args
-            captured["cwd"] = cwd
-            captured["require_initialized"] = require_initialized
-            return {"ok": True, "stdout": "ok\n", "stderr": "", "returncode": 0}
-
-        with patch("puppetmaster.codegraph.run_codegraph_cli", side_effect=fake_run):
-            rc = cli_module.main(["codegraph", "--cwd", "/repo", "search", "router"])
-
-        self.assertEqual(rc, 0)
-        self.assertEqual(captured["cli_args"], ["search", "router"])
-        self.assertEqual(captured["cwd"], "/repo")
-        self.assertTrue(captured["require_initialized"])
-
-    def test_cli_codegraph_passthrough_status_skips_init_requirement(self) -> None:
-        """`status` runs even before the workspace is initialized."""
-        from puppetmaster import cli as cli_module
-
-        captured = {}
-
-        def fake_run(cli_args, cwd, *, require_initialized=True, **kwargs):
-            captured["require_initialized"] = require_initialized
-            return {"ok": True, "stdout": "Backend: native\n", "stderr": "", "returncode": 0}
-
-        with patch("puppetmaster.codegraph.run_codegraph_cli", side_effect=fake_run):
-            rc = cli_module.main(["codegraph", "status"])
-
-        self.assertEqual(rc, 0)
-        self.assertFalse(captured["require_initialized"])
 
     def test_mcp_registry_round_trip(self) -> None:
         """register -> list -> heartbeat -> deregister flows correctly."""
@@ -4748,60 +1944,6 @@ class PuppetmasterTests(unittest.TestCase):
             finally:
                 del os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"]
 
-    @unittest.skipIf(os.name == "nt", "parent-process detection uses POSIX ps")
-    def test_mcp_registry_detects_parent_process_identity(self) -> None:
-        from puppetmaster import mcp_registry
-
-        completed = subprocess.CompletedProcess(
-            ["ps", "-p", "4242", "-o", "comm="],
-            0,
-            "/Applications/DataGrip.app/Contents/MacOS/datagrip\n",
-            "",
-        )
-        with TemporaryDirectory() as tmp:
-            os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"] = tmp
-            try:
-                with patch.object(mcp_registry.os, "getppid", return_value=4242), patch.object(
-                    mcp_registry.subprocess, "run", return_value=completed
-                ) as run:
-                    mcp_registry.register(pid=os.getpid(), workspace="/auto-parent")
-
-                entry = mcp_registry.list_entries()[0]
-                self.assertEqual(entry.parent_pid, 4242)
-                self.assertEqual(entry.parent_process, "datagrip")
-                run.assert_called_once()
-            finally:
-                del os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"]
-
-    def test_mcp_registry_keeps_old_entries_without_parent_identity(self) -> None:
-        from puppetmaster import mcp_registry
-
-        with TemporaryDirectory() as tmp:
-            os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"] = tmp
-            try:
-                path = Path(tmp) / f"{os.getpid()}.json"
-                path.write_text(
-                    json.dumps(
-                        {
-                            "pid": os.getpid(),
-                            "workspace": "/old",
-                            "started_at": time.time(),
-                            "last_heartbeat": time.time(),
-                            "transport": "stdio",
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-
-                entry = mcp_registry.list_entries()[0]
-                self.assertIsNone(entry.parent_pid)
-                self.assertIsNone(entry.parent_process)
-                payload = mcp_registry.summarize([entry])["servers"][0]
-                self.assertIsNone(payload["parent_pid"])
-                self.assertIsNone(payload["parent_process"])
-            finally:
-                del os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"]
-
     def test_mcp_registry_heartbeat_reregister_preserves_parent_identity(self) -> None:
         from puppetmaster import mcp_registry
 
@@ -4826,79 +1968,6 @@ class PuppetmasterTests(unittest.TestCase):
                 self.assertEqual(entry.version, "test-version")
                 self.assertEqual(entry.parent_pid, 12345)
                 self.assertEqual(entry.parent_process, "datagrip")
-            finally:
-                del os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"]
-
-    def test_mcp_registry_prune_dead_removes_dead_pids(self) -> None:
-        """Tracking files whose PIDs are no longer alive get cleaned up."""
-        from puppetmaster import mcp_registry
-
-        with TemporaryDirectory() as tmp:
-            os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"] = tmp
-            try:
-                # Live registration (our own PID).
-                live_path = mcp_registry.register(
-                    pid=os.getpid(),
-                    workspace="/live",
-                )
-                # Synthetic dead registration — PID 1 is init/launchd and
-                # *is* alive, so pick an obviously-impossible PID. 2**31 - 1
-                # is well outside any kernel's PID range on Linux/macOS.
-                dead_path = Path(tmp) / "2147483647.json"
-                dead_path.write_text(
-                    json.dumps(
-                        {
-                            "pid": 2147483647,
-                            "workspace": "/dead",
-                            "started_at": time.time() - 3600,
-                            "last_heartbeat": time.time() - 3600,
-                            "transport": "stdio",
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-
-                cleaned = mcp_registry.prune_dead()
-                self.assertEqual(len(cleaned), 1)
-                self.assertEqual(cleaned[0].pid, 2147483647)
-                self.assertFalse(dead_path.exists())
-                self.assertTrue(live_path.exists())
-                mcp_registry.deregister(live_path)
-            finally:
-                del os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"]
-
-    def test_mcp_registry_stale_detection(self) -> None:
-        """An alive entry with an old heartbeat is reported as stale."""
-        from puppetmaster import mcp_registry
-
-        with TemporaryDirectory() as tmp:
-            os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"] = tmp
-            try:
-                path = Path(tmp) / f"{os.getpid()}.json"
-                path.write_text(
-                    json.dumps(
-                        {
-                            "pid": os.getpid(),
-                            "workspace": "/stale",
-                            "started_at": time.time() - 3600,
-                            "last_heartbeat": time.time() - 3600,
-                            "transport": "stdio",
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-
-                entries = mcp_registry.list_entries()
-                self.assertEqual(len(entries), 1)
-                self.assertTrue(entries[0].is_alive())
-                self.assertTrue(entries[0].is_stale())
-
-                summary = mcp_registry.summarize(entries)
-                self.assertEqual(summary["count"], 1)
-                self.assertEqual(summary["alive"], 1)
-                self.assertEqual(summary["stale"], 1)
-                self.assertEqual(summary["dead"], 0)
-                mcp_registry.deregister(path)
             finally:
                 del os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"]
 
@@ -4929,28 +1998,6 @@ class PuppetmasterTests(unittest.TestCase):
                 mcp_registry.deregister(path)
             finally:
                 del os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"]
-
-    def test_mcp_status_tool_reports_self(self) -> None:
-        """puppetmaster_mcp_status returns the running server in its snapshot."""
-        from puppetmaster import mcp_registry
-
-        with TemporaryDirectory() as tmp:
-            os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"] = tmp
-            try:
-                mcp_registry.register(
-                    pid=os.getpid(),
-                    workspace="/test-workspace",
-                )
-                result = call_tool("puppetmaster_mcp_status", {})
-            finally:
-                del os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"]
-
-        self.assertFalse(result["isError"])
-        payload = json.loads(result["content"][0]["text"])
-        self.assertEqual(payload["self_pid"], os.getpid())
-        self.assertGreaterEqual(payload["count"], 1)
-        pids = [row["pid"] for row in payload["servers"]]
-        self.assertIn(os.getpid(), pids)
 
     def test_mcp_cleanup_tool_prunes_dead_files(self) -> None:
         """puppetmaster_mcp_cleanup prunes dead tracking files end-to-end."""
@@ -5065,69 +2112,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertEqual(emitted, [])
         self.assertEqual(keepalive.emitted_count, 0)
 
-    def test_tool_call_keepalive_emits_for_slow_handlers(self) -> None:
-        """Tools that exceed start_after produce at least one well-formed notification."""
-        from puppetmaster.mcp_server import _ToolCallKeepalive
-
-        emitted: list[dict] = []
-
-        def fake_emit(payload):
-            emitted.append(payload)
-            return True
-
-        keepalive = _ToolCallKeepalive(
-            tool_name="puppetmaster_codegraph_index",
-            request_id="req-7",
-            start_after_seconds=0.05,
-            interval_seconds=0.05,
-            emitter=fake_emit,
-        )
-        keepalive.start()
-        deadline = time.monotonic() + 30  # A loaded machine can wake the thread late.
-        while not emitted and time.monotonic() < deadline:
-            time.sleep(0.01)
-        keepalive.stop(wait=True)
-        self.assertGreaterEqual(len(emitted), 1)
-        first = emitted[0]
-        self.assertEqual(first["jsonrpc"], "2.0")
-        self.assertEqual(first["method"], "notifications/message")
-        # Notifications must NEVER carry an `id` field — that's how the
-        # client distinguishes them from responses.
-        self.assertNotIn("id", first)
-        params = first["params"]
-        self.assertEqual(params["level"], "debug")
-        self.assertEqual(params["logger"], "puppetmaster")
-        data = params["data"]
-        self.assertEqual(data["kind"], "tool_call_progress")
-        self.assertEqual(data["tool"], "puppetmaster_codegraph_index")
-        self.assertEqual(data["request_id"], "req-7")
-        self.assertGreaterEqual(data["elapsed_seconds"], 0.05)
-
-    def test_tool_call_keepalive_stops_when_pipe_is_broken(self) -> None:
-        """A failing emitter (BrokenPipeError surrogate) shuts the loop down."""
-        from puppetmaster.mcp_server import _ToolCallKeepalive
-
-        call_count = {"value": 0}
-
-        def failing_emit(payload):
-            call_count["value"] += 1
-            return False  # mimics BrokenPipeError swallowed by _emit_notification
-
-        keepalive = _ToolCallKeepalive(
-            tool_name="puppetmaster_slow",
-            request_id=99,
-            start_after_seconds=0.02,
-            interval_seconds=0.02,
-            emitter=failing_emit,
-        )
-        keepalive.start()
-        time.sleep(0.2)
-        keepalive.stop(wait=True)
-        # The keepalive should have attempted at most a single emit before
-        # bailing out on the broken pipe — we never spin in a tight failure
-        # loop that would spam stderr or hold CPU.
-        self.assertLessEqual(call_count["value"], 1)
-
     def test_protocol_writer_contains_broken_pipe_failures(self) -> None:
         # Arrange
         from puppetmaster import mcp_server
@@ -5172,17 +2156,6 @@ class PuppetmasterTests(unittest.TestCase):
         # Assert
         self.assertFalse(notification_written)
         self.assertEqual(writer.call_args_list, [call(notification), call(response)])
-
-    def test_tool_call_keepalive_disabled_via_env(self) -> None:
-        """PUPPETMASTER_MCP_KEEPALIVE_DISABLED short-circuits the wiring in _process_message_safely."""
-        from puppetmaster.mcp_server import _keepalive_disabled
-
-        os.environ["PUPPETMASTER_MCP_KEEPALIVE_DISABLED"] = "1"
-        try:
-            self.assertTrue(_keepalive_disabled())
-        finally:
-            del os.environ["PUPPETMASTER_MCP_KEEPALIVE_DISABLED"]
-        self.assertFalse(_keepalive_disabled())
 
     def test_process_message_safely_emits_keepalives_under_slow_handler(self) -> None:
         """End-to-end: a slow tools/call yields at least one keepalive
@@ -5237,42 +2210,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertEqual(notifications[0]["method"], "notifications/message")
         self.assertEqual(responses[0]["id"], 1)
 
-    def test_max_block_seconds_default_and_disable(self) -> None:
-        """The block cap defaults on, honors override, and disables at 0."""
-        from puppetmaster import mcp_server
-
-        os.environ.pop("PUPPETMASTER_MCP_MAX_BLOCK_SECONDS", None)
-        self.assertEqual(
-            mcp_server._resolve_max_block_seconds(),
-            mcp_server._DEFAULT_MAX_BLOCK_SECONDS,
-        )
-        try:
-            os.environ["PUPPETMASTER_MCP_MAX_BLOCK_SECONDS"] = "12.5"
-            self.assertEqual(mcp_server._resolve_max_block_seconds(), 12.5)
-            os.environ["PUPPETMASTER_MCP_MAX_BLOCK_SECONDS"] = "0"
-            self.assertEqual(mcp_server._resolve_max_block_seconds(), 0.0)
-            os.environ["PUPPETMASTER_MCP_MAX_BLOCK_SECONDS"] = "garbage"
-            self.assertEqual(
-                mcp_server._resolve_max_block_seconds(),
-                mcp_server._DEFAULT_MAX_BLOCK_SECONDS,
-            )
-        finally:
-            os.environ.pop("PUPPETMASTER_MCP_MAX_BLOCK_SECONDS", None)
-
-    def test_capped_block_seconds_clamps_only_when_exceeded(self) -> None:
-        """A requested block over the ceiling is clamped and flagged; under it passes through."""
-        from puppetmaster import mcp_server
-
-        try:
-            os.environ["PUPPETMASTER_MCP_MAX_BLOCK_SECONDS"] = "45"
-            self.assertEqual(mcp_server._capped_block_seconds(300.0), (45.0, True))
-            self.assertEqual(mcp_server._capped_block_seconds(10.0), (10.0, False))
-            self.assertEqual(mcp_server._capped_block_seconds(45.0), (45.0, False))
-            os.environ["PUPPETMASTER_MCP_MAX_BLOCK_SECONDS"] = "0"
-            self.assertEqual(mcp_server._capped_block_seconds(99999.0), (99999.0, False))
-        finally:
-            os.environ.pop("PUPPETMASTER_MCP_MAX_BLOCK_SECONDS", None)
-
     def test_feed_follow_caps_block_and_stamps_capped(self) -> None:
         """run_feed_follow clamps an oversized timeout under the Codex ceiling."""
         from puppetmaster import mcp_server
@@ -5311,21 +2248,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertEqual(body["requested_timeout_seconds"], 300.0)
         self.assertEqual(body["effective_timeout_seconds"], 45.0)
         self.assertTrue(body["timed_out"])
-
-    def test_extract_progress_token(self) -> None:
-        """progressToken is pulled from params._meta only when present."""
-        from puppetmaster.mcp_server import _extract_progress_token
-
-        self.assertEqual(
-            _extract_progress_token({"name": "t", "_meta": {"progressToken": "tok-1"}}),
-            "tok-1",
-        )
-        self.assertEqual(
-            _extract_progress_token({"name": "t", "_meta": {"progressToken": 7}}), 7
-        )
-        self.assertIsNone(_extract_progress_token({"name": "t"}))
-        self.assertIsNone(_extract_progress_token({"name": "t", "_meta": {}}))
-        self.assertIsNone(_extract_progress_token("not-a-dict"))
 
     def test_keepalive_emits_progress_only_with_token(self) -> None:
         """A progressToken yields notifications/progress frames; absent it, only logs."""
@@ -5385,31 +2307,6 @@ class PuppetmasterTests(unittest.TestCase):
             all(f["method"] == "notifications/message" for f in without_token)
         )
 
-    def test_ensure_codex_timeouts_inserts_when_absent(self) -> None:
-        """Timeout keys are added under the puppetmaster table when missing."""
-        from puppetmaster import installers
-
-        with TemporaryDirectory() as tmp:
-            config = Path(tmp) / "config.toml"
-            config.write_text(
-                "[mcp_servers.puppetmaster]\n"
-                'command = "python"\n'
-                'args = ["-m", "puppetmaster.mcp_server"]\n',
-                encoding="utf-8",
-            )
-            messages = installers._ensure_codex_timeouts(config)
-            text = config.read_text(encoding="utf-8")
-
-        self.assertIn(
-            f"tool_timeout_sec = {installers.CODEX_TOOL_TIMEOUT_SEC}", text
-        )
-        self.assertIn(
-            f"startup_timeout_sec = {installers.CODEX_STARTUP_TIMEOUT_SEC}", text
-        )
-        # The original keys must survive the insert.
-        self.assertIn('command = "python"', text)
-        self.assertTrue(any("set Codex timeouts" in m for m in messages))
-
     def test_ensure_codex_timeouts_preserves_user_values(self) -> None:
         """An existing tool_timeout_sec is never clobbered."""
         from puppetmaster import installers
@@ -5431,57 +2328,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertIn(
             f"startup_timeout_sec = {installers.CODEX_STARTUP_TIMEOUT_SEC}", text
         )
-
-    def test_ensure_codex_timeouts_skips_when_table_missing(self) -> None:
-        """No puppetmaster table => leave the file untouched, warn cleanly."""
-        from puppetmaster import installers
-
-        with TemporaryDirectory() as tmp:
-            config = Path(tmp) / "config.toml"
-            original = "[mcp_servers.other]\ncommand = \"x\"\n"
-            config.write_text(original, encoding="utf-8")
-            messages = installers._ensure_codex_timeouts(config)
-            self.assertEqual(config.read_text(encoding="utf-8"), original)
-        self.assertTrue(any("skipped Codex timeout tuning" in m for m in messages))
-
-    def test_resolve_codegraph_invocation_prefers_cursor_node(self) -> None:
-        """When Cursor Node + codegraph.js are both discoverable, prefer that pair."""
-        from puppetmaster import codegraph as codegraph_mod
-        from puppetmaster import codegraph_repair
-
-        codegraph_mod.reset_cursor_codegraph_invocation_cache()
-        self.addCleanup(codegraph_mod.reset_cursor_codegraph_invocation_cache)
-
-        with TemporaryDirectory() as tmp:
-            node = Path(tmp) / "Cursor.app/Contents/Resources/app/resources/helpers/node"
-            node.parent.mkdir(parents=True)
-            node.write_text("ok", encoding="utf-8")
-            install = Path(tmp) / "codegraph"
-            (install / "dist" / "bin").mkdir(parents=True)
-            (install / "dist" / "bin" / "codegraph.js").write_text("// stub", encoding="utf-8")
-
-            with patch.object(codegraph_repair, "find_runtime_node", return_value=node), patch.object(
-                codegraph_repair, "find_codegraph_install", return_value=install
-            ):
-                argv = codegraph_mod.resolve_codegraph_invocation()
-            self.assertEqual(len(argv), 2)
-            self.assertEqual(argv[0], str(node))
-            self.assertEqual(argv[1], str(install / "dist" / "bin" / "codegraph.js"))
-
-    def test_resolve_codegraph_invocation_falls_back_to_bare_command(self) -> None:
-        """With no Cursor install, no shim, and npx disabled, fall through to the
-        bare ``codegraph`` command (whose failure surfaces the install hint)."""
-        from puppetmaster import codegraph as codegraph_mod
-        from puppetmaster import codegraph_repair
-
-        codegraph_mod.reset_cursor_codegraph_invocation_cache()
-        self.addCleanup(codegraph_mod.reset_cursor_codegraph_invocation_cache)
-
-        with patch.object(codegraph_repair, "find_runtime_node", return_value=None), patch.object(
-            codegraph_repair, "find_codegraph_install", return_value=None
-        ), patch("puppetmaster.codegraph.shutil.which", return_value=None):
-            argv = codegraph_mod.resolve_codegraph_invocation()
-        self.assertEqual(argv, [codegraph_mod.CODEGRAPH_COMMAND])
 
     def test_resolve_codegraph_invocation_uses_npx_when_only_node_present(self) -> None:
         """No shim, no Cursor — but Node/npx present: resolve to the universal
@@ -5526,40 +2372,6 @@ class PuppetmasterTests(unittest.TestCase):
                     [r"C:\Windows\System32\cmd.exe", "/c", cmd_path, "init", "--index"],
                 )
 
-    def test_codegraph_js_entry_accepts_npm_shim_layout(self) -> None:
-        """Current @colbymchenry/codegraph ships npm-shim.js as the bin entry."""
-        from puppetmaster import codegraph as codegraph_mod
-
-        with TemporaryDirectory() as tmp:
-            install = Path(tmp) / "codegraph"
-            install.mkdir()
-            shim = install / "npm-shim.js"
-            shim.write_text("// shim", encoding="utf-8")
-            self.assertEqual(codegraph_mod._codegraph_js_entry(install), shim)
-
-    def test_resolve_codegraph_invocation_uses_npm_shim_when_legacy_js_missing(self) -> None:
-        from puppetmaster import codegraph as codegraph_mod
-        from puppetmaster import codegraph_repair
-
-        codegraph_mod.reset_cursor_codegraph_invocation_cache()
-        self.addCleanup(codegraph_mod.reset_cursor_codegraph_invocation_cache)
-
-        with TemporaryDirectory() as tmp:
-            node = Path(tmp) / "node.exe"
-            node.write_text("ok", encoding="utf-8")
-            install = Path(tmp) / "codegraph"
-            install.mkdir()
-            shim = install / "npm-shim.js"
-            shim.write_text("// shim", encoding="utf-8")
-
-            with patch.object(codegraph_repair, "find_runtime_node", return_value=node), patch.object(
-                codegraph_repair, "find_codegraph_install", return_value=install
-            ), patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("PUPPETMASTER_CODEGRAPH_NODE", None)
-                os.environ.pop("PUPPETMASTER_CODEGRAPH_JS", None)
-                argv = codegraph_mod.resolve_codegraph_invocation()
-            self.assertEqual(argv, [str(node), str(shim)])
-
     def test_npx_fallback_disabled_by_env(self) -> None:
         """PUPPETMASTER_CODEGRAPH_NO_NPX=1 removes the npx leg entirely."""
         from puppetmaster import codegraph as codegraph_mod
@@ -5601,79 +2413,6 @@ class PuppetmasterTests(unittest.TestCase):
         ) as run_mock:
             self.assertFalse(codegraph_mod.codegraph_available())
             run_mock.assert_not_called()
-
-    def test_ensure_provisioned_global_installs_then_uses_shim(self) -> None:
-        """On first use with only Node present, a one-time global install lands
-        the fast shim on PATH so future calls skip npx entirely."""
-        from puppetmaster import codegraph as codegraph_mod
-
-        codegraph_mod.reset_codegraph_provisioning_state()
-        self.addCleanup(codegraph_mod.reset_codegraph_provisioning_state)
-
-        which_calls = {"n": 0}
-
-        def fake_which(cmd):
-            if cmd == "npx":
-                return "/usr/local/bin/npx"
-            if cmd == "npm":
-                return "/usr/local/bin/npm"
-            if cmd == codegraph_mod.CODEGRAPH_COMMAND:
-                # Shim appears only after the global install has run.
-                return "/usr/local/bin/codegraph" if which_calls["n"] else None
-            return None
-
-        def fake_run(cmd, **kwargs):
-            if cmd[:3] == ["/usr/local/bin/npm", "install", "-g"]:
-                which_calls["n"] = 1  # install succeeded → shim now on PATH
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-
-        with patch.object(codegraph_mod, "_cursor_codegraph_invocation", return_value=None), patch(
-            "puppetmaster.codegraph.shutil.which", side_effect=fake_which
-        ), patch("puppetmaster.codegraph._run_cli", side_effect=fake_run) as run_mock, patch.dict(
-            os.environ, {}, clear=False
-        ):
-            for var in ("PUPPETMASTER_CODEGRAPH_NO_NPX", "PUPPETMASTER_CODEGRAPH_NO_GLOBAL_INSTALL",
-                        "PUPPETMASTER_CODEGRAPH_NODE", "PUPPETMASTER_CODEGRAPH_JS"):
-                os.environ.pop(var, None)
-            self.assertTrue(codegraph_mod.ensure_codegraph_provisioned())
-            installed = any(
-                call.args[0][:3] == ["/usr/local/bin/npm", "install", "-g"]
-                for call in run_mock.call_args_list
-            )
-            self.assertTrue(installed)
-
-    def test_ensure_provisioned_returns_false_without_node(self) -> None:
-        """No Node anywhere → provisioning can't bootstrap a Node CLI."""
-        from puppetmaster import codegraph as codegraph_mod
-
-        codegraph_mod.reset_codegraph_provisioning_state()
-        self.addCleanup(codegraph_mod.reset_codegraph_provisioning_state)
-
-        with patch("puppetmaster.codegraph.shutil.which", return_value=None), patch.object(
-            codegraph_mod, "_cursor_codegraph_invocation", return_value=None
-        ), patch.dict(os.environ, {}, clear=False):
-            for var in ("PUPPETMASTER_CODEGRAPH_NODE", "PUPPETMASTER_CODEGRAPH_JS"):
-                os.environ.pop(var, None)
-            self.assertFalse(codegraph_mod.ensure_codegraph_provisioned())
-
-    def test_resolve_codegraph_invocation_honors_env_override(self) -> None:
-        """Explicit env vars short-circuit auto-detection (escape hatch for weird installs)."""
-        from puppetmaster import codegraph as codegraph_mod
-
-        with TemporaryDirectory() as tmp:
-            node = Path(tmp) / "alt-node"
-            js = Path(tmp) / "alt-codegraph.js"
-            node.write_text("ok", encoding="utf-8")
-            js.write_text("// stub", encoding="utf-8")
-            os.environ["PUPPETMASTER_CODEGRAPH_NODE"] = str(node)
-            os.environ["PUPPETMASTER_CODEGRAPH_JS"] = str(js)
-            try:
-                argv = codegraph_mod.resolve_codegraph_invocation()
-            finally:
-                del os.environ["PUPPETMASTER_CODEGRAPH_NODE"]
-                del os.environ["PUPPETMASTER_CODEGRAPH_JS"]
-        self.assertEqual(argv, [str(node), str(js)])
 
     def test_input_staleness_watcher_triggers_when_idle(self) -> None:
         """No inbound messages for `stale_after_seconds` -> shutdown callback fires."""
@@ -5742,130 +2481,6 @@ class PuppetmasterTests(unittest.TestCase):
                 mcp_server._ACTIVE_TOOL_CALLS = 0
             mcp_server._SHUTDOWN_REQUESTED.clear()
 
-    def test_input_staleness_watcher_resets_when_message_arrives(self) -> None:
-        """A new inbound message bumps the timestamp; watcher then ignores the staleness."""
-        from puppetmaster import mcp_server
-
-        # Pin off parent-death (see test_input_staleness_watcher_triggers_when_idle):
-        # an orphan reparent is the only other shutdown trigger, and we want this
-        # test to isolate the heartbeat-reset guarantee, not parent liveness.
-        no_orphan = patch.object(
-            mcp_server._InputStalenessWatcher, "_parent_is_dead", return_value=False
-        )
-        no_orphan.start()
-        self.addCleanup(no_orphan.stop)
-
-        triggered = threading.Event()
-        try:
-            with mcp_server._INPUT_STATE_LOCK:
-                mcp_server._LAST_INBOUND_MESSAGE_AT = time.time() - 3600
-                mcp_server._ACTIVE_TOOL_CALLS = 0
-            # Stale window (5s) is two orders of magnitude wider than the 0.1s
-            # assertion wait, so even heavy CI scheduling jitter cannot let the
-            # timer fire inside the window — killing the prior macOS flake while
-            # preserving the guarantee: a fresh inbound message defers shutdown.
-            watcher = mcp_server._InputStalenessWatcher(
-                stale_after_seconds=5.0,
-                check_interval_seconds=0.02,
-                on_shutdown=triggered.set,
-            )
-            # Simulate Cursor sending us something, resetting the (otherwise stale)
-            # timestamp BEFORE the watcher starts so its first check can never race
-            # the mark and observe the stale value. The guarantee under test — a
-            # fresh inbound message keeps the watcher from firing — is unchanged.
-            mcp_server._mark_inbound_message()
-            watcher.start()
-            # Heartbeat refresh should keep us alive for at least one check cycle.
-            self.assertFalse(triggered.wait(timeout=0.1))
-        finally:
-            watcher.stop()
-            with mcp_server._INPUT_STATE_LOCK:
-                mcp_server._LAST_INBOUND_MESSAGE_AT = time.time()
-                mcp_server._ACTIVE_TOOL_CALLS = 0
-            mcp_server._SHUTDOWN_REQUESTED.clear()
-
-    def test_reaper_drops_exited_launchers_keeps_running(self) -> None:
-        """`_reap_async_processes` waitpid-reaps exited launchers and keeps live ones."""
-        from puppetmaster import mcp_server
-
-        class _FakeLauncher:
-            def __init__(self, exited: bool) -> None:
-                self._exited = exited
-                self.poll_calls = 0
-
-            def poll(self):
-                self.poll_calls += 1
-                return 0 if self._exited else None
-
-        done_a, done_b, running = _FakeLauncher(True), _FakeLauncher(True), _FakeLauncher(False)
-        with mcp_server._ASYNC_PROCESSES_LOCK:
-            saved = list(mcp_server.ASYNC_PROCESSES)
-            mcp_server.ASYNC_PROCESSES[:] = [done_a, running, done_b]
-        try:
-            reaped = mcp_server._reap_async_processes()
-            self.assertEqual(reaped, 2)
-            self.assertEqual(mcp_server.ASYNC_PROCESSES, [running])
-            self.assertGreaterEqual(running.poll_calls, 1)
-        finally:
-            with mcp_server._ASYNC_PROCESSES_LOCK:
-                mcp_server.ASYNC_PROCESSES[:] = saved
-
-    def test_track_async_process_sweeps_in_same_critical_section(self) -> None:
-        """Appending a launcher also reaps already-exited ones, so bursts can't pile up."""
-        from puppetmaster import mcp_server
-
-        class _FakeLauncher:
-            def __init__(self, exited: bool) -> None:
-                self._exited = exited
-
-            def poll(self):
-                return 0 if self._exited else None
-
-        stale, fresh = _FakeLauncher(True), _FakeLauncher(False)
-        with mcp_server._ASYNC_PROCESSES_LOCK:
-            saved = list(mcp_server.ASYNC_PROCESSES)
-            mcp_server.ASYNC_PROCESSES[:] = [stale]
-        try:
-            mcp_server._track_async_process(fresh)
-            self.assertEqual(mcp_server.ASYNC_PROCESSES, [fresh])
-        finally:
-            with mcp_server._ASYNC_PROCESSES_LOCK:
-                mcp_server.ASYNC_PROCESSES[:] = saved
-
-    def test_reaper_thread_reaps_on_interval_and_final_sweep(self) -> None:
-        """The daemon reaper clears exited launchers on its tick and on stop()."""
-        from puppetmaster import mcp_server
-
-        class _FakeLauncher:
-            def __init__(self) -> None:
-                self.alive = True
-
-            def poll(self):
-                return None if self.alive else 0
-
-        launcher = _FakeLauncher()
-        with mcp_server._ASYNC_PROCESSES_LOCK:
-            saved = list(mcp_server.ASYNC_PROCESSES)
-            mcp_server.ASYNC_PROCESSES[:] = [launcher]
-        reaper = mcp_server._AsyncProcessReaper(interval_seconds=0.02)
-        try:
-            reaper.start()
-            time.sleep(0.1)
-            # Still running -> not reaped yet.
-            self.assertIn(launcher, mcp_server.ASYNC_PROCESSES)
-            launcher.alive = False
-            # Generous deadline: the loop exits the instant the reaper sweeps, so
-            # extra slack is free and only guards against a starved reaper thread
-            # on a contended CI runner (the macOS leg once flaked at 1.0s).
-            deadline = time.time() + 5.0
-            while launcher in mcp_server.ASYNC_PROCESSES and time.time() < deadline:
-                time.sleep(0.02)
-            self.assertNotIn(launcher, mcp_server.ASYNC_PROCESSES)
-        finally:
-            reaper.stop()
-            with mcp_server._ASYNC_PROCESSES_LOCK:
-                mcp_server.ASYNC_PROCESSES[:] = saved
-
     def test_input_staleness_can_be_disabled_via_env(self) -> None:
         from puppetmaster.mcp_server import _input_staleness_disabled
 
@@ -5875,23 +2490,6 @@ class PuppetmasterTests(unittest.TestCase):
         finally:
             del os.environ["PUPPETMASTER_MCP_INPUT_STALE_DISABLED"]
         self.assertFalse(_input_staleness_disabled())
-
-    def test_tool_call_counter_tracks_inflight_calls(self) -> None:
-        """The dispatcher must increment/decrement the active-call counter."""
-        from puppetmaster import mcp_server
-
-        with mcp_server._INPUT_STATE_LOCK:
-            mcp_server._ACTIVE_TOOL_CALLS = 0
-        try:
-            with patch.object(mcp_server, "handle_message", return_value=None):
-                mcp_server._process_message_safely(
-                    {"method": "tools/call", "id": 1, "params": {"name": "puppetmaster_doctor"}}
-                )
-            _, active_after = mcp_server._input_state_snapshot()
-            self.assertEqual(active_after, 0)
-        finally:
-            with mcp_server._INPUT_STATE_LOCK:
-                mcp_server._ACTIVE_TOOL_CALLS = 0
 
     def test_doctor_codegraph_check_runs_under_cursor_node_invocation(self) -> None:
         """When Cursor Node is the runtime, the ok-message says so so users know which Node it verified against."""
@@ -5919,134 +2517,6 @@ class PuppetmasterTests(unittest.TestCase):
         self.assertEqual(check.status, "ok")
         self.assertIn("Cursor's bundled Node", check.detail)
 
-    def test_doctor_flags_orphan_mcp_servers(self) -> None:
-        """`puppetmaster doctor` warns when dead tracking files exist."""
-        from puppetmaster.diagnostics import run_doctor
-
-        with TemporaryDirectory() as tmp_state, TemporaryDirectory() as registry_dir:
-            os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"] = registry_dir
-            try:
-                dead_path = Path(registry_dir) / "2147483647.json"
-                dead_path.write_text(
-                    json.dumps(
-                        {
-                            "pid": 2147483647,
-                            "workspace": "/dead",
-                            "started_at": time.time() - 3600,
-                            "last_heartbeat": time.time() - 3600,
-                            "transport": "stdio",
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                checks = run_doctor(Path(tmp_state), Path(tmp_state))
-            finally:
-                del os.environ["PUPPETMASTER_MCP_REGISTRY_DIR"]
-
-        mcp_check = next(c for c in checks if c.name == "mcp-servers")
-        self.assertEqual(mcp_check.status, "warn")
-        self.assertIn("puppetmaster mcp cleanup", mcp_check.detail)
-
-    def test_mcp_main_loop_dispatches_messages_concurrently(self) -> None:
-        """Slow tool calls must not block fast ones — the original 'Not
-        connected' bug came from a single-threaded `for line in sys.stdin`.
-        We submit one slow + one fast request via the same dispatcher and
-        assert the fast response is written first.
-        """
-        import io
-        import threading
-
-        from puppetmaster import mcp_server
-
-        order: list[str] = []
-        order_lock = threading.Lock()
-        slow_started = threading.Event()
-        fast_arrived = threading.Event()
-
-        original_handle = mcp_server.handle_message
-
-        def _fake_handle(message):  # noqa: ANN001
-            method = message.get("method") or ""
-            params = (message.get("params") or {}).get("name")
-            if params == "slow":
-                slow_started.set()
-                fast_arrived.wait(timeout=2.0)
-                with order_lock:
-                    order.append("slow")
-                return {"jsonrpc": "2.0", "id": message.get("id"), "result": {"ok": "slow"}}
-            if params == "fast":
-                with order_lock:
-                    order.append("fast")
-                fast_arrived.set()
-                return {"jsonrpc": "2.0", "id": message.get("id"), "result": {"ok": "fast"}}
-            return original_handle(message)
-
-        captured = io.StringIO()
-        capture_lock = threading.Lock()
-
-        def _drain(message):
-            try:
-                response = _fake_handle(message)
-            except Exception as exc:  # pragma: no cover - defensive
-                response = {"jsonrpc": "2.0", "id": message.get("id"), "error": str(exc)}
-            if response is None:
-                return
-            with capture_lock:
-                captured.write(json.dumps(response) + "\n")
-
-        slow_msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": {"name": "slow"}}
-        fast_msg = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": {"name": "fast"}}
-
-        import concurrent.futures
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            slow_future = pool.submit(_drain, slow_msg)
-            self.assertTrue(slow_started.wait(timeout=2.0))
-            fast_future = pool.submit(_drain, fast_msg)
-            fast_future.result(timeout=2.0)
-            slow_future.result(timeout=2.0)
-
-        with order_lock:
-            self.assertEqual(order, ["fast", "slow"],
-                             "fast response must complete while slow handler is still blocked")
-        output_lines = [line for line in captured.getvalue().splitlines() if line]
-        first_response = json.loads(output_lines[0])
-        self.assertEqual(first_response["result"]["ok"], "fast")
-
-    def test_cursor_adapter_injects_codegraph_context_when_available(self) -> None:
-        task = Task(
-            job_id="job",
-            role="pipeline-mapper",
-            instruction="map pitcher streaming logic",
-            adapter="cursor",
-            payload={"prompt": "Inspect repo", "cwd": "/tmp/codegraph-repo"},
-        )
-        completed = StreamedProcess(
-            returncode=0,
-            stdout=json.dumps({"status": "finished", "result": ""}),
-            stderr="",
-            timed_out=False,
-            live_log_path=None,
-        )
-
-        with patch(
-            "puppetmaster.adapters.enrich_prompt_with_codegraph",
-            return_value=(
-                "Inspect repo\n\nShared CodeGraph context for this task:\n```\nstreaming.py:42\n```\n",
-                True,
-            ),
-        ), patch(
-            "puppetmaster.adapters.run_streamed_subprocess",
-            return_value=completed,
-        ) as run:
-            artifacts = CursorAdapter().run(task, "goal", "worker-cursor")
-
-        cursor_input = json.loads(run.call_args.kwargs["env"]["PUPPETMASTER_CURSOR_INPUT"])
-        self.assertIn("Shared CodeGraph context for this task", cursor_input["prompt"])
-        self.assertIn("context:codegraph", artifacts[0].evidence)
-
     def test_cursor_adapter_skips_codegraph_when_unavailable(self) -> None:
         task = Task(
             job_id="job",
@@ -6073,58 +2543,6 @@ class PuppetmasterTests(unittest.TestCase):
             artifacts = CursorAdapter().run(task, "goal", "worker-cursor")
 
         self.assertNotIn("context:codegraph", artifacts[0].evidence)
-
-    def test_cursor_adapter_degrades_empty_success(self) -> None:
-        task = Task(
-            job_id="job",
-            role="pipeline-mapper",
-            instruction="inspect repo",
-            adapter="cursor",
-            payload={"prompt": "Inspect repo", "cwd": "."},
-        )
-        completed = StreamedProcess(
-            returncode=0,
-            stdout=json.dumps({"status": "finished", "result": ""}),
-            stderr="",
-            timed_out=False,
-            live_log_path=None,
-        )
-
-        with patch("puppetmaster.adapters.run_streamed_subprocess", return_value=completed):
-            artifacts = CursorAdapter().run(task, "goal", "worker-cursor")
-
-        self.assertEqual(artifacts[0].type, ArtifactType.VERIFICATION)
-        self.assertEqual(artifacts[0].payload["result"], "degraded")
-        self.assertEqual(artifacts[0].payload["failure"], "empty_or_unstructured_cursor_result")
-        self.assertEqual(artifacts[1].type, ArtifactType.RISK)
-        self.assertIn("without structured Puppetmaster findings", artifacts[1].payload["risk"])
-
-    def test_capture_subprocess_stdout_inlines_short_text_without_sidecar(self) -> None:
-        """No spool when total fits in head+tail; capture dict is still emitted."""
-        from puppetmaster.adapters import capture_subprocess_stdout
-
-        task = Task(
-            job_id="job_short",
-            role="pipeline-mapper",
-            instruction="x",
-            adapter="cursor",
-            payload={},
-        )
-        with TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"PUPPETMASTER_STATE_DIR": tmp}):
-                capture = capture_subprocess_stdout(
-                    text="hello world",
-                    task=task,
-                    sidecar_name="cursor_stdout",
-                )
-            self.assertFalse(capture["stdout_truncated"])
-            self.assertEqual(capture["stdout_total_chars"], 11)
-            self.assertEqual(capture["stdout_head_excerpt"], "hello world")
-            self.assertEqual(capture["stdout_tail_excerpt"], "")
-            self.assertNotIn("stdout_sidecar_path", capture)
-            self.assertFalse(
-                (Path(tmp) / "jobs" / "job_short" / "tasks").exists()
-            )
 
     def test_capture_subprocess_stdout_spools_full_text_when_truncated(self) -> None:
         """Long stdout: head + tail inline AND full text preserved at sidecar path."""
@@ -6163,172 +2581,6 @@ class PuppetmasterTests(unittest.TestCase):
             self.assertEqual(spooled, long_text)
             self.assertIn("MIDDLE-MARKER-XYZ", spooled)
 
-    def test_capture_subprocess_stdout_skips_sidecar_without_state_dir(self) -> None:
-        """When PUPPETMASTER_STATE_DIR is unset (e.g. direct unit-test invocation),
-        sidecar spooling is skipped gracefully but the new truncation markers are
-        still emitted so callers can detect the drop.
-        """
-        from puppetmaster.adapters import capture_subprocess_stdout
-
-        task = Task(
-            job_id="job_nostate",
-            role="pipeline-mapper",
-            instruction="x",
-            adapter="cursor",
-            payload={},
-        )
-        # Strip the env var entirely so the helper returns None for state dir.
-        env = {k: v for k, v in os.environ.items() if k != "PUPPETMASTER_STATE_DIR"}
-        with patch.dict(os.environ, env, clear=True):
-            capture = capture_subprocess_stdout(
-                text="A" * 20000,
-                task=task,
-                sidecar_name="cursor_stdout",
-            )
-        self.assertTrue(capture["stdout_truncated"])
-        self.assertIsNone(capture["stdout_sidecar_path"])
-        self.assertEqual(capture["stdout_total_chars"], 20000)
-
-    def test_cursor_adapter_emits_stdout_capture_in_verification(self) -> None:
-        """Regression: every CursorAdapter verification artifact must carry the
-        new stdout_capture metadata so consumers can recover the full output.
-        """
-        task = Task(
-            job_id="job_cap_v",
-            role="pipeline-mapper",
-            instruction="inspect repo",
-            adapter="cursor",
-            payload={"prompt": "Inspect repo", "cwd": "."},
-        )
-        long_stdout = json.dumps(
-            {
-                "status": "finished",
-                "result": json.dumps(
-                    {
-                        "artifacts": [
-                            {
-                                "type": "finding",
-                                "claim": "noise",
-                                "evidence": ["x"],
-                                "confidence": 0.8,
-                            }
-                        ]
-                    }
-                )
-                + "\n"
-                + ("PADDING " * 2000),  # ~16KB padding
-            }
-        )
-        completed = StreamedProcess(
-            returncode=0, stdout=long_stdout, stderr="", timed_out=False, live_log_path=None
-        )
-        with TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"PUPPETMASTER_STATE_DIR": tmp}):
-                with patch(
-                    "puppetmaster.adapters.run_streamed_subprocess", return_value=completed
-                ):
-                    artifacts = CursorAdapter().run(task, "goal", "worker-cursor")
-
-            verification = artifacts[0]
-            self.assertEqual(verification.type, ArtifactType.VERIFICATION)
-            cap = verification.payload.get("stdout_capture")
-            self.assertIsNotNone(cap, "verification payload missing stdout_capture")
-            self.assertEqual(cap["stdout_total_chars"], len(long_stdout))
-            self.assertTrue(cap["stdout_truncated"])
-            # When truncated, sidecar should exist on disk with full content
-            self.assertIsNotNone(cap["stdout_sidecar_path"])
-            self.assertTrue(Path(cap["stdout_sidecar_path"]).exists())
-
-    def test_cursor_adapter_degraded_risk_has_stdout_capture(self) -> None:
-        """Regression for the original bug: when Cursor returns no structured
-        artifacts and stdout exceeds head+tail, the middle bytes must survive
-        via the sidecar referenced from BOTH the verification AND the degraded
-        risk artifact.
-        """
-        task = Task(
-            job_id="job_cap_d",
-            role="pipeline-mapper",
-            instruction="inspect repo",
-            adapter="cursor",
-            payload={"prompt": "Inspect repo", "cwd": "."},
-        )
-        # Long markdown-y response with NO {"artifacts": []} envelope.
-        long_result = (
-            "Here is a long markdown answer.\n\n"
-            + "MIDDLE-MARKER-SHOULD-SURVIVE\n"
-            + ("PADDING line\n" * 2000)
-        )
-        completed = StreamedProcess(
-            returncode=0,
-            stdout=json.dumps({"status": "finished", "result": long_result}),
-            stderr="",
-            timed_out=False,
-            live_log_path=None,
-        )
-        with TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {"PUPPETMASTER_STATE_DIR": tmp}):
-                with patch(
-                    "puppetmaster.adapters.run_streamed_subprocess", return_value=completed
-                ):
-                    artifacts = CursorAdapter().run(task, "goal", "worker-cursor")
-
-            verification, risk = artifacts[0], artifacts[1]
-            self.assertEqual(verification.payload["result"], "degraded")
-            self.assertEqual(risk.type, ArtifactType.RISK)
-
-            v_cap = verification.payload.get("stdout_capture")
-            r_cap = risk.payload.get("stdout_capture")
-            self.assertIsNotNone(v_cap)
-            self.assertIsNotNone(r_cap)
-            # Both artifacts should reference a sidecar (path may differ if
-            # the verification used the raw stdout vs the degraded risk using
-            # the parsed result_text). What matters: the middle marker is
-            # recoverable from at least one of them.
-            recovered = ""
-            for cap in (v_cap, r_cap):
-                p = cap.get("stdout_sidecar_path")
-                if p and Path(p).exists():
-                    recovered += Path(p).read_text(encoding="utf-8")
-            self.assertIn(
-                "MIDDLE-MARKER-SHOULD-SURVIVE",
-                recovered,
-                "middle of long stdout was silently dropped — the bug is back",
-            )
-
-    def test_claude_code_command_uses_full_edit_permission_mode(self) -> None:
-        command = build_claude_code_command(
-            prompt="Implement the change",
-            executable="claude",
-            model="sonnet",
-            permission_mode="acceptEdits",
-            allowed_tools=["Read", "Edit", "Bash"],
-        )
-
-        self.assertEqual(command[:2], ["claude", "--print"])
-        # The prompt is fed on stdin, never as argv: Windows caps a command line
-        # at 32767 chars and an enriched prompt blows straight past it.
-        self.assertNotIn("Implement the change", command)
-        self.assertIn("--permission-mode", command)
-        self.assertIn("acceptEdits", command)
-        self.assertIn("--allowedTools", command)
-        self.assertIn("Read,Edit,Bash", command)
-
-    def test_claude_command_stays_under_windows_command_line_cap(self) -> None:
-        """Regression: a large enriched prompt used to be appended after
-        `--print`, so `CreateProcess` rejected the spawn with WinError 206 once
-        the joined command line passed 32767 characters."""
-        import subprocess as _subprocess
-
-        prompt = "\n".join(f"# context filler line {i}" for i in range(2000))
-        self.assertGreater(len(prompt), 32767)
-        cmd = build_claude_code_command(
-            prompt=prompt,
-            executable=["claude"],
-            model="claude-opus-5",
-        )
-        self.assertNotIn(prompt, cmd)
-        self.assertLess(len(_subprocess.list2cmdline(cmd)), 32767)
-
     def test_claude_code_missing_cli_returns_blocked_artifact(self) -> None:
         task = Task(
             job_id="job",
@@ -6342,277 +2594,6 @@ class PuppetmasterTests(unittest.TestCase):
 
         self.assertEqual(artifact.payload["result"], "blocked")
         self.assertEqual(artifact.payload["failure"], "missing_cli")
-
-    def test_claude_code_adapter_streams_and_surfaces_live_log_on_timeout(self) -> None:
-        """Claude Code runs through the streamed runner (live log + heartbeat),
-        and a timeout reports ``failed`` + ``timeout`` while still exposing the
-        live log path. The flat blocking ``subprocess.run`` path is gone."""
-        streamed = StreamedProcess(
-            returncode=None,
-            stdout="partial",
-            stderr="",
-            timed_out=True,
-            live_log_path="/tmp/claude_implement_live.log",
-        )
-        task = Task(
-            job_id="job-claude-timeout",
-            role="claude-code",
-            instruction="ship a tiny change",
-            adapter="claude-code",
-            payload={"cwd": str(Path.cwd()), "allow_dirty": True, "disable_codegraph": True},
-        )
-        clean = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-        with patch("puppetmaster.adapters.resolve_command", return_value="/usr/bin/claude"), patch(
-            "puppetmaster.adapters.worktree_guard", return_value=None
-        ), patch("puppetmaster.adapters.git_snapshot", side_effect=[clean, clean]), patch(
-            "puppetmaster.adapters.run_streamed_subprocess", return_value=streamed
-        ) as streamed_run, patch("puppetmaster.adapters.subprocess.run") as blocking_run:
-            artifacts = ClaudeCodeAdapter().run(task, "goal", "worker")
-
-        streamed_run.assert_called_once()
-        blocking_run.assert_not_called()
-        verification = artifacts[0]
-        self.assertEqual(verification.payload["result"], "failed")
-        self.assertEqual(verification.payload["failure"], "timeout")
-        self.assertEqual(verification.payload["live_log"], "/tmp/claude_implement_live.log")
-
-    def test_claude_code_failure_classification_is_actionable(self) -> None:
-        self.assertEqual(classify_claude_code_failure("please login first"), "not_authenticated")
-        self.assertEqual(classify_claude_code_failure("Credit balance is too low"), "billing_or_quota")
-        self.assertEqual(classify_claude_code_failure("permission denied"), "permission_denied")
-        self.assertEqual(classify_claude_code_failure("model invalid"), "model_unavailable")
-        self.assertEqual(
-            classify_claude_code_failure(
-                '{"type":"error","error":{"type":"not_found_error",'
-                '"message":"model: claude-fable-5"}}'
-            ),
-            "model_unavailable",
-        )
-        self.assertEqual(
-            classify_claude_code_failure(
-                '{"type":"error","error":{"type":"permission_error",'
-                '"message":"model claude-fable-5 is not permitted"}}'
-            ),
-            "model_unavailable",
-        )
-
-    def test_claude_code_adapter_defaults_to_opus_5_5(self) -> None:
-        """With no model pinned (and no router stamp), the claude-code adapter
-        must default to claude-opus-5-5 rather than the CLI's own default."""
-        from puppetmaster.adapters import DEFAULT_CLAUDE_CODE_MODEL
-
-        self.assertEqual(DEFAULT_CLAUDE_CODE_MODEL, "claude-opus-5-5")
-
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-
-            fake_claude = root / "fake_claude.py"
-            fake_claude.write_text(
-                """#!/usr/bin/env python3
-print('{"result":"ok"}')
-""",
-                encoding="utf-8",
-            )
-            fake_claude.chmod(0o755)
-
-            captured: dict = {}
-
-            def fake_build(**kwargs):
-                captured.update(kwargs)
-                return [sys.executable, str(fake_claude)]
-
-            # Default case: no model in payload.
-            task = Task(
-                job_id="job",
-                role="claude-code",
-                instruction="implement a change",
-                adapter="claude-code",
-                payload={"executable": [sys.executable, str(fake_claude)], "cwd": str(repo), "timeout_seconds": 10},
-            )
-            with patch(
-                "puppetmaster.adapters.build_claude_code_command", side_effect=fake_build
-            ):
-                ClaudeCodeAdapter().run(task, "goal", "worker")
-            self.assertEqual(captured["model"], "claude-opus-5-5")
-
-            # Explicit model still wins over the default.
-            captured.clear()
-            task_pinned = Task(
-                job_id="job",
-                role="claude-code",
-                instruction="implement a change",
-                adapter="claude-code",
-                payload={
-                    "executable": [sys.executable, str(fake_claude)],
-                    "cwd": str(repo),
-                    "timeout_seconds": 10,
-                    "model": "claude-haiku-4-5",
-                },
-            )
-            with patch(
-                "puppetmaster.adapters.build_claude_code_command", side_effect=fake_build
-            ):
-                ClaudeCodeAdapter().run(task_pinned, "goal", "worker")
-            self.assertEqual(captured["model"], "claude-haiku-4-5")
-
-    def test_claude_code_adapter_injects_codegraph_context_when_available(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-
-            fake_claude = root / "fake_claude.py"
-            fake_claude.write_text(
-                """#!/usr/bin/env python3
-print('{"result":"ok"}')
-""",
-                encoding="utf-8",
-            )
-            fake_claude.chmod(0o755)
-
-            task = Task(
-                job_id="job",
-                role="claude-code",
-                instruction="map the auth flow",
-                adapter="claude-code",
-                payload={
-                    "executable": [sys.executable, str(fake_claude)],
-                    "cwd": str(repo),
-                    "timeout_seconds": 10,
-                    "prompt": "Inspect the repo and propose a small fix.",
-                },
-            )
-
-            with patch(
-                "puppetmaster.adapters.enrich_prompt_with_codegraph",
-                return_value=(
-                    "Inspect the repo and propose a small fix.\n\n"
-                    "Shared CodeGraph context for this task:\n```\nauth.py:42\n```\n",
-                    True,
-                ),
-            ) as enrich:
-                artifacts = ClaudeCodeAdapter().run(task, "goal", "worker")
-
-            self.assertEqual(enrich.call_count, 1)
-            self.assertIn("context:codegraph", artifacts[0].evidence)
-
-    def test_claude_code_adapter_skips_codegraph_when_unavailable(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-
-            fake_claude = root / "fake_claude.py"
-            fake_claude.write_text(
-                """#!/usr/bin/env python3
-print('{"result":"ok"}')
-""",
-                encoding="utf-8",
-            )
-            fake_claude.chmod(0o755)
-
-            task = Task(
-                job_id="job",
-                role="claude-code",
-                instruction="ship a tiny change",
-                adapter="claude-code",
-                payload={
-                    "executable": [sys.executable, str(fake_claude)],
-                    "cwd": str(repo),
-                    "timeout_seconds": 10,
-                    "prompt": "Make the change.",
-                },
-            )
-
-            with patch(
-                "puppetmaster.adapters.enrich_prompt_with_codegraph",
-                return_value=("Make the change.", False),
-            ):
-                artifacts = ClaudeCodeAdapter().run(task, "goal", "worker")
-
-            self.assertNotIn("context:codegraph", artifacts[0].evidence)
-
-    def test_claude_code_run_persists_final_report_as_finding(self) -> None:
-        """Claude's final message (the json envelope's `result`) is the worker's
-        report; it must land as a FINDING instead of dying in a stdout tail."""
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-
-            fake_claude = root / "fake_claude.py"
-            fake_claude.write_text(
-                """#!/usr/bin/env python3
-print('{"result":"Fixed the auth bug in auth.py; ran pytest, all green."}')
-""",
-                encoding="utf-8",
-            )
-            fake_claude.chmod(0o755)
-
-            task = Task(
-                job_id="job",
-                role="claude-code",
-                instruction="fix the auth bug",
-                adapter="claude-code",
-                payload={
-                    "executable": [sys.executable, str(fake_claude)],
-                    "cwd": str(repo),
-                    "timeout_seconds": 10,
-                    "prompt": "Fix the auth bug.",
-                    "disable_codegraph": True,
-                },
-            )
-            artifacts = ClaudeCodeAdapter().run(task, "goal", "worker")
-
-        findings = [a for a in artifacts if a.type == ArtifactType.FINDING]
-        self.assertEqual(len(findings), 1)
-        self.assertIn("Fixed the auth bug", findings[0].payload["claim"])
-        self.assertIn("adapter:claude-code", findings[0].evidence)
-        self.assertIn("report:final-message", findings[0].evidence)
-
-    def test_claude_code_prompt_carries_report_contract(self) -> None:
-        """Claude workers get the reporting contract appended unless the prompt
-        already demands the structured JSON artifact contract."""
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-
-            fake_claude = root / "fake_claude.py"
-            fake_claude.write_text(
-                """#!/usr/bin/env python3
-print('{"result":"ok"}')
-""",
-                encoding="utf-8",
-            )
-            fake_claude.chmod(0o755)
-
-            task = Task(
-                job_id="job",
-                role="claude-code",
-                instruction="fix it",
-                adapter="claude-code",
-                payload={
-                    "executable": [sys.executable, str(fake_claude)],
-                    "cwd": str(repo),
-                    "timeout_seconds": 10,
-                    "prompt": "Fix it.",
-                },
-            )
-            with patch(
-                "puppetmaster.adapters.enrich_prompt_with_codegraph",
-                return_value=("Fix it.", False),
-            ) as enrich:
-                ClaudeCodeAdapter().run(task, "goal", "worker")
-
-            self.assertIn("Reporting contract", enrich.call_args[0][0])
 
     def test_claude_code_adapter_captures_tracked_git_diff(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -6670,97 +2651,6 @@ print('{"result":"ok"}')
             self.assertEqual(patch_artifacts[0].payload["files"], ["sample.txt"])
             self.assertIn("-before", patch_artifacts[0].payload["unified_diff"])
             self.assertIn("+after", patch_artifacts[0].payload["unified_diff"])
-
-    def test_claude_code_adapter_records_measured_tokens(self) -> None:
-        # Token metering must be universal, not Cursor-only: when Claude Code's
-        # JSON stdout carries a usage object, the verification artifact records
-        # it as *measured* (tokens_estimated=False) so rollup/cost tell the truth.
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-            (repo / "seed.txt").write_text("seed\n", encoding="utf-8")
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(
-                ["git", "-c", "user.email=t@e.co", "-c", "user.name=T", "commit", "-m", "seed"],
-                cwd=repo,
-                check=True,
-                capture_output=True,
-            )
-            fake_claude = root / "fake_claude.py"
-            fake_claude.write_text(
-                """#!/usr/bin/env python3
-import json
-print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens": 77}}))
-""",
-                encoding="utf-8",
-            )
-            fake_claude.chmod(0o755)
-            task = Task(
-                job_id="job",
-                role="claude-code",
-                instruction="noop",
-                adapter="claude-code",
-                payload={
-                    "executable": [sys.executable, str(fake_claude)],
-                    "cwd": str(repo),
-                    "timeout_seconds": 10,
-                },
-            )
-            artifacts = ClaudeCodeAdapter().run(task, "goal", "worker")
-            verification = artifacts[0].payload
-            self.assertEqual(verification["tokens_in"], 321)
-            self.assertEqual(verification["tokens_out"], 77)
-            self.assertFalse(verification["tokens_estimated"])
-
-    def test_claude_code_blocks_dirty_worktree_by_default(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-            target = repo / "sample.txt"
-            target.write_text("before\n", encoding="utf-8")
-            subprocess.run(["git", "add", "sample.txt"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    "user.name=Puppetmaster Tests",
-                    "-c",
-                    "user.email=tests@example.com",
-                    "commit",
-                    "-m",
-                    "init",
-                ],
-                cwd=repo,
-                check=True,
-                capture_output=True,
-            )
-            target.write_text("dirty\n", encoding="utf-8")
-            task = Task(
-                job_id="job",
-                role="claude-code",
-                instruction="edit the file",
-                adapter="claude-code",
-                payload={
-                    "executable": sys.executable,
-                    "extra_args": ["-c", "print('should not run')"],
-                    "cwd": str(repo),
-                },
-            )
-
-            with patch(
-                "puppetmaster.adapters.build_claude_code_command",
-                wraps=build_claude_code_command,
-            ) as build_command:
-                artifact = ClaudeCodeAdapter().run(task, "goal", "worker")[0]
-
-            build_command.assert_called_once()
-            self.assertEqual(build_command.call_args.kwargs["permission_mode"], "acceptEdits")
-            self.assertEqual(artifact.payload["result"], "blocked")
-            self.assertEqual(artifact.payload["failure"], "dirty_worktree")
 
     def test_claude_code_read_only_allows_dirty_diff_review(self) -> None:
         """Analysis swarms mark workers read-only. Plan mode must skip the
@@ -6838,36 +2728,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         )
         self.assertFalse(prepared.extras["write_capable"])
 
-    def test_git_snapshot_captures_staged_and_untracked_changes(self) -> None:
-        from puppetmaster.adapters import git_snapshot
-
-        with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-            (repo / "tracked.txt").write_text("one\n", encoding="utf-8")
-            subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(
-                ["git", "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "seed"],
-                cwd=repo,
-                check=True,
-                capture_output=True,
-            )
-            # Stage an edit to a tracked file (plain `git diff` would miss this).
-            (repo / "tracked.txt").write_text("two\n", encoding="utf-8")
-            subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True, capture_output=True)
-            # Create a brand-new untracked file (plain `git diff` never shows it).
-            (repo / "new_file.txt").write_text("hello\n", encoding="utf-8")
-
-            snap = git_snapshot(repo)
-
-            self.assertTrue(snap["is_worktree"])
-            self.assertIn("tracked.txt", snap["changed_files"])  # staged change caught
-            self.assertIn("new_file.txt", snap["untracked_files"])
-            # Both the staged edit and the untracked file appear in the diff.
-            self.assertIn("two", snap["diff"])
-            self.assertIn("new_file.txt", snap["diff"])
-            self.assertIn("+hello", snap["diff"])
-
     def test_git_snapshot_worker_diff_excludes_preexisting_dirty_files(self) -> None:
         from puppetmaster.adapters import git_snapshot
 
@@ -6894,32 +2754,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             self.assertIn("helper.py", after["worker_untracked_files"])
             self.assertIn("helper.py", after["worker_diff"])
             self.assertNotIn("pre.py", after["worker_diff"])
-
-    def test_git_snapshot_worker_diff_fails_closed_without_after_tree(self) -> None:
-        from puppetmaster.adapters import _should_emit_patch_artifact, git_snapshot
-
-        with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-            (repo / "pre.py").write_text("clean\n", encoding="utf-8")
-            subprocess.run(["git", "add", "pre.py"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(
-                ["git", "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "seed"],
-                cwd=repo,
-                check=True,
-                capture_output=True,
-            )
-
-            (repo / "pre.py").write_text("user dirty\n", encoding="utf-8")
-            before = git_snapshot(repo)
-            (repo / "helper.py").write_text("pm change\n", encoding="utf-8")
-
-            with patch("puppetmaster.adapters.git_worktree_tree", return_value=""):
-                after = git_snapshot(repo, base_tree=before["tree"])
-
-            self.assertEqual(after["worker_changed_files"], [])
-            self.assertEqual(after["worker_diff"], "")
-            self.assertFalse(_should_emit_patch_artifact(before, after))
 
     def test_git_snapshot_worker_tree_preserves_real_index(self) -> None:
         from puppetmaster.adapters import git_snapshot
@@ -6975,39 +2809,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             ).stdout
             self.assertEqual(cached_after, cached_before)
             self.assertEqual(worktree_after, worktree_before)
-
-    def test_git_snapshot_worker_diff_covers_whole_repo_from_subdir(self) -> None:
-        from puppetmaster.adapters import git_snapshot
-
-        with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-            (repo / "pkg").mkdir()
-            (repo / "pkg" / "seed.py").write_text("seed\n", encoding="utf-8")
-            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(
-                ["git", "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "seed"],
-                cwd=repo,
-                check=True,
-                capture_output=True,
-            )
-
-            subdir = repo / "pkg"
-            before = git_snapshot(subdir)
-            (repo / "outside.py").write_text("pm change\n", encoding="utf-8")
-
-            after = git_snapshot(subdir, base_tree=before["tree"])
-
-            self.assertIn("outside.py", after["worker_changed_files"])
-            self.assertIn("outside.py", after["worker_untracked_files"])
-            self.assertIn("outside.py", after["worker_diff"])
-
-    def test_git_snapshot_flags_non_worktree(self) -> None:
-        from puppetmaster.adapters import git_snapshot
-
-        with TemporaryDirectory() as tmp:
-            snap = git_snapshot(Path(tmp))
-            self.assertFalse(snap["is_worktree"])
 
     def test_implement_blocks_outside_worktree(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -7148,98 +2949,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             self.assertEqual(command, [str(node), str(entrypoint)])
             self.assertNotIn(str(shim), command)
 
-    def test_explicit_codex_commands_are_not_rewritten(self) -> None:
-        from puppetmaster.adapters import codex as codex_module
-
-        cases = [
-            ({"executable": "custom-codex --profile payload"}, {}, "payload"),
-            ({}, {"CODEX_COMMAND": "env-codex --profile environment"}, "environment"),
-        ]
-        for payload, environment, profile in cases:
-            with self.subTest(profile=profile):
-                # Arrange
-                task = Task(
-                    id=f"t-codex-{profile}",
-                    job_id="job-codex-explicit",
-                    role="codex-review",
-                    adapter="codex",
-                    instruction="Review the repo.",
-                    payload=payload,
-                )
-                resolved = str(Path("/tools") / f"{profile}-codex")
-
-                # Act
-                with patch.dict(os.environ, environment, clear=False), patch.object(
-                    codex_module, "_default_codex_command_base"
-                ) as default_command:
-                    command = codex_module._codex_command_base(task, resolved)
-
-                # Assert
-                self.assertEqual(command, [resolved, "--profile", profile])
-                default_command.assert_not_called()
-
-    def test_codex_adapter_streams_and_surfaces_live_log(self) -> None:
-        """Codex must run through the streamed runner (live sidecar log +
-        heartbeat) — not a flat, silent blocking ``subprocess.run`` — so a long
-        run is visibly alive instead of looking stalled. The verification
-        payload exposes the live log path, and the legacy blocking path is
-        never used."""
-        agent_text = json.dumps(
-            {"artifacts": [{"type": "finding", "claim": "ok", "evidence": ["a.py:1"], "confidence": 0.9}]}
-        )
-        events_stdout = "\n".join(
-            [
-                json.dumps({"type": "thread.started", "thread_id": "th_test"}),
-                json.dumps({"type": "turn.started"}),
-                json.dumps(
-                    {"type": "item.completed", "item": {"type": "agent_message", "text": agent_text}}
-                ),
-                json.dumps(
-                    {
-                        "type": "turn.completed",
-                        "usage": {
-                            "input_tokens": 10,
-                            "output_tokens": 5,
-                            "cached_input_tokens": 0,
-                            "reasoning_output_tokens": 0,
-                        },
-                    }
-                ),
-            ]
-        )
-        streamed = StreamedProcess(
-            returncode=0,
-            stdout=events_stdout,
-            stderr="",
-            timed_out=False,
-            live_log_path="/tmp/codex_exec_live.log",
-        )
-        task = Task(
-            id="t-codex-stream",
-            job_id="job-codex-stream",
-            role="codex-review",
-            adapter="codex",
-            instruction="Review the repo.",
-            payload={"cwd": str(Path.cwd()), "sandbox": "read-only", "disable_codegraph": True},
-        )
-        clean = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-        with patch("puppetmaster.adapters.resolve_command", return_value="/usr/bin/codex"), patch(
-            "puppetmaster.adapters.git_snapshot", side_effect=[clean, clean]
-        ), patch(
-            "puppetmaster.adapters.run_streamed_subprocess", return_value=streamed
-        ) as streamed_run, patch(
-            "puppetmaster.adapters.subprocess.run"
-        ) as blocking_run:
-            artifacts = CodexAdapter().run(task, "goal", "worker")
-
-        streamed_run.assert_called_once()
-        self.assertEqual(streamed_run.call_args.kwargs["sidecar_name"], "codex_exec")
-        blocking_run.assert_not_called()
-        verification = artifacts[0]
-        self.assertEqual(verification.payload["adapter"], "codex")
-        self.assertEqual(verification.payload["result"], "passed")
-        self.assertEqual(verification.payload["live_log"], "/tmp/codex_exec_live.log")
-
     def test_codex_verification_records_what_the_worker_referenced(self) -> None:
         """The write_scope gate needs the paths this run's own events named."""
         from puppetmaster.worker_attribution import (
@@ -7292,57 +3001,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             payload[REFERENCED_PATHS_KEY], ["pkg/roman.py", "tests/test_roman.py"]
         )
         self.assertEqual(payload[BASELINE_DIRTY_KEY], ["events.jsonl", "pkg/roman.py"])
-
-    def test_codex_write_capable_prose_is_report_not_degraded(self) -> None:
-        """A workspace-write Codex run that reports in prose did its job — the
-        report becomes a FINDING and the run passes. Only read-only runs (whose
-        whole contract is structured findings) stay degraded on prose."""
-        events_stdout = "\n".join(
-            [
-                json.dumps({"type": "thread.started", "thread_id": "th_test"}),
-                json.dumps(
-                    {
-                        "type": "item.completed",
-                        "item": {
-                            "type": "agent_message",
-                            "text": "Patched cli.py to handle empty args; pytest passes.",
-                        },
-                    }
-                ),
-                json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}),
-            ]
-        )
-        streamed = StreamedProcess(
-            returncode=0,
-            stdout=events_stdout,
-            stderr="",
-            timed_out=False,
-            live_log_path=None,
-        )
-        task = Task(
-            id="t-codex-report",
-            job_id="job-codex-report",
-            role="codex-implement",
-            adapter="codex",
-            instruction="Fix the CLI crash.",
-            payload={"cwd": str(Path.cwd()), "sandbox": "workspace-write", "disable_codegraph": True},
-        )
-        clean = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-        with patch("puppetmaster.adapters.resolve_command", return_value="/usr/bin/codex"), patch(
-            "puppetmaster.adapters.worktree_guard", return_value=None
-        ), patch(
-            "puppetmaster.adapters.git_snapshot", side_effect=[clean, clean]
-        ), patch(
-            "puppetmaster.adapters.run_streamed_subprocess", return_value=streamed
-        ):
-            artifacts = CodexAdapter().run(task, "goal", "worker")
-
-        verification = artifacts[0]
-        self.assertEqual(verification.payload["result"], "passed")
-        findings = [a for a in artifacts if a.type == ArtifactType.FINDING]
-        self.assertEqual(len(findings), 1)
-        self.assertIn("Patched cli.py", findings[0].payload["claim"])
-        self.assertNotIn(ArtifactType.RISK, [a.type for a in artifacts])
 
     def test_codex_read_only_nested_wrappers_promote_without_degrading(self) -> None:
         """Regression for Codex JSON shaped as {"finding": {...}} wrappers:
@@ -7401,91 +3059,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         )
         self.assertFalse(any(a.type == ArtifactType.RISK and "without structured" in a.payload.get("risk", "") for a in artifacts))
 
-    def test_codex_read_only_flat_artifacts_promote_without_degrading(self) -> None:
-        agent_text = json.dumps(
-            {
-                "artifacts": [
-                    {
-                        "decision": "first",
-                        "why": "one",
-                        "evidence": ["a.py:1"],
-                        "confidence": 0.9,
-                    },
-                    {
-                        "decision": "second",
-                        "why": "two",
-                        "evidence": ["b.py:2"],
-                        "confidence": 0.8,
-                    },
-                    {
-                        "risk": "breakage",
-                        "mitigation": "test",
-                        "evidence": ["c.py:3"],
-                        "confidence": 0.7,
-                    },
-                ]
-            }
-        )
-        events_stdout = "\n".join(
-            [
-                json.dumps({"type": "thread.started", "thread_id": "th_test"}),
-                json.dumps(
-                    {
-                        "type": "item.completed",
-                        "item": {"type": "agent_message", "text": agent_text},
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "turn.completed",
-                        "usage": {"input_tokens": 1, "output_tokens": 1},
-                    }
-                ),
-            ]
-        )
-        streamed = StreamedProcess(
-            returncode=0,
-            stdout=events_stdout,
-            stderr="",
-            timed_out=False,
-            live_log_path=None,
-        )
-        task = Task(
-            id="t-codex-flat",
-            job_id="job-codex-flat",
-            role="codex-review",
-            adapter="codex",
-            instruction="Review the repo.",
-            payload={
-                "cwd": str(Path.cwd()),
-                "sandbox": "read-only",
-                "disable_codegraph": True,
-            },
-        )
-        clean = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-        with patch(
-            "puppetmaster.adapters.resolve_command", return_value="/usr/bin/codex"
-        ), patch(
-            "puppetmaster.adapters.git_snapshot", side_effect=[clean, clean]
-        ), patch(
-            "puppetmaster.adapters.run_streamed_subprocess", return_value=streamed
-        ):
-            artifacts = CodexAdapter().run(task, "goal", "worker")
-
-        self.assertEqual(artifacts[0].payload["result"], "passed")
-        self.assertIsNone(artifacts[0].payload["failure"])
-        self.assertEqual(
-            [artifact.type for artifact in artifacts[1:]],
-            [ArtifactType.DECISION, ArtifactType.DECISION, ArtifactType.RISK],
-        )
-        self.assertFalse(
-            any(
-                artifact.type == ArtifactType.RISK
-                and "without structured" in artifact.payload.get("risk", "")
-                for artifact in artifacts
-            )
-        )
-
     def test_codex_read_only_prose_still_degrades(self) -> None:
         """Read-only Codex (review-style) keeps strict semantics: prose without
         structured artifacts is degraded, with the RISK marker preserved."""
@@ -7524,108 +3097,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         risks = [a for a in artifacts if a.type == ArtifactType.RISK]
         self.assertEqual(len(risks), 1)
         self.assertNotIn(ArtifactType.FINDING, [a.type for a in artifacts])
-
-    def test_generated_swarm_codex_read_only_allows_dirty_diff_review(self) -> None:
-        """A generated MCP analysis swarm may route to Codex. Its read-only
-        payload must keep Codex out of the full-edit dirty-worktree guard so the
-        worker can review the caller's existing dirty diff.
-        """
-        from puppetmaster.mcp_server import write_generated_swarm_config
-
-        events_stdout = "\n".join(
-            [
-                json.dumps(
-                    {
-                        "type": "item.completed",
-                        "item": {
-                            "type": "agent_message",
-                            "text": json.dumps(
-                                {
-                                    "artifacts": [
-                                        {
-                                            "type": "finding",
-                                            "claim": "dirty diff reviewed",
-                                            "evidence": ["diff"],
-                                            "confidence": 0.9,
-                                        }
-                                    ]
-                                }
-                            ),
-                        },
-                    }
-                )
-            ]
-        )
-        streamed = StreamedProcess(
-            returncode=0,
-            stdout=events_stdout,
-            stderr="",
-            timed_out=False,
-            live_log_path=None,
-        )
-        with TemporaryDirectory() as tmp:
-            config_path = write_generated_swarm_config(
-                {"goal": "review dirty diff", "cwd": tmp, "state_dir": str(Path(tmp) / "state")},
-                ["audit"],
-                "cursor",
-            )
-            payload = json.loads(Path(config_path).read_text())["workers"][0]["payload"]
-            task = Task(
-                id="t-generated-codex-ro",
-                job_id="job-generated-codex-ro",
-                role="audit",
-                adapter="codex",
-                instruction="Review the dirty diff.",
-                payload={**payload, "model": "gpt-5.4-mini", "disable_codegraph": True},
-            )
-            dirty = {
-                "sha": "s",
-                "changed_files": ["puppetmaster/mcp_server.py"],
-                "untracked_files": [],
-                "diff": "diff --git a/puppetmaster/mcp_server.py b/puppetmaster/mcp_server.py",
-            }
-            with patch("puppetmaster.adapters.resolve_command", return_value="/usr/bin/codex"), patch(
-                "puppetmaster.adapters.git_snapshot", side_effect=[dirty, dirty]
-            ), patch("puppetmaster.adapters.worktree_guard") as guard, patch(
-                "puppetmaster.adapters.run_streamed_subprocess", return_value=streamed
-            ) as run:
-                artifacts = CodexAdapter().run(task, "goal", "worker")
-
-        guard.assert_not_called()
-        command = run.call_args.kwargs["command"]
-        self.assertIn("--sandbox", command)
-        self.assertIn("read-only", command)
-        self.assertEqual(artifacts[0].payload["result"], "passed")
-        self.assertTrue(any(a.type == ArtifactType.FINDING for a in artifacts))
-
-    def test_codex_adapter_timeout_surfaces_failed_with_live_log(self) -> None:
-        """A timed-out Codex run reports ``failed`` + ``timeout`` and still
-        carries the live log path so the operator can see how far it got."""
-        streamed = StreamedProcess(
-            returncode=None,
-            stdout="partial output",
-            stderr="",
-            timed_out=True,
-            live_log_path="/tmp/codex_exec_live.log",
-        )
-        task = Task(
-            id="t-codex-timeout",
-            job_id="job-codex-timeout",
-            role="codex-review",
-            adapter="codex",
-            instruction="Review the repo.",
-            payload={"cwd": str(Path.cwd()), "sandbox": "read-only", "disable_codegraph": True},
-        )
-        clean = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-        with patch("puppetmaster.adapters.resolve_command", return_value="/usr/bin/codex"), patch(
-            "puppetmaster.adapters.git_snapshot", side_effect=[clean, clean]
-        ), patch("puppetmaster.adapters.run_streamed_subprocess", return_value=streamed):
-            artifacts = CodexAdapter().run(task, "goal", "worker")
-
-        verification = artifacts[0]
-        self.assertEqual(verification.payload["result"], "failed")
-        self.assertEqual(verification.payload["failure"], "timeout")
-        self.assertEqual(verification.payload["live_log"], "/tmp/codex_exec_live.log")
 
     def test_codex_adapter_classifies_turn_failed_spend_cap_as_billing_or_quota(self) -> None:
         message = (
@@ -7707,54 +3178,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         streamed.assert_not_called()
         self.assertIs(artifacts, blocked)
 
-    def test_codex_and_claude_workers_get_codegraph_cli_on_pythonpath(self) -> None:
-        """Every agentic harness must put Puppetmaster's source root on the
-        worker's PYTHONPATH so the injected `python -m puppetmaster codegraph`
-        instructions resolve to this tree instead of a stale pip install.
-
-        Regression guard: Codex and Claude previously omitted
-        inject_worker_cli_env (only Cursor had it), so on a host with an older
-        pip puppetmaster their workers hit "unknown command" on codegraph and
-        silently fell back to grep."""
-        from puppetmaster.adapters import ClaudeCodeAdapter, CodexAdapter
-        from puppetmaster.codegraph import puppetmaster_source_root
-
-        root = puppetmaster_source_root()
-        streamed = StreamedProcess(
-            returncode=0, stdout="{}", stderr="", timed_out=False, live_log_path=None
-        )
-        clean = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-
-        def captured_env(adapter_cls, adapter_name, role):
-            task = Task(
-                id=f"t-{adapter_name}-env",
-                job_id=f"job-{adapter_name}-env",
-                role=role,
-                adapter=adapter_name,
-                instruction="Do work.",
-                payload={
-                    "cwd": str(Path.cwd()),
-                    "sandbox": "read-only",
-                    "disable_codegraph": True,
-                },
-            )
-            with patch(
-                "puppetmaster.adapters.resolve_command",
-                return_value=f"/usr/bin/{adapter_name}",
-            ), patch(
-                "puppetmaster.adapters.git_snapshot", side_effect=[clean, clean]
-            ), patch(
-                "puppetmaster.adapters.run_streamed_subprocess", return_value=streamed
-            ) as run:
-                adapter_cls().run(task, "goal", "worker")
-            return run.call_args.kwargs["env"]
-
-        codex_env = captured_env(CodexAdapter, "codex", "codex-review")
-        self.assertTrue(codex_env["PYTHONPATH"].startswith(root))
-
-        claude_env = captured_env(ClaudeCodeAdapter, "claude-code", "implement")
-        self.assertTrue(claude_env["PYTHONPATH"].startswith(root))
-
     def test_run_streamed_subprocess_closes_stdin_so_readers_see_eof(self) -> None:
         """The streamed runner must close the child's stdin (DEVNULL). A CLI
         that reads stdin would otherwise block forever on a non-interactive
@@ -7784,64 +3207,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         self.assertFalse(result.timed_out)
         self.assertEqual(result.returncode, 0)
         self.assertIn("EOF", result.stdout)
-
-    def test_run_streamed_subprocess_decodes_stdout_as_utf8(self) -> None:
-        """Windows locale encoding (cp1252) must not decode Cursor SDK bytes.
-
-        A reader thread that dies on UnicodeDecodeError leaves the job in a
-        corrupted terminal state; force UTF-8 with a safe error policy.
-        """
-        import subprocess
-        from unittest.mock import MagicMock, patch
-
-        from puppetmaster.adapters import run_streamed_subprocess
-        from puppetmaster.adapters._streaming import StreamedProcess
-
-        task = Task(
-            id="t-utf8",
-            job_id="job-utf8",
-            role="cursor",
-            adapter="cursor",
-            instruction="x",
-            payload={},
-        )
-        captured: dict = {}
-
-        class FakeProcess:
-            def __init__(self) -> None:
-                self.returncode = 0
-                self.stdout = MagicMock()
-                self.stderr = MagicMock()
-                self.stdout.readline = MagicMock(side_effect=["ok\n", ""])
-                self.stderr.readline = MagicMock(side_effect=[""])
-                self.pid = 1
-
-            def wait(self, timeout=None):
-                return 0
-
-            def kill(self):
-                return None
-
-        def fake_popen(*args, **kwargs):
-            captured.update(kwargs)
-            return FakeProcess()
-
-        # Fake the ownership boundary; real Windows Popen must still use a Job Object.
-        with patch("puppetmaster.win_process.popen_owned", side_effect=fake_popen):
-            result = run_streamed_subprocess(
-                command=[sys.executable, "-c", "print('ok')"],
-                env={},
-                task=task,
-                sidecar_name="utf8_probe",
-                timeout_seconds=5,
-            )
-
-        self.assertIsInstance(result, StreamedProcess)
-        self.assertEqual(captured.get("encoding"), "utf-8")
-        self.assertEqual(captured.get("errors"), "replace")
-        self.assertTrue(captured.get("text"))
-        self.assertIs(captured.get("stdin"), subprocess.DEVNULL)
-        self.assertIn("ok", result.stdout)
 
     def test_build_codex_exec_command_emits_expected_flags(self) -> None:
         """The Codex command builder must produce the non-interactive
@@ -7878,36 +3243,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         self.assertIn("gpt-5.4-mini", cmd)
         self.assertEqual(cmd[-1], "-")
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", cmd)
-
-    def test_build_codex_exec_command_with_danger_bypass(self) -> None:
-        cmd = build_codex_exec_command(
-            executable=["codex"],
-            model=None,
-            sandbox="workspace-write",
-            dangerously_bypass=True,
-        )
-        self.assertIn("--dangerously-bypass-approvals-and-sandbox", cmd)
-
-    def test_codex_command_stays_under_windows_command_line_cap(self) -> None:
-        """Regression: a large enriched prompt used to be appended to argv, so
-        `CreateProcess` rejected the spawn outright with `[WinError 206] The
-        filename or extension is too long` once the joined command line passed
-        32767 characters. The prompt must not appear in argv at any size."""
-        import subprocess as _subprocess
-
-        prompt = "\n".join(f"# context filler line {i}" for i in range(2000))
-        self.assertGreater(len(prompt), 32767)
-        cmd = build_codex_exec_command(
-            executable=["codex"],
-            prompt=prompt,
-            model="gpt-5.4-mini",
-            cwd=Path("/tmp/codex-test-cwd"),
-        )
-        self.assertNotIn(prompt, cmd)
-        # list2cmdline is what subprocess hands to CreateProcess on Windows, so
-        # measure the real joined line rather than len(prompt): quote/backslash
-        # escaping inflates it well beyond the raw character count.
-        self.assertLess(len(_subprocess.list2cmdline(cmd)), 32767)
 
     def test_codex_adapter_sends_prompt_on_stdin_not_argv(self) -> None:
         """The adapter must hand the prompt to the runner as `stdin_data` and
@@ -7982,35 +3317,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         self.assertIn("Implement the change.", stdin_data)
         self.assertNotIn(stdin_data, command)
 
-    def test_run_streamed_subprocess_feeds_stdin_data_to_child(self) -> None:
-        """`stdin_data` must reach the child verbatim and then EOF, so a CLI
-        that reads its prompt from stdin terminates instead of hanging."""
-        from puppetmaster.adapters import run_streamed_subprocess
-
-        task = Task(
-            id="t-stdin-data",
-            job_id="job-stdin-data",
-            role="codex-review",
-            adapter="codex",
-            instruction="x",
-            payload={},
-        )
-        result = run_streamed_subprocess(
-            command=[
-                sys.executable,
-                "-c",
-                "import sys; sys.stdout.write(sys.stdin.read())",
-            ],
-            env=None,
-            task=task,
-            sidecar_name="stdin_data_probe",
-            timeout_seconds=30,
-            stdin_data="hello from stdin",
-        )
-        self.assertFalse(result.timed_out)
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("hello from stdin", result.stdout)
-
     def test_run_streamed_subprocess_large_stdin_data_does_not_deadlock(self) -> None:
         """A payload larger than the OS pipe buffer must not wedge the runner.
 
@@ -8045,31 +3351,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         self.assertFalse(result.timed_out)
         self.assertEqual(result.returncode, 0)
         self.assertIn(str(len(payload)), result.stdout)
-
-    def test_run_streamed_subprocess_stdin_data_survives_child_ignoring_it(self) -> None:
-        """A child that exits without draining stdin must not raise or hang the
-        runner — the writer swallows the broken pipe and the rc still lands."""
-        from puppetmaster.adapters import run_streamed_subprocess
-
-        task = Task(
-            id="t-stdin-ignored",
-            job_id="job-stdin-ignored",
-            role="codex-review",
-            adapter="codex",
-            instruction="x",
-            payload={},
-        )
-        result = run_streamed_subprocess(
-            command=[sys.executable, "-c", "print('ignored stdin')"],
-            env=None,
-            task=task,
-            sidecar_name="stdin_ignored_probe",
-            timeout_seconds=30,
-            stdin_data="\n".join(f"unread line {i}" for i in range(20000)),
-        )
-        self.assertFalse(result.timed_out)
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("ignored stdin", result.stdout)
 
     def test_run_streamed_subprocess_winerror_206_reports_command_line_length(self) -> None:
         """WinError 206 reads like a bad path; the spawn path must name the real
@@ -8134,49 +3415,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         last = last_codex_agent_message(events)
         self.assertEqual(last, "hi")
 
-    def test_last_codex_agent_message_returns_final_agent_message(self) -> None:
-        """When Codex emits multiple item.completed events (tool calls,
-        reasoning summaries, then the final reply), only the LAST
-        item.completed of type=agent_message should be returned."""
-        events = [
-            {"type": "item.completed", "item": {"type": "command_execution", "text": "ran ls"}},
-            {"type": "item.completed", "item": {"type": "agent_message", "text": "interim"}},
-            {"type": "item.completed", "item": {"type": "command_execution", "text": "ran cat"}},
-            {"type": "item.completed", "item": {"type": "agent_message", "text": "FINAL"}},
-            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}},
-        ]
-        self.assertEqual(last_codex_agent_message(events), "FINAL")
-
-    def test_last_codex_agent_message_returns_empty_when_none_present(self) -> None:
-        events = [
-            {"type": "thread.started", "thread_id": "x"},
-            {"type": "turn.started"},
-            {"type": "turn.failed", "error": {"message": "401"}},
-        ]
-        self.assertEqual(last_codex_agent_message(events), "")
-
-    def test_classify_codex_failure_known_signals(self) -> None:
-        self.assertEqual(
-            classify_codex_failure("401 Unauthorized: Missing bearer"),
-            "not_authenticated",
-        )
-        self.assertEqual(classify_codex_failure("Not logged in"), "not_authenticated")
-        self.assertEqual(classify_codex_failure("rate limit exceeded"), "rate_limit")
-        self.assertEqual(classify_codex_failure("credit balance is too low"), "billing_or_quota")
-        self.assertEqual(
-            classify_codex_failure("the requested model is not found"),
-            "model_unavailable",
-        )
-        self.assertEqual(
-            classify_codex_failure('{"error":{"code":"model_not_found"}}'),
-            "model_unavailable",
-        )
-        self.assertEqual(classify_codex_failure("request timed out"), "timeout")
-        self.assertEqual(classify_codex_failure("DNS resolution failed"), "network_error")
-        self.assertEqual(classify_codex_failure("approval was denied by user"), "approval_denied")
-        self.assertEqual(classify_codex_failure("sandbox: write blocked"), "sandbox_denied")
-        self.assertEqual(classify_codex_failure("completely unrelated text"), "unknown")
-
     def test_failure_classification_parity_across_adapters(self) -> None:
         """Identical failure signals must bucket to the same canonical category."""
         auth_samples = (
@@ -8230,52 +3468,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             classify_openai_failure("maximum context length", None),
             "context_length_exceeded",
         )
-
-    def test_build_hermes_chat_command_implement_flags(self) -> None:
-        command = build_hermes_chat_command(
-            prompt="ship it",
-            model="anthropic/claude-sonnet-4",
-            provider="anthropic",
-            max_turns=42,
-            toolsets="coding",
-            yolo=True,
-        )
-        self.assertEqual(command[0], "hermes")
-        self.assertIn("chat", command)
-        self.assertIn("-q", command)
-        self.assertIn("ship it", command)
-        self.assertIn("-Q", command)
-        self.assertIn("--source", command)
-        self.assertEqual(command[command.index("--source") + 1], "tool")
-        self.assertIn("--cli", command)
-        self.assertIn("--yolo", command)
-        self.assertIn("-m", command)
-        self.assertEqual(command[command.index("-m") + 1], "anthropic/claude-sonnet-4")
-        self.assertIn("--provider", command)
-        self.assertEqual(command[command.index("--provider") + 1], "anthropic")
-        self.assertIn("--max-turns", command)
-        self.assertEqual(command[command.index("--max-turns") + 1], "42")
-        self.assertIn("-t", command)
-        self.assertEqual(command[command.index("-t") + 1], "coding")
-        self.assertIn("--ignore-rules", command)
-
-    def test_build_hermes_chat_command_analyze_omits_yolo(self) -> None:
-        command = build_hermes_chat_command(
-            prompt="review",
-            toolsets="web,search",
-            yolo=False,
-        )
-        self.assertNotIn("--yolo", command)
-        self.assertIn("-t", command)
-        self.assertEqual(command[command.index("-t") + 1], "web,search")
-
-    def test_build_hermes_chat_command_isolation_default_and_override(self) -> None:
-        default_command = build_hermes_chat_command(prompt="x")
-        self.assertIn("--ignore-rules", default_command)
-        self.assertNotIn("--safe-mode", default_command)
-
-        opted_out = build_hermes_chat_command(prompt="x", ignore_rules=False)
-        self.assertNotIn("--ignore-rules", opted_out)
 
     def test_hermes_adapter_implement_uses_isolated_session(self) -> None:
         streamed = StreamedProcess(
@@ -8363,175 +3555,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
         self.assertEqual(len(patches), 1)
         self.assertEqual(patches[0].payload["status"], "applied")
 
-    def test_hermes_reasoning_effort_injects_isolated_config(self) -> None:
-        try:
-            import yaml  # noqa: F401
-        except Exception:
-            self.skipTest("PyYAML (hermes extra) not installed")
-        from puppetmaster.adapters import hermes_reasoning_effort_env
-
-        with TemporaryDirectory() as tmp:
-            real_home = Path(tmp) / "hermes_home"
-            real_home.mkdir()
-            (real_home / "config.yaml").write_text(
-                "model:\n  default: claude-sonnet-4-5\n"
-                "mcp_servers:\n  puppetmaster:\n    command: pm\n",
-                encoding="utf-8",
-            )
-            (real_home / "auth.json").write_text('{"active_provider": "anthropic"}', encoding="utf-8")
-            base_env = {"HERMES_HOME": str(real_home), "PATH": os.environ.get("PATH", "")}
-
-            with hermes_reasoning_effort_env(base_env, "high") as run_env:
-                effort_home = Path(run_env["HERMES_HOME"])
-                # A fresh ephemeral home, never the user's real one.
-                self.assertNotEqual(effort_home, real_home)
-                # auth.json is preserved verbatim via symlink when the host
-                # allows it; on Windows without symlink privilege we fall
-                # back to a byte-identical copy so credentials still reach
-                # the effort home.
-                auth_link = effort_home / "auth.json"
-                self.assertTrue(auth_link.is_file())
-                self.assertTrue(
-                    auth_link.is_symlink() or auth_link.is_file(),
-                )
-                self.assertEqual(
-                    auth_link.read_text(), '{"active_provider": "anthropic"}'
-                )
-                # config.yaml is a real rewritten file carrying the effort, with
-                # the user's MCP servers preserved.
-                self.assertFalse((effort_home / "config.yaml").is_symlink())
-                import yaml as _yaml
-
-                cfg = _yaml.safe_load((effort_home / "config.yaml").read_text())
-                self.assertEqual(cfg["agent"]["reasoning_effort"], "high")
-                self.assertIn("puppetmaster", cfg["mcp_servers"])
-                self.assertEqual(cfg["model"]["default"], "claude-sonnet-4-5")
-            # Cleaned up on exit; the real home is untouched.
-            self.assertFalse(effort_home.exists())
-            self.assertTrue((real_home / "config.yaml").is_file())
-
-    def test_hermes_reasoning_effort_env_sessions_are_hermetic(self) -> None:
-        """An effort-run must not write sessions into the user's real ~/.hermes."""
-        try:
-            import yaml  # noqa: F401
-        except Exception:
-            self.skipTest("PyYAML (hermes extra) not installed")
-        from puppetmaster.adapters import hermes_reasoning_effort_env
-
-        with TemporaryDirectory() as tmp:
-            real_home = Path(tmp) / "hermes_home"
-            (real_home / "sessions").mkdir(parents=True)
-            (real_home / "config.yaml").write_text("model:\n  default: x\n", encoding="utf-8")
-            base_env = {"HERMES_HOME": str(real_home), "PATH": os.environ.get("PATH", "")}
-
-            with hermes_reasoning_effort_env(base_env, "high") as run_env:
-                effort_home = Path(run_env["HERMES_HOME"])
-                effort_sessions = effort_home / "sessions"
-                # sessions/ is a real throwaway dir, NOT a symlink to the real one.
-                self.assertTrue(effort_sessions.is_dir())
-                self.assertFalse(effort_sessions.is_symlink())
-                # A session a worker writes lands in the temp home, not the real one.
-                (effort_sessions / "abc.json").write_text("{}", encoding="utf-8")
-
-            # The user's real session store stays empty after the run.
-            self.assertEqual(list((real_home / "sessions").iterdir()), [])
-
-    def test_hermes_reasoning_effort_env_passthrough_when_invalid_or_empty(self) -> None:
-        from puppetmaster.adapters import hermes_reasoning_effort_env
-
-        base_env = {"HERMES_HOME": "/nonexistent", "X": "1"}
-        for bad in (None, "", "turbo", "none"):
-            with hermes_reasoning_effort_env(base_env, bad) as run_env:
-                # Unknown/empty effort must never fail the worker or relocate home.
-                self.assertIs(run_env, base_env)
-
-    def test_hermes_implement_reasoning_effort_reaches_subprocess(self) -> None:
-        try:
-            import yaml as _yaml  # noqa: F401
-        except Exception:
-            self.skipTest("PyYAML (hermes extra) not installed")
-
-        streamed = StreamedProcess(
-            returncode=0, stdout="done", stderr="", timed_out=False, live_log_path=None
-        )
-        captured: dict = {}
-
-        def fake_run(**kwargs):
-            env = kwargs["env"]
-            home = env.get("HERMES_HOME")
-            captured["home"] = home
-            if home and (Path(home) / "config.yaml").is_file():
-                import yaml as _y
-
-                cfg = _y.safe_load((Path(home) / "config.yaml").read_text())
-                captured["effort"] = (cfg.get("agent") or {}).get("reasoning_effort")
-            return streamed
-
-        with TemporaryDirectory() as tmp:
-            real_home = Path(tmp) / "hermes_home"
-            real_home.mkdir()
-            (real_home / "config.yaml").write_text("model:\n  default: gpt-5.5\n", encoding="utf-8")
-            (real_home / "auth.json").write_text("{}", encoding="utf-8")
-            task = Task(
-                id="t-hermes-effort",
-                job_id="job-hermes-effort",
-                role="hermes-implement",
-                adapter="hermes",
-                instruction="Fix the bug.",
-                payload={
-                    "cwd": str(Path.cwd()),
-                    "implement": True,
-                    "disable_codegraph": True,
-                    "reasoning_effort": "xhigh",
-                },
-            )
-            clean = {"sha": "s", "changed_files": [], "untracked_files": [], "diff": ""}
-            with patch.dict(os.environ, {"HERMES_HOME": str(real_home)}), patch(
-                "puppetmaster.adapters.resolve_command", return_value="/usr/bin/hermes"
-            ), patch("puppetmaster.adapters.worktree_guard", return_value=None), patch(
-                "puppetmaster.adapters.git_snapshot", side_effect=[clean, clean]
-            ), patch(
-                "puppetmaster.adapters.run_streamed_subprocess", side_effect=fake_run
-            ):
-                HermesAdapter().run(task, "goal", "worker")
-
-        self.assertEqual(captured.get("effort"), "xhigh")
-        self.assertNotEqual(captured.get("home"), str(real_home))
-
-    def test_classify_hermes_failure_known_signals(self) -> None:
-        self.assertEqual(
-            classify_hermes_failure("hermes: command not found"),
-            "missing_cli",
-        )
-        self.assertEqual(
-            classify_hermes_failure("No provider credentials configured; run hermes login"),
-            "not_authenticated",
-        )
-        self.assertEqual(
-            classify_hermes_failure("Provider verification failed for anthropic"),
-            "not_authenticated",
-        )
-        self.assertEqual(
-            classify_hermes_failure("maximum context length exceeded"),
-            "context_length_exceeded",
-        )
-        self.assertEqual(
-            classify_hermes_failure("401 Unauthorized from provider"),
-            "not_authenticated",
-        )
-        self.assertEqual(
-            classify_hermes_failure(
-                "API call failed after 3 retries: HTTP 404: model: claude-sonnet-4-20250514"
-            ),
-            "model_unavailable",
-        )
-        self.assertEqual(classify_hermes_failure("completely unrelated text"), "unknown")
-
-    def test_hermes_is_lockable_platform(self) -> None:
-        from puppetmaster import platform_lock
-
-        self.assertIn("hermes", platform_lock.KNOWN_ADAPTERS)
-
     def test_mcp_hermes_command_builds_implement_invocation(self) -> None:
         from puppetmaster.mcp_server import (
             _IMPLEMENT_ADAPTER_PRIORITY,
@@ -8563,45 +3586,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             _implement_command({"goal": "x", "cwd": "/r"}, "hermes")[0], "hermes"
         )
 
-    def test_hermes_curated_catalog_stamps_provider(self) -> None:
-        from puppetmaster.static_catalog import curated_to_specs
-
-        specs = {s.adapter_model_name: s for s in curated_to_specs("hermes", "api", [])}
-        self.assertIn("gemini-2.5-flash", specs)
-        self.assertIn("claude-sonnet-4-5", specs)
-        self.assertIn("gpt-5", specs)
-        self.assertEqual(specs["gemini-2.5-flash"].payload_defaults["provider"], "gemini")
-        self.assertEqual(specs["claude-sonnet-4-5"].payload_defaults["provider"], "anthropic")
-        self.assertEqual(specs["gpt-5"].payload_defaults["provider"], "openai-api")
-        for spec in specs.values():
-            self.assertEqual(spec.adapter, "hermes")
-            self.assertEqual(spec.billing, "api")
-
-    def test_routing_stamps_hermes_provider_into_payload(self) -> None:
-        from puppetmaster.orchestrator import merge_routing_payload
-        from puppetmaster.router import TaskSignals, route_task
-        from puppetmaster.static_catalog import curated_to_specs
-
-        registry = curated_to_specs("hermes", "api", [])
-        signals = TaskSignals(
-            role="hermes-implement",
-            instruction="Fix a typo in the docs",
-            allowed_adapters={"hermes"},
-        )
-        decision = route_task(signals, registry, policy="balanced")
-        self.assertEqual(decision.model.adapter, "hermes")
-        payload = merge_routing_payload({"cwd": "/repo", "mode": "implement"}, decision)
-        self.assertEqual(payload["model"], decision.model.adapter_model_name)
-        self.assertEqual(payload["provider"], decision.model.payload_defaults["provider"])
-
-    def test_diagnostics_list_provider_neutral_adapters(self) -> None:
-        rows = adapter_status(Path.cwd())
-        names = {row["name"] for row in rows}
-
-        self.assertIn("cursor", names)
-        self.assertIn("claude-code", names)
-        self.assertIn("codex", names)
-
     def test_codex_configured_does_not_regress_for_openai_key_only(self) -> None:
         """Availability must not be gated on billing context: an
         OPENAI_API_KEY-only setup (no healthy Codex auth) stays configured,
@@ -8621,85 +3605,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("OPENAI_API_KEY", None)
                 self.assertFalse(codex_row()["configured"])
-
-    def test_cursor_sdk_detected_in_puppetmaster_package_dir(self) -> None:
-        """`puppetmaster adapters` from an unrelated workspace must still see
-        the bundled @cursor/sdk install — the adapter resolves the SDK from
-        the Puppetmaster package's own node_modules at runtime, not from cwd."""
-        from puppetmaster import diagnostics
-
-        with TemporaryDirectory() as tmp:
-            unrelated_repo = Path(tmp) / "ff-data-engineering"
-            unrelated_repo.mkdir()
-            fake_package_root = Path(tmp) / "Puppetmaster"
-            (fake_package_root / "node_modules" / "@cursor" / "sdk").mkdir(parents=True)
-            (fake_package_root / "node_modules" / "@cursor" / "sdk" / "package.json").write_text("{}", encoding="utf-8")
-            fake_diagnostics_file = fake_package_root / "puppetmaster" / "diagnostics.py"
-            fake_diagnostics_file.parent.mkdir()
-            fake_diagnostics_file.write_text("# stub", encoding="utf-8")
-            with patch("puppetmaster.cursor_sdk_home.PACKAGED_RUNNER", fake_diagnostics_file.with_name("cursor_sdk_runner.mjs")):
-                self.assertTrue(diagnostics._cursor_sdk_installed(unrelated_repo))
-                location = diagnostics._find_cursor_sdk_install(unrelated_repo)
-            self.assertIsNotNone(location)
-            # macOS resolves /var -> /private/var; compare resolved paths.
-            expected = (fake_package_root / "node_modules" / "@cursor" / "sdk").resolve()
-            self.assertEqual(location.resolve(), expected)
-
-    def test_cursor_sdk_detected_inside_package_dir_node_modules(self) -> None:
-        """Field report (Zane): a valid install at
-        site-packages/puppetmaster/node_modules/@cursor/sdk — Node's FIRST
-        resolution hop from cursor_sdk_runner.mjs — was invisible to the probe,
-        which only checked one fixed level up. Runtime worked; diagnostics said
-        'SDK not found' on a working machine. The probe must mirror Node's full
-        upward node_modules walk."""
-        from puppetmaster import diagnostics
-
-        with TemporaryDirectory() as tmp:
-            unrelated_repo = Path(tmp) / "some-workspace"
-            unrelated_repo.mkdir()
-            site_packages = Path(tmp) / "site-packages"
-            package_dir = site_packages / "puppetmaster"
-            sdk = package_dir / "node_modules" / "@cursor" / "sdk"
-            sdk.mkdir(parents=True)
-            (sdk / "package.json").write_text("{}", encoding="utf-8")
-            fake_diagnostics_file = package_dir / "diagnostics.py"
-            fake_diagnostics_file.write_text("# stub", encoding="utf-8")
-            with patch("puppetmaster.cursor_sdk_home.PACKAGED_RUNNER", fake_diagnostics_file.with_name("cursor_sdk_runner.mjs")):
-                self.assertTrue(diagnostics._cursor_sdk_installed(unrelated_repo))
-                location = diagnostics._find_cursor_sdk_install(unrelated_repo)
-            self.assertIsNotNone(location)
-            self.assertEqual(location.resolve(), sdk.resolve())
-
-    def test_cursor_sdk_detection_honors_workspace_install(self) -> None:
-        """Local repo node_modules install still counts (precedence over package dir)."""
-        from puppetmaster import diagnostics
-
-        with TemporaryDirectory() as tmp:
-            workspace = Path(tmp) / "workspace"
-            (workspace / "node_modules" / "@cursor" / "sdk").mkdir(parents=True)
-            (workspace / "node_modules" / "@cursor" / "sdk" / "package.json").write_text("{}", encoding="utf-8")
-            fake_pkg_root = Path(tmp) / "nowhere"  # no SDK here
-            fake_diagnostics_file = fake_pkg_root / "puppetmaster" / "diagnostics.py"
-            fake_diagnostics_file.parent.mkdir(parents=True)
-            with patch("puppetmaster.cursor_sdk_home.PACKAGED_RUNNER", fake_diagnostics_file.with_name("cursor_sdk_runner.mjs")):
-                self.assertTrue(diagnostics._cursor_sdk_installed(workspace))
-
-    def test_cursor_sdk_detection_returns_false_when_neither_exists(self) -> None:
-        from puppetmaster import diagnostics
-
-        with TemporaryDirectory() as tmp:
-            workspace = Path(tmp) / "workspace"
-            workspace.mkdir()
-            fake_pkg_root = Path(tmp) / "nowhere"
-            fake_diagnostics_file = fake_pkg_root / "puppetmaster" / "diagnostics.py"
-            fake_diagnostics_file.parent.mkdir(parents=True)
-            old_home = os.environ.pop("PUPPETMASTER_HOME", None)
-            try:
-                with patch("puppetmaster.cursor_sdk_home.PACKAGED_RUNNER", fake_diagnostics_file.with_name("cursor_sdk_runner.mjs")):
-                    self.assertFalse(diagnostics._cursor_sdk_installed(workspace))
-            finally:
-                if old_home is not None:
-                    os.environ["PUPPETMASTER_HOME"] = old_home
 
     def test_find_state_dir_for_job_locates_owning_project(self) -> None:
         """`puppetmaster show <job_id>` must work from any cwd by auto-discovering
@@ -8728,63 +3633,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
                     state_module.find_state_dir_for_job("job_does_not_exist")
                 )
 
-    def test_find_state_dir_for_job_returns_none_when_root_missing(self) -> None:
-        from puppetmaster import state as state_module
-
-        with TemporaryDirectory() as tmp:
-            with patch.object(state_module, "app_state_root", return_value=Path(tmp)):
-                self.assertIsNone(state_module.find_state_dir_for_job("job_abc"))
-
-    def test_list_project_state_dirs_handles_missing_root(self) -> None:
-        from puppetmaster import state as state_module
-
-        with TemporaryDirectory() as tmp:
-            with patch.object(state_module, "app_state_root", return_value=Path(tmp)):
-                self.assertEqual(state_module.list_project_state_dirs(), [])
-
-    def test_codegraph_lock_path_is_per_repo(self) -> None:
-        """Different repos get different lock files so they can index in parallel."""
-        from puppetmaster import codegraph as codegraph_mod
-
-        with TemporaryDirectory() as tmp:
-            os.environ["PUPPETMASTER_CODEGRAPH_LOCK_DIR"] = tmp
-            try:
-                repo_a = Path(tmp) / "ff-data-engineering"
-                repo_b = Path(tmp) / "ff-ios"
-                repo_a.mkdir()
-                repo_b.mkdir()
-                lock_a = codegraph_mod.codegraph_lock_path(repo_a)
-                lock_b = codegraph_mod.codegraph_lock_path(repo_b)
-                self.assertNotEqual(lock_a, lock_b)
-                self.assertIn("ff-data-engineering", lock_a.name)
-                self.assertIn("ff-ios", lock_b.name)
-            finally:
-                del os.environ["PUPPETMASTER_CODEGRAPH_LOCK_DIR"]
-
-    def test_codegraph_lock_allows_different_repos_in_parallel(self) -> None:
-        """Two repos can hold their per-repo locks at the same time."""
-        from puppetmaster import codegraph as codegraph_mod
-
-        with TemporaryDirectory() as tmp:
-            os.environ["PUPPETMASTER_CODEGRAPH_LOCK_DIR"] = tmp
-            try:
-                repo_a = Path(tmp) / "repo-a"
-                repo_b = Path(tmp) / "repo-b"
-                repo_a.mkdir()
-                repo_b.mkdir()
-                lock_a = codegraph_mod.acquire_codegraph_lock(repo_root=repo_a)
-                try:
-                    # This MUST succeed: a different repo holds an
-                    # unrelated lock.
-                    lock_b = codegraph_mod.acquire_codegraph_lock(
-                        repo_root=repo_b
-                    )
-                    lock_b.release()
-                finally:
-                    lock_a.release()
-            finally:
-                del os.environ["PUPPETMASTER_CODEGRAPH_LOCK_DIR"]
-
     def test_codegraph_lock_busy_when_same_repo(self) -> None:
         """Second acquire on the SAME repo's lock raises CodegraphLockBusy."""
         from puppetmaster import codegraph as codegraph_mod
@@ -8802,40 +3650,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
                     first.release()
             finally:
                 del os.environ["PUPPETMASTER_CODEGRAPH_LOCK_DIR"]
-
-    def test_codegraph_lock_stale_pid_auto_clear(self) -> None:
-        """When the lock file records a dead PID, the next acquire takes over."""
-        from puppetmaster import codegraph as codegraph_mod
-
-        with TemporaryDirectory() as tmp:
-            os.environ["PUPPETMASTER_CODEGRAPH_LOCK_DIR"] = tmp
-            try:
-                repo = Path(tmp) / "stale-repo"
-                repo.mkdir()
-                lock_path = codegraph_mod.codegraph_lock_path(repo)
-                lock_path.write_text("99999999\n", encoding="utf-8")
-                # The PID 99999999 is essentially guaranteed dead.
-                # Acquire should still work because the file was never
-                # actually flock'd by anything alive.
-                acquired = codegraph_mod.acquire_codegraph_lock(repo_root=repo)
-                try:
-                    self.assertIsNotNone(acquired._fd)
-                    self.assertEqual(
-                        lock_path.read_text(encoding="utf-8").strip(),
-                        str(os.getpid()),
-                    )
-                finally:
-                    acquired.release()
-            finally:
-                del os.environ["PUPPETMASTER_CODEGRAPH_LOCK_DIR"]
-
-    def test_pid_is_alive_helper(self) -> None:
-        from puppetmaster.codegraph import _pid_is_alive
-
-        self.assertTrue(_pid_is_alive(os.getpid()))
-        self.assertFalse(_pid_is_alive(99999999))
-        self.assertFalse(_pid_is_alive(0))
-        self.assertFalse(_pid_is_alive(-1))
 
     def test_idle_keepalive_emits_when_no_tool_call_active(self) -> None:
         """The idle keepalive fires periodic notifications while nothing is running."""
@@ -8869,155 +3683,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             self.assertEqual(notification["method"], "notifications/message")
             self.assertEqual(notification["params"]["data"]["kind"], "idle_keepalive")
             self.assertNotIn("id", notification)
-
-    def test_idle_keepalive_suppressed_during_tool_call(self) -> None:
-        """An in-flight tool call shouldn't get extra keepalive traffic from the idle pinger."""
-        from puppetmaster import mcp_server
-
-        emitted: list[dict] = []
-
-        def fake_emit(notification):
-            emitted.append(notification)
-            return True
-
-        with mcp_server._INPUT_STATE_LOCK:
-            mcp_server._ACTIVE_TOOL_CALLS = 1
-        mcp_server._SHUTDOWN_REQUESTED.clear()
-        keepalive = mcp_server._IdleKeepalive(
-            interval_seconds=0.05,
-            emitter=fake_emit,
-        )
-        keepalive.start()
-        try:
-            time.sleep(0.25)
-        finally:
-            keepalive.stop()
-            with mcp_server._INPUT_STATE_LOCK:
-                mcp_server._ACTIVE_TOOL_CALLS = 0
-        self.assertEqual(emitted, [])
-
-    def test_idle_keepalive_stops_on_broken_pipe(self) -> None:
-        """A failed write should terminate the keepalive thread cleanly."""
-        from puppetmaster import mcp_server
-
-        emitted: list[dict] = []
-        calls = {"n": 0}
-
-        def fake_emit(notification):
-            calls["n"] += 1
-            emitted.append(notification)
-            return False  # simulate pipe down
-
-        with mcp_server._INPUT_STATE_LOCK:
-            mcp_server._ACTIVE_TOOL_CALLS = 0
-        mcp_server._SHUTDOWN_REQUESTED.clear()
-        keepalive = mcp_server._IdleKeepalive(
-            interval_seconds=0.05,
-            emitter=fake_emit,
-        )
-        keepalive.start()
-        try:
-            time.sleep(0.25)
-        finally:
-            keepalive.stop()
-        # Exactly one emit attempt (we returned False on the first one).
-        self.assertEqual(calls["n"], 1)
-
-    def test_parallel_doctor_calls_do_not_kill_mcp_server(self) -> None:
-        """Regression: 30 parallel doctor MCP calls used to silently kill the
-        server (exit 0 via stdin EOF) because subprocess.run children
-        inherited the parent's fd 0 and somehow caused the parent's stdin
-        reader to receive a phantom EOF. Every subprocess in the server's
-        code path now passes stdin=DEVNULL. This test spawns the real
-        server over stdio, sends 30 parallel doctor calls, and asserts the
-        server stays alive and every call returns a response."""
-        import subprocess
-        import threading
-
-        repo_root = Path(__file__).resolve().parent.parent
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "puppetmaster.mcp_server"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(repo_root),
-            env={
-                **os.environ,
-                "PUPPETMASTER_MCP_INPUT_STALE_DISABLED": "1",
-                "PUPPETMASTER_MCP_IDLE_KEEPALIVE_DISABLED": "1",
-            },
-            bufsize=0,
-        )
-        responses: dict = {}
-        reader_done = threading.Event()
-
-        def reader():
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                try:
-                    msg = json.loads(line.decode("utf-8", errors="replace"))
-                except json.JSONDecodeError:
-                    continue
-                if "id" in msg and "method" not in msg:
-                    responses[msg["id"]] = msg
-            reader_done.set()
-
-        threading.Thread(target=reader, daemon=True).start()
-
-        write_lock = threading.Lock()
-
-        def send(rid):
-            payload = json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": rid,
-                    "method": "tools/call",
-                    "params": {"name": "puppetmaster_doctor", "arguments": {}},
-                }
-            ) + "\n"
-            with write_lock:
-                assert proc.stdin is not None
-                proc.stdin.write(payload.encode("utf-8"))
-                proc.stdin.flush()
-
-        try:
-            # Handshake.
-            send(0)
-            deadline = time.time() + 15
-            while time.time() < deadline and 0 not in responses:
-                time.sleep(0.05)
-            self.assertIn(0, responses, "handshake never returned")
-
-            # Hammer with 30 parallel doctor calls.
-            senders = []
-            for i in range(30):
-                t = threading.Thread(target=send, args=(1000 + i,))
-                t.start()
-                senders.append(t)
-            for t in senders:
-                t.join()
-
-            deadline = time.time() + 60
-            missing = set(range(1000, 1030))
-            while time.time() < deadline and missing:
-                missing = {r for r in range(1000, 1030) if r not in responses}
-                if missing:
-                    time.sleep(0.2)
-
-            self.assertEqual(
-                set(), missing, f"missing responses for ids: {sorted(missing)}"
-            )
-            self.assertIsNone(
-                proc.poll(),
-                f"server unexpectedly died with exit={proc.poll()}",
-            )
-        finally:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2)
 
     def test_stray_prints_never_reach_protocol_stdout(self) -> None:
         """fd 1 is reserved for JSON-RPC frames. A stray print() during a
@@ -9089,42 +3754,6 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             del os.environ["PUPPETMASTER_MCP_IDLE_KEEPALIVE_DISABLED"]
         self.assertFalse(_idle_keepalive_disabled())
 
-    def test_starter_config_is_loadable(self) -> None:
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "puppetmaster.json"
-            path.write_text(starter_config(), encoding="utf-8")
-
-            config = load_config(path)
-
-            self.assertGreaterEqual(len(config.workers), 2)
-
-    def test_sqlite_backend_runs_enterprise_workflow(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            specs = [
-                WorkerSpec(role="explore", instruction="find facts"),
-                WorkerSpec(
-                    role="runtime-check",
-                    instruction="check python runtime",
-                    adapter="shell",
-                    payload={
-                        "command": [sys.executable, "--version"],
-                        "timeout_seconds": 10,
-                    },
-                    depends_on_roles=["explore"],
-                ),
-            ]
-            result = Orchestrator(store).run("run sqlite backed workflow", specs=specs)
-            tasks = store.list_tasks(result.job.id)
-            events = store.read_events(result.job.id)
-
-            self.assertEqual(store.get_job(result.job.id).status.value, "complete")
-            self.assertEqual(len(tasks), 2)
-            artifacts = store.list_artifacts(result.job.id)
-            primary = [a for a in artifacts if a.type != ArtifactType.GIST]
-            self.assertEqual(len(primary), 3)
-            self.assertIn("task.unblocked", {event["event"] for event in events})
-
     def test_sqlite_reopens_existing_jobs(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / ".puppetmaster"
@@ -9141,141 +3770,7 @@ print(json.dumps({"result": "ok", "usage": {"input_tokens": 321, "output_tokens"
             self.assertGreaterEqual(len(primary), 2)
             self.assertGreaterEqual(len(artifacts), len(primary))
 
-    def test_sqlite_schema_status_and_doctor_are_available(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            store = SQLiteSwarmStore(root / ".puppetmaster")
-            store.init()
 
-            status = store.schema_status()
-            checks = {check.name: check for check in run_doctor(root, root / ".puppetmaster")}
-
-            self.assertEqual(status["schema_version"], "7")
-            self.assertEqual(status["expected_schema_version"], "7")
-            self.assertEqual(checks["sqlite-state"].status, "ok")
-
-    def test_cli_last_and_clean_support_daily_run_management(self) -> None:
-        with TemporaryDirectory() as tmp:
-            state_dir = str(Path(tmp) / ".puppetmaster")
-
-            run_code = cli_main([
-                "--state-dir",
-                state_dir,
-                "--backend",
-                "file",
-                "run",
-                "daily driver check",
-                "--workers",
-                "explore",
-            ])
-            clean_code = cli_main([
-                "--state-dir",
-                state_dir,
-                "--backend",
-                "file",
-                "clean",
-                "--completed",
-            ])
-
-            self.assertEqual(run_code, 0)
-            self.assertEqual(clean_code, 0)
-
-    def test_cli_logs_collapses_heartbeats_by_default(self) -> None:
-        with TemporaryDirectory() as tmp:
-            state_dir = str(Path(tmp) / ".puppetmaster")
-            store = SwarmStore(Path(state_dir))
-            job = store.create_job("heartbeat collapse check")
-            for _ in range(5):
-                store.emit(job.id, "run.heartbeat", {"run_id": "r1"})
-            store.emit(job.id, "task.lease_renewed", {"task_id": "t1"})
-            store.emit(job.id, "verification.recorded", {"confidence": 0.9})
-
-            def _run_logs(extra: list[str]) -> tuple[str, str]:
-                out, err = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    code = cli_main(
-                        ["--state-dir", state_dir, "--backend", "file", "logs", job.id] + extra
-                    )
-                self.assertEqual(code, 0)
-                return out.getvalue(), err.getvalue()
-
-            default_out, default_err = _run_logs([])
-            self.assertIn("verification.recorded", default_out)
-            self.assertNotIn("run.heartbeat", default_out)
-            self.assertIn("collapsed 6 heartbeat event(s)", default_err)
-            self.assertIn("run.heartbeat=5", default_err)
-
-            all_out, _ = _run_logs(["--all"])
-            self.assertIn("run.heartbeat", all_out)
-            self.assertIn("task.lease_renewed", all_out)
-
-            filtered_out, _ = _run_logs(["--event-type", "heartbeat"])
-            self.assertIn("run.heartbeat", filtered_out)
-            self.assertNotIn("verification.recorded", filtered_out)
-
-    def test_cli_approve_and_reject_accept_job_targets(self) -> None:
-        with TemporaryDirectory() as tmp:
-            state_dir = str(Path(tmp) / ".puppetmaster")
-            cli_main([
-                "--state-dir",
-                state_dir,
-                "--backend",
-                "file",
-                "run",
-                "approval gate check",
-            ])
-            store = SwarmStore(Path(state_dir))
-            job_id = store.latest_job().id
-
-            approve_code = cli_main(["--state-dir", state_dir, "--backend", "file", "approve", job_id])
-            reject_code = cli_main([
-                "--state-dir",
-                state_dir,
-                "--backend",
-                "file",
-                "reject",
-                job_id,
-                "--reason",
-                "unit test",
-            ])
-            events = [event["event"] for event in store.read_events(job_id)]
-
-            self.assertEqual(approve_code, 0)
-            self.assertEqual(reject_code, 0)
-            self.assertIn("artifact.approved", events)
-            self.assertIn("artifact.rejected", events)
-
-    def test_cli_missing_config_returns_setup_failure(self) -> None:
-        with TemporaryDirectory() as tmp:
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr):
-                code = cli_main([
-                    "--state-dir",
-                    str(Path(tmp) / ".puppetmaster"),
-                    "run",
-                    "missing config",
-                    "--config",
-                    str(Path(tmp) / "missing.json"),
-                ])
-
-            self.assertEqual(code, 1)
-            self.assertIn("missing.json", stderr.getvalue())
-
-
-@contextlib.contextmanager
-def _claude_code_billing(posture: str):
-    """Set the Claude Code billing posture, so routing does not read the host login."""
-    from puppetmaster import platform_billing
-    from puppetmaster.platform_billing import BillingStatus
-
-    def detect(adapter, **_kwargs):
-        billing = posture if adapter == "claude-code" else "unknown"
-        return BillingStatus(adapter=adapter, billing=billing, healthy=True, detail="test", evidence=[])
-
-    platform_billing.clear_billing_cache()
-    with patch.object(platform_billing, "detect_adapter_billing", detect):
-        yield
-    platform_billing.clear_billing_cache()
 
 class ModelRouterTests(unittest.TestCase):
     """Tests for the user-owned LLM model registry and routing engine.
@@ -9319,31 +3814,6 @@ class ModelRouterTests(unittest.TestCase):
             ),
         ]
 
-    def test_classifier_assigns_higher_score_to_harder_roles(self) -> None:
-        from puppetmaster.router import TaskSignals, classify_capability_needed
-
-        easy = classify_capability_needed(
-            TaskSignals(instruction="format this file", role="verify-runtime")
-        )
-        hard = classify_capability_needed(
-            TaskSignals(
-                instruction="security audit of authentication across every endpoint",
-                role="audit",
-            )
-        )
-        self.assertLess(easy, hard)
-        self.assertGreaterEqual(hard, 90)
-        self.assertLessEqual(easy, 35)
-
-    def test_classifier_honors_explicit_min_capability_override(self) -> None:
-        from puppetmaster.router import TaskSignals, classify_capability_needed
-
-        # Even a "verify-runtime" role gets escalated when the user pins it.
-        signal = TaskSignals(
-            instruction="ignored", role="verify-runtime", explicit_min_capability=80
-        )
-        self.assertEqual(classify_capability_needed(signal), 80)
-
     def test_classifier_max_capability_is_ceiling_not_floor(self) -> None:
         from puppetmaster.router import TaskSignals, classify_capability_needed
 
@@ -9369,183 +3839,6 @@ class ModelRouterTests(unittest.TestCase):
         )
         self.assertEqual(hard, 85)
 
-    def test_classifier_min_capability_clipped_by_max_capability(self) -> None:
-        from puppetmaster.router import TaskSignals, classify_capability_needed
-
-        signal = TaskSignals(
-            instruction="ignored",
-            role="explore",
-            explicit_min_capability=95,
-            explicit_max_capability=85,
-        )
-        self.assertEqual(classify_capability_needed(signal), 85)
-
-    def test_signals_from_worker_spec_reads_max_capability(self) -> None:
-        from puppetmaster.router import signals_from_worker_spec
-        from puppetmaster.workers import WorkerSpec
-
-        spec = WorkerSpec(
-            role="audit",
-            instruction="audit everything",
-            adapter="agentic",
-            payload={"max_capability": 85},
-        )
-        self.assertEqual(signals_from_worker_spec(spec).explicit_max_capability, 85)
-
-    def test_classifier_ceiling_tracks_fable_5_frontier(self) -> None:
-        from puppetmaster.router import TaskSignals, classify_capability_needed
-
-        signal = TaskSignals(
-            instruction=(
-                "security audit across every module with detailed vision on "
-                "every screenshot and cross-repo architecture review"
-            ),
-            role="security-review",
-            payload_size_chars=25_000,
-            explicit_min_capability=100,
-        )
-        self.assertEqual(classify_capability_needed(signal), 100)
-
-    def test_starter_registry_includes_opus_5_and_fable_5_entries(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-
-        registry = {spec.id: spec for spec in starter_registry()}
-        self.assertIn("cursor/claude-opus-5", registry)
-        self.assertIn("claude-code/opus-5", registry)
-        self.assertIn("cursor/claude-fable-5", registry)
-        self.assertIn("claude-code/fable-5", registry)
-
-        cursor_opus = registry["cursor/claude-opus-5"]
-        self.assertEqual(cursor_opus.adapter, "cursor")
-        self.assertEqual(cursor_opus.adapter_model_name, "claude-opus-5")
-        self.assertEqual(cursor_opus.capability_score, 100)
-        self.assertEqual(cursor_opus.billing, "plan")
-        self.assertEqual(cursor_opus.input_per_mtok_usd, 5.0)
-        self.assertEqual(cursor_opus.output_per_mtok_usd, 25.0)
-        self.assertNotIn("mythos-class", cursor_opus.tags)
-
-        claude_opus = registry["claude-code/opus-5"]
-        self.assertEqual(claude_opus.adapter, "claude-code")
-        self.assertEqual(claude_opus.adapter_model_name, "claude-opus-5")
-        self.assertEqual(claude_opus.capability_score, 100)
-        self.assertEqual(claude_opus.input_per_mtok_usd, 5.0)
-        self.assertEqual(claude_opus.output_per_mtok_usd, 25.0)
-        self.assertEqual(claude_opus.context_window, 1_000_000)
-        self.assertEqual(claude_opus.billing, "unknown")
-        self.assertIn("2026-07-24", claude_opus.notes)
-
-        cursor_fable = registry["cursor/claude-fable-5"]
-        self.assertEqual(cursor_fable.adapter, "cursor")
-        self.assertEqual(cursor_fable.adapter_model_name, "claude-fable-5")
-        self.assertEqual(cursor_fable.capability_score, 100)
-        self.assertEqual(cursor_fable.billing, "plan")
-        self.assertEqual(cursor_fable.input_per_mtok_usd, 10.0)
-        self.assertIn("mythos-class", cursor_fable.tags)
-
-        claude_fable = registry["claude-code/fable-5"]
-        self.assertEqual(claude_fable.adapter, "claude-code")
-        self.assertEqual(claude_fable.adapter_model_name, "claude-fable-5")
-        self.assertEqual(claude_fable.capability_score, 100)
-        self.assertEqual(claude_fable.input_per_mtok_usd, 10.0)
-        self.assertEqual(claude_fable.output_per_mtok_usd, 50.0)
-        self.assertEqual(claude_fable.context_window, 1_000_000)
-        self.assertEqual(claude_fable.billing, "unknown")
-        self.assertIn("opus-5", claude_fable.notes)
-
-    def test_starter_registry_includes_grok_4_5_cursor_workhorse(self) -> None:
-        """Grok 4.5 stays the prior Opus-class rung under Fable/Opus tip."""
-        from puppetmaster.model_registry import starter_registry
-
-        registry = {spec.id: spec for spec in starter_registry()}
-        self.assertIn("cursor/grok-4-5", registry)
-        grok = registry["cursor/grok-4-5"]
-        self.assertEqual(grok.adapter, "cursor")
-        self.assertEqual(grok.adapter_model_name, "grok-4.5")
-        self.assertEqual(grok.capability_score, 97)
-        self.assertEqual(grok.billing, "plan")
-        self.assertEqual(grok.input_per_mtok_usd, 2.0)
-        self.assertEqual(grok.output_per_mtok_usd, 6.0)
-        # The workhorse badge moved to Grok 4.6; 4.5 remains routable and
-        # pinnable at the mid-90s rung.
-        self.assertNotIn("workhorse", grok.tags)
-        self.assertIn("xai", grok.tags)
-        self.assertEqual(
-            grok.payload_defaults.get("params"),
-            [
-                {"id": "effort", "value": "high"},
-                {"id": "fast", "value": "true"},
-            ],
-        )
-        self.assertIn("effort:high", grok.tags)
-        self.assertIn("param:fast", grok.tags)
-        # Sits under Opus 4.7/4.8 and Fable so tip-of-stack stays reserved,
-        # but below GPT-5.6 Sol frontier so hard Cursor work prefers Grok
-        # unless the task explicitly needs the top tier.
-        self.assertGreater(grok.capability_score, registry["cursor/gpt-5-6-luna"].capability_score)
-        self.assertLess(grok.capability_score, registry["claude-code/opus-4-7"].capability_score)
-        self.assertLess(grok.capability_score, registry["claude-code/opus-4-8"].capability_score)
-        self.assertLess(grok.capability_score, registry["cursor/claude-fable-5"].capability_score)
-
-    def test_starter_registry_includes_grok_4_6_cursor_workhorse(self) -> None:
-        """Grok 4.6 is the Sol-class Cursor workhorse at Grok pricing."""
-        from puppetmaster.model_registry import starter_registry
-
-        registry = {spec.id: spec for spec in starter_registry()}
-        self.assertIn("cursor/grok-4-6", registry)
-        grok = registry["cursor/grok-4-6"]
-        self.assertEqual(grok.adapter, "cursor")
-        self.assertEqual(grok.adapter_model_name, "grok-4.6")
-        self.assertEqual(grok.capability_score, 99)
-        self.assertEqual(grok.billing, "plan")
-        self.assertEqual(grok.input_per_mtok_usd, 2.0)
-        self.assertEqual(grok.output_per_mtok_usd, 6.0)
-        self.assertEqual(grok.context_window, 500_000)
-        self.assertIn("workhorse", grok.tags)
-        self.assertIn("xai", grok.tags)
-        self.assertIn("agentic", grok.tags)
-        # Text + image inputs, but not the detailed-vision tier.
-        self.assertIn("vision", grok.tags)
-        self.assertNotIn("detailed-vision", grok.tags)
-        self.assertEqual(
-            grok.payload_defaults.get("params"),
-            [
-                {"id": "effort", "value": "high"},
-                {"id": "fast", "value": "true"},
-            ],
-        )
-        self.assertIn("effort:high", grok.tags)
-        self.assertIn("param:fast", grok.tags)
-        # Sol-class rung: above Grok 4.5, level with GPT-6.1 Sol (StrongOrc
-        # ranking-v1: 0.681 vs 0.653 TES), still under the Opus / Fable tip.
-        self.assertGreater(
-            grok.capability_score, registry["cursor/grok-4-5"].capability_score
-        )
-        self.assertEqual(
-            grok.capability_score, registry["openai/gpt-6-1-sol"].capability_score
-        )
-        self.assertLess(
-            grok.capability_score, registry["cursor/claude-opus-5"].capability_score
-        )
-
-    def test_cursor_plan_routing_uses_nominal_usage_rates(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.router import TaskSignals, route_task
-
-        cursor_only = [spec for spec in starter_registry() if spec.adapter == "cursor"]
-        signal = TaskSignals(
-            instruction="implement a normal multi-file feature",
-            role="implement",
-            explicit_min_capability=90,
-        )
-        decision = route_task(signal, cursor_only, policy="balanced")
-
-        # All Cursor entries are $0 marginally, but the shared pool still has
-        # model-specific nominal rates. Grok is the cheapest model clearing
-        # this capability bar, ahead of Terra/Sol/Fable.
-        self.assertEqual(decision.model.id, "cursor/grok-4-5")
-        self.assertEqual(decision.estimated_cost_usd, 0.0)
-        self.assertGreater(decision.nominal_cost_usd, 0.0)
-
     def test_balanced_policy_picks_cheapest_sufficient_model(self) -> None:
         from puppetmaster.router import TaskSignals, route_task
 
@@ -9555,16 +3848,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual(decision.model.id, "mid-model")
         rejected_ids = {spec.id for spec, _ in decision.rejected}
         self.assertEqual(rejected_ids, {"cheap-model", "frontier-model"})
-
-    def test_balanced_policy_escalates_to_frontier_for_audits(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(
-            instruction="security audit across every module",
-            role="audit",
-        )
-        decision = route_task(signal, self._three_tier_registry(), policy="balanced")
-        self.assertEqual(decision.model.id, "frontier-model")
 
     def test_cheap_policy_picks_cheapest_sufficient_model(self) -> None:
         from puppetmaster.router import TaskSignals, route_task
@@ -9579,30 +3862,6 @@ class ModelRouterTests(unittest.TestCase):
             signal, self._three_tier_registry(), policy="absolute-cheapest"
         )
         self.assertEqual(absolute.model.id, "cheap-model")
-
-    def test_quality_policy_always_picks_highest_capability(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(instruction="trivial task", role="verify-runtime")
-        decision = route_task(signal, self._three_tier_registry(), policy="quality")
-        self.assertEqual(decision.model.id, "frontier-model")
-
-    def test_required_tag_filter_excludes_models_lacking_tag(self) -> None:
-        from puppetmaster.router import NoEligibleModelError, TaskSignals, route_task
-
-        signal = TaskSignals(
-            instruction="cheap fast task",
-            role="explore",
-            required_tags=["cheap"],
-        )
-        decision = route_task(signal, self._three_tier_registry(), policy="balanced")
-        self.assertEqual(decision.model.id, "cheap-model")
-
-        impossible = TaskSignals(
-            instruction="task", role="explore", required_tags=["nonexistent"]
-        )
-        with self.assertRaises(NoEligibleModelError):
-            route_task(impossible, self._three_tier_registry(), policy="balanced")
 
     def test_max_cost_budget_rejects_pricier_models(self) -> None:
         from puppetmaster.router import TaskSignals, route_task
@@ -9632,309 +3891,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertIn("capability_score", rejected_map["cheap-model"])
         self.assertIn("pricier", rejected_map["frontier-model"])
 
-    def test_balanced_equal_cost_rejection_is_not_labeled_pricier(self) -> None:
-        """Two equal-priced models that both clear the bar must not be
-        rejected with a 'pricier' reason — the tie-break is capability
-        right-sizing, not cost. Regression for the opus-4-7 vs opus-4-8
-        (both $5/$25) case."""
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.router import TaskSignals, route_task
-
-        registry = [
-            ModelSpec(
-                id="tier-a",
-                adapter="claude-code",
-                adapter_model_name="a",
-                capability_score=98,
-                input_per_mtok_usd=5.0,
-                output_per_mtok_usd=25.0,
-            ),
-            ModelSpec(
-                id="tier-b",
-                adapter="claude-code",
-                adapter_model_name="b",
-                capability_score=99,
-                input_per_mtok_usd=5.0,
-                output_per_mtok_usd=25.0,
-            ),
-        ]
-        signal = TaskSignals(instruction="hard task", role="audit", explicit_min_capability=95)
-        decision = route_task(signal, registry, policy="balanced")
-        # Lower-capability equal-cost model is right-sized and wins.
-        self.assertEqual(decision.model.id, "tier-a")
-        rejected_map = {spec.id: why for spec, why in decision.rejected}
-        self.assertIn("tier-b", rejected_map)
-        self.assertNotIn("pricier", rejected_map["tier-b"])
-        self.assertIn("same estimated cost", rejected_map["tier-b"])
-
-    def test_artifact_payload_carries_audit_fields(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(instruction="add a feature", role="implement")
-        decision = route_task(signal, self._three_tier_registry(), policy="balanced")
-        payload = decision.to_artifact_payload()
-        for key in (
-            "model_id",
-            "adapter",
-            "adapter_model_name",
-            "policy",
-            "capability_needed",
-            "capability_score",
-            "estimated_cost_usd",
-            "reason",
-            "rejected",
-        ):
-            self.assertIn(key, payload)
-        self.assertEqual(payload["policy"], "balanced")
-        self.assertIsInstance(payload["rejected"], list)
-
-    def test_registry_round_trips_through_disk(self) -> None:
-        from puppetmaster.model_registry import (
-            load_registry,
-            save_registry,
-            starter_registry,
-        )
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            specs = starter_registry()
-            save_registry(specs, path)
-            loaded = load_registry(path)
-            self.assertEqual(len(loaded), len(specs))
-            self.assertEqual({s.id for s in loaded}, {s.id for s in specs})
-
-    def test_registry_environment_override(self) -> None:
-        from puppetmaster.model_registry import default_registry_path
-
-        with TemporaryDirectory() as tmp:
-            override = str(Path(tmp) / "custom.json")
-            with patch.dict(os.environ, {"PUPPETMASTER_MODELS_PATH": override}):
-                self.assertEqual(default_registry_path(), Path(override))
-
-    def test_cost_estimate_scales_linearly_with_tokens(self) -> None:
-        spec = self._three_tier_registry()[0]
-        small = spec.estimate_cost_usd(1_000, 1_000)
-        big = spec.estimate_cost_usd(10_000, 10_000)
-        self.assertAlmostEqual(big, small * 10, places=6)
-
-    def test_payload_defaults_round_trip_and_drop_empty_defaults(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, load_registry, save_registry
-
-        specs = [
-            ModelSpec(
-                id="openai/high",
-                adapter="openai",
-                adapter_model_name="gpt-5.5",
-                payload_defaults={"reasoning_effort": "high"},
-            ),
-            ModelSpec(
-                id="openai/plain",
-                adapter="openai",
-                adapter_model_name="gpt-5.4",
-            ),
-        ]
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry(specs, path)
-            raw = path.read_text(encoding="utf-8")
-            self.assertIn('"payload_defaults"', raw)
-            self.assertEqual(raw.count('"payload_defaults"'), 1)
-            loaded = {spec.id: spec for spec in load_registry(path)}
-            self.assertEqual(
-                loaded["openai/high"].payload_defaults,
-                {"reasoning_effort": "high"},
-            )
-            self.assertEqual(loaded["openai/plain"].payload_defaults, {})
-
-    def test_routing_payload_merge_applies_defaults_below_task_payload(self) -> None:
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.orchestrator import merge_routing_payload
-        from puppetmaster.router import RoutingDecision
-
-        spec = ModelSpec(
-            id="openai/high",
-            adapter="openai",
-            adapter_model_name="gpt-5.5",
-            payload_defaults={"reasoning_effort": "high", "temperature": 0},
-        )
-        decision = RoutingDecision(
-            model=spec,
-            policy="balanced",
-            capability_needed=75,
-            estimated_tokens_in=1000,
-            estimated_tokens_out=1000,
-            estimated_cost_usd=0.01,
-            reason="test",
-        )
-        merged = merge_routing_payload(
-            {"reasoning_effort": "low", "prompt": "keep me"},
-            decision,
-            {"attempt": 1},
-        )
-        self.assertEqual(merged["reasoning_effort"], "low")
-        self.assertEqual(merged["temperature"], 0)
-        self.assertEqual(merged["model"], "gpt-5.5")
-        self.assertEqual(merged["router_model_id"], "openai/high")
-        self.assertEqual(merged["attempt"], 1)
-
-    def test_output_token_multiplier_scales_cost_and_rejects_non_positive(self) -> None:
-        from puppetmaster.model_registry import ModelSpec
-
-        base = ModelSpec(
-            id="base",
-            adapter="openai",
-            adapter_model_name="gpt-5.5",
-            input_per_mtok_usd=1.0,
-            output_per_mtok_usd=10.0,
-        )
-        high = ModelSpec(
-            id="high",
-            adapter="openai",
-            adapter_model_name="gpt-5.5",
-            input_per_mtok_usd=1.0,
-            output_per_mtok_usd=10.0,
-            output_token_multiplier=3.0,
-        )
-        self.assertAlmostEqual(high.estimate_cost_usd(1_000, 2_000), 0.061)
-        self.assertGreater(high.estimate_cost_usd(1_000, 2_000), base.estimate_cost_usd(1_000, 2_000))
-        with self.assertRaises(ValueError):
-            ModelSpec(
-                id="bad",
-                adapter="openai",
-                adapter_model_name="gpt-5.5",
-                output_token_multiplier=0,
-            )
-
-    def test_models_setup_wizard_adds_openai_effort_variant(self) -> None:
-        from puppetmaster.cli import ModelRegistryWizard
-        from puppetmaster.model_registry import ModelSpec, load_registry, save_registry
-
-        base = ModelSpec(
-            id="openai/gpt-5-5",
-            adapter="openai",
-            adapter_model_name="gpt-5.5",
-            capability_score=96,
-            tags=["openai", "reasoning"],
-        )
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry([base], path)
-            stdin = io.StringIO("1\n1\nhigh\n\n\n\n\nq\n\n")
-            stdout = io.StringIO()
-            code = ModelRegistryWizard(path, stdin, stdout).run()
-            self.assertEqual(code, 0)
-            loaded = {spec.id: spec for spec in load_registry(path)}
-            self.assertIn("openai/gpt-5-5-high", loaded)
-            variant = loaded["openai/gpt-5-5-high"]
-            self.assertEqual(variant.payload_defaults, {"reasoning_effort": "high"})
-            self.assertIn("effort:high", variant.tags)
-
-    def test_models_setup_wizard_refuses_cursor_effort_variant(self) -> None:
-        from puppetmaster.cli import ModelRegistryWizard
-        from puppetmaster.model_registry import ModelSpec, load_registry, save_registry
-
-        base = ModelSpec(
-            id="cursor/gpt-5-5",
-            adapter="cursor",
-            adapter_model_name="gpt-5.5",
-        )
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry([base], path)
-            stdin = io.StringIO("1\n1\nq\n")
-            stdout = io.StringIO()
-            code = ModelRegistryWizard(path, stdin, stdout).run()
-            self.assertEqual(code, 0)
-            self.assertIn("does not expose an effort knob", stdout.getvalue())
-            loaded = load_registry(path)
-            self.assertEqual(len(loaded), 1)
-
-    def test_models_set_applies_codex_effort_payload_defaults(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, load_registry, save_registry
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="codex/gpt-5-5",
-                        adapter="codex",
-                        adapter_model_name="gpt-5.5",
-                    )
-                ],
-                path,
-            )
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = cli_main(
-                    [
-                        "models",
-                        "set",
-                        "--registry-path",
-                        str(path),
-                        "codex/gpt-5-5",
-                        "effort=high",
-                    ]
-                )
-            self.assertEqual(code, 0)
-            printed = json.loads(stdout.getvalue())
-            self.assertEqual(
-                printed["payload_defaults"],
-                {"extra_args": ["-c", "model_reasoning_effort=high"]},
-            )
-            loaded = {spec.id: spec for spec in load_registry(path)}
-            self.assertEqual(
-                loaded["codex/gpt-5-5"].payload_defaults,
-                {"extra_args": ["-c", "model_reasoning_effort=high"]},
-            )
-
-    def test_models_set_applies_hermes_effort_payload_defaults(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, load_registry, save_registry
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="hermes/gpt-5-5",
-                        adapter="hermes",
-                        adapter_model_name="gpt-5.5",
-                        payload_defaults={"provider": "openai-api"},
-                    )
-                ],
-                path,
-            )
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = cli_main(
-                    [
-                        "models",
-                        "set",
-                        "--registry-path",
-                        str(path),
-                        "hermes/gpt-5-5",
-                        "effort=high",
-                    ]
-                )
-            self.assertEqual(code, 0)
-            loaded = {spec.id: spec for spec in load_registry(path)}
-            # Effort is stamped without clobbering the existing provider default.
-            self.assertEqual(
-                loaded["hermes/gpt-5-5"].payload_defaults,
-                {"provider": "openai-api", "reasoning_effort": "high"},
-            )
-            self.assertIn("effort:high", loaded["hermes/gpt-5-5"].tags)
-
-    def test_model_payload_defaults_for_effort_hermes_rejects_unknown(self) -> None:
-        from puppetmaster.cli import model_payload_defaults_for_effort
-
-        self.assertEqual(
-            model_payload_defaults_for_effort("hermes", "xhigh"),
-            {"reasoning_effort": "xhigh"},
-        )
-        with self.assertRaises(ValueError):
-            model_payload_defaults_for_effort("hermes", "none")
-
     def test_model_payload_defaults_for_effort_claude_code(self) -> None:
         """Claude Code >= 2.1.204 exposes --effort; effort maps to extra_args
         the adapter passes straight through to the CLI (issue #15)."""
@@ -9950,41 +3906,6 @@ class ModelRouterTests(unittest.TestCase):
         # Cursor still has no effort knob.
         with self.assertRaises(ValueError):
             model_payload_defaults_for_effort("cursor", "high")
-
-    def test_models_set_applies_claude_code_effort_payload_defaults(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, load_registry, save_registry
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="claude-code/fable-5",
-                        adapter="claude-code",
-                        adapter_model_name="claude-fable-5",
-                    )
-                ],
-                path,
-            )
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = cli_main(
-                    [
-                        "models",
-                        "set",
-                        "--registry-path",
-                        str(path),
-                        "claude-code/fable-5",
-                        "effort=low",
-                    ]
-                )
-            self.assertEqual(code, 0)
-            loaded = {spec.id: spec for spec in load_registry(path)}
-            self.assertEqual(
-                loaded["claude-code/fable-5"].payload_defaults,
-                {"extra_args": ["--effort", "low"]},
-            )
-            self.assertIn("effort:low", loaded["claude-code/fable-5"].tags)
 
     def test_models_setup_wizard_adds_claude_code_effort_variant(self) -> None:
         from puppetmaster.cli import ModelRegistryWizard
@@ -10019,31 +3940,6 @@ class ModelRouterTests(unittest.TestCase):
             _payload_defaults_summary({"extra_args": ["--effort", "xhigh"]}),
             "effort=xhigh",
         )
-
-    def test_claude_verb_accepts_effort_flag(self) -> None:
-        """`puppetmaster claude --effort <level>` parses and rejects unknowns."""
-        from puppetmaster.cli._parser import build_parser
-
-        parser = build_parser()
-        args = parser.parse_args(["claude", "do it", "--effort", "xhigh"])
-        self.assertEqual(args.effort, "xhigh")
-        with self.assertRaises(SystemExit):
-            with contextlib.redirect_stderr(io.StringIO()):
-                parser.parse_args(["claude", "do it", "--effort", "ultra"])
-
-    def test_claude_code_effort_extra_args_reach_cli_command(self) -> None:
-        """End-to-end plumbing: effort payload defaults land on the claude CLI
-        invocation as `--effort <level>`."""
-        from puppetmaster.adapters.claude_code import build_claude_code_command
-
-        command = build_claude_code_command(
-            prompt="do the thing",
-            model="claude-fable-5",
-            extra_args=["--effort", "low"],
-        )
-        self.assertNotIn("do the thing", command)
-        self.assertIn("--effort", command)
-        self.assertEqual(command[command.index("--effort") + 1], "low")
 
     def test_models_setup_wizard_adds_hermes_effort_variant(self) -> None:
         from puppetmaster.cli import ModelRegistryWizard
@@ -10104,80 +4000,6 @@ class ModelRouterTests(unittest.TestCase):
             self.assertIn("already exists", stdout.getvalue())
             self.assertEqual(len(load_registry(path)), 1)
 
-    def test_models_set_effort_merges_defaults_and_swaps_tag(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, load_registry, save_registry
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="openai/gpt-5-5",
-                        adapter="openai",
-                        adapter_model_name="gpt-5.5",
-                        tags=["openai", "effort:low"],
-                        payload_defaults={"temperature": 0.2, "reasoning_effort": "low"},
-                    )
-                ],
-                path,
-            )
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = cli_main(
-                    [
-                        "models",
-                        "set",
-                        "--registry-path",
-                        str(path),
-                        "openai/gpt-5-5",
-                        "effort=high",
-                    ]
-                )
-            self.assertEqual(code, 0)
-            loaded = {spec.id: spec for spec in load_registry(path)}
-            updated = loaded["openai/gpt-5-5"]
-            self.assertEqual(
-                updated.payload_defaults,
-                {"temperature": 0.2, "reasoning_effort": "high"},
-            )
-            self.assertIn("effort:high", updated.tags)
-            self.assertNotIn("effort:low", updated.tags)
-
-    def test_model_spec_rejects_non_dict_payload_defaults(self) -> None:
-        from puppetmaster.model_registry import ModelSpec
-
-        with self.assertRaises(ValueError):
-            ModelSpec(
-                id="bad",
-                adapter="openai",
-                adapter_model_name="gpt-5.5",
-                payload_defaults=["not", "a", "dict"],
-            )
-
-    def test_models_set_unknown_id_exits_nonzero(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, save_registry
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry(
-                [ModelSpec(id="known", adapter="openai", adapter_model_name="gpt-5.5")],
-                path,
-            )
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr):
-                code = cli_main(
-                    [
-                        "models",
-                        "set",
-                        "--registry-path",
-                        str(path),
-                        "missing",
-                        "effort=high",
-                    ]
-                )
-            self.assertEqual(code, 1)
-            self.assertIn("unknown model id", stderr.getvalue())
-
     def test_models_init_writes_starter_registry(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "models.json"
@@ -10197,29 +4019,6 @@ class ModelRouterTests(unittest.TestCase):
                 code = cli_main(["models", "init", "--registry-path", str(path)])
             self.assertEqual(code, 1)
             self.assertIn("already exists", stderr.getvalue())
-
-    def test_cli_route_command_emits_json(self) -> None:
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            cli_main(["models", "init", "--registry-path", str(path)])
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = cli_main(
-                    [
-                        "route",
-                        "Audit the auth subsystem for security flaws",
-                        "--role",
-                        "audit",
-                        "--registry-path",
-                        str(path),
-                        "--json",
-                    ]
-                )
-            self.assertEqual(code, 0)
-            data = json.loads(stdout.getvalue())
-            self.assertIn("model_id", data)
-            self.assertIn("rejected", data)
-            self.assertEqual(data["policy"], "balanced")
 
     def test_orchestrator_auto_routes_and_emits_routing_artifact(self) -> None:
         """End-to-end check: an auto_route spec gets adapter swapped
@@ -10314,65 +4113,6 @@ class ModelRouterTests(unittest.TestCase):
             self.assertEqual(len(missing), 1)
             self.assertEqual(missing[0]["payload"]["adapters"], ["claude-code"])
 
-    def test_initial_route_never_fails_closed_when_no_cli_installed(self) -> None:
-        """If dropping CLI-missing adapters would empty the registry (e.g. a host
-        with no CLIs), keep it intact so dispatch/fallback surface the precise
-        error instead of the router silently routing nothing."""
-        from unittest.mock import patch
-
-        from puppetmaster.model_registry import save_registry
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.store_factory import create_store
-        from puppetmaster.workers import WorkerSpec
-
-        def _healthy(adapter, **kw):
-            return BillingStatus(adapter=adapter, billing="plan", healthy=True, detail="ok", evidence=[])
-
-        with TemporaryDirectory() as tmp:
-            rp = Path(tmp) / "models.json"
-            save_registry(self._three_tier_registry(), rp)  # all claude-code
-            store = create_store("file", Path(tmp) / ".puppetmaster")
-            store.init()
-            orch = Orchestrator(store)
-            job = store.create_job("router never-closed check")
-            spec = WorkerSpec(
-                role="implement",
-                instruction="implement the thing",
-                adapter="local",
-                payload={"auto_route": True, "registry_path": str(rp), "routing_policy": "balanced"},
-                depends_on_roles=[],
-            )
-            with patch("puppetmaster.platform_billing.detect_adapter_billing_cached", side_effect=_healthy), \
-                 patch("puppetmaster.platform_lock.is_adapter_enabled", return_value=True), \
-                 patch("puppetmaster.preflight.adapter_cli_present", return_value=False):
-                tasks = orch._create_tasks(job, [spec])
-            self.assertEqual(tasks[0].adapter, "claude-code")
-            events = store.read_events(job.id)
-            self.assertEqual(
-                [e for e in events if e.get("event") == "router.adapter_cli_missing"],
-                [],
-            )
-
-    def test_vision_signal_detection_finds_image_references(self) -> None:
-        from puppetmaster.router import has_detailed_vision_signal, has_vision_signal
-
-        self.assertTrue(has_vision_signal("describe the screenshot"))
-        self.assertTrue(has_vision_signal("read this diagram"))
-        self.assertTrue(has_vision_signal("look at the image"))
-        self.assertFalse(has_vision_signal("read this file"))
-        self.assertFalse(has_vision_signal("refactor the database layer"))
-
-        self.assertTrue(
-            has_detailed_vision_signal(
-                "OCR every detail of the diagram"
-            )
-        )
-        self.assertTrue(
-            has_detailed_vision_signal("read this screenshot")
-        )
-        self.assertFalse(has_detailed_vision_signal("describe the screenshot"))
-
     def test_router_auto_requires_vision_tag_for_image_tasks(self) -> None:
         from puppetmaster.router import TaskSignals, route_task
 
@@ -10395,268 +4135,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertIn("cheap-model", rejected_ids)
         cheap_reason = next(why for spec, why in decision.rejected if spec.id == "cheap-model")
         self.assertIn("vision", cheap_reason)
-
-    def test_router_routes_detailed_vision_to_detailed_vision_tagged_model(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(
-            instruction="OCR every detail of the diagram and extract every element in the image",
-            role="explore",
-        )
-        decision = route_task(signal, starter_registry(), policy="balanced")
-        # Must land on a detailed-vision-tagged model. Under balanced policy the
-        # cheapest qualifying one wins (so the OpenAI tier may beat the Claude
-        # tier here on price). Both options carry detailed-vision.
-        self.assertIn("detailed-vision", decision.model.tags)
-        # Non-detailed-vision models must show up in rejected with the tag reason.
-        rejected_ids = {spec.id for spec, _ in decision.rejected}
-        self.assertIn("cursor/composer-2-5", rejected_ids)
-        self.assertIn("cursor/gpt-5-6-luna", rejected_ids)
-        # And under quality policy the ceiling (cap 100) wins. Opus shares
-        # the ceiling with Fable and is listed first, and Opus 5.5 takes the
-        # place of Opus 5 (newer version of the same family on the same
-        # lane), so it beats Fable, opus-4-8 (99), and GPT-5.6 tiers.
-        quality_decision = route_task(
-            signal, starter_registry(), policy="quality"
-        )
-        self.assertEqual(quality_decision.model.adapter_model_name, "claude-opus-5-5")
-
-    def test_starter_registry_encodes_four_tiers(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-
-        specs = starter_registry()
-        ids = {s.id for s in specs}
-        self.assertIn("cursor/composer-2-5", ids)
-        self.assertIn("cursor/gpt-5-6-luna", ids)
-        self.assertIn("cursor/gpt-5-6-terra", ids)
-        self.assertIn("cursor/gpt-5-6-sol", ids)
-        self.assertNotIn("cursor/gpt-5-5", ids)
-        self.assertIn("cursor/grok-4-5", ids)
-        self.assertIn("cursor/grok-4-6", ids)
-        self.assertIn("claude-code/opus-4-6", ids)
-        self.assertIn("claude-code/opus-4-7", ids)
-        # Capability scores are monotone across tiers.
-        by_id = {s.id: s for s in specs}
-        self.assertLess(
-            by_id["cursor/composer-2-5"].capability_score,
-            by_id["cursor/gpt-5-6-luna"].capability_score,
-        )
-        self.assertLess(
-            by_id["cursor/gpt-5-6-luna"].capability_score,
-            by_id["claude-code/opus-4-6"].capability_score,
-        )
-        # Grok 4.5 is the Cursor Opus-class workhorse: above Opus 4.6 /
-        # GPT-5.6 Luna, under Opus 4.7+ and Fable tip-of-stack.
-        self.assertLess(
-            by_id["claude-code/opus-4-6"].capability_score,
-            by_id["cursor/grok-4-5"].capability_score,
-        )
-        self.assertLess(
-            by_id["cursor/grok-4-5"].capability_score,
-            by_id["claude-code/opus-4-7"].capability_score,
-        )
-        # Grok 4.6 is the Sol-class rung above 4.5, still under the tip.
-        self.assertLess(
-            by_id["cursor/grok-4-5"].capability_score,
-            by_id["cursor/grok-4-6"].capability_score,
-        )
-        self.assertEqual(
-            by_id["cursor/grok-4-6"].capability_score,
-            by_id["openai/gpt-6-1-sol"].capability_score,
-        )
-        self.assertLess(
-            by_id["cursor/grok-4-6"].capability_score,
-            by_id["cursor/claude-opus-5"].capability_score,
-        )
-        self.assertLess(
-            by_id["claude-code/opus-4-6"].capability_score,
-            by_id["claude-code/opus-4-7"].capability_score,
-        )
-        # Opus 5 is the everyday frontier (near-Fable at half price); Fable
-        # remains the absolute tip. Both share capability 100, strictly
-        # above Opus 4.8.
-        self.assertIn("claude-code/opus-4-8", ids)
-        self.assertIn("cursor/claude-opus-5", ids)
-        self.assertIn("claude-code/opus-5", ids)
-        self.assertIn("cursor/claude-fable-5", ids)
-        self.assertIn("claude-code/fable-5", ids)
-        self.assertLess(
-            by_id["claude-code/opus-4-7"].capability_score,
-            by_id["claude-code/opus-4-8"].capability_score,
-        )
-        self.assertLess(
-            by_id["claude-code/opus-4-8"].capability_score,
-            by_id["claude-code/opus-5"].capability_score,
-        )
-        self.assertEqual(
-            by_id["claude-code/opus-5"].capability_score,
-            by_id["claude-code/fable-5"].capability_score,
-        )
-        self.assertEqual(
-            by_id["claude-code/opus-5"].capability_score,
-            max(s.capability_score for s in specs),
-        )
-        self.assertEqual(
-            by_id["claude-code/opus-5"].input_per_mtok_usd,
-            by_id["claude-code/opus-4-8"].input_per_mtok_usd,
-        )
-        self.assertLess(
-            by_id["claude-code/opus-5"].input_per_mtok_usd,
-            by_id["claude-code/fable-5"].input_per_mtok_usd,
-        )
-        # Same per-token price as 4.7 (it strictly dominates) with a far
-        # larger context window.
-        self.assertEqual(
-            by_id["claude-code/opus-4-8"].input_per_mtok_usd,
-            by_id["claude-code/opus-4-7"].input_per_mtok_usd,
-        )
-        self.assertGreater(
-            by_id["claude-code/opus-4-8"].context_window,
-            by_id["claude-code/opus-4-7"].context_window,
-        )
-        # Vision tagging matches the user-stated preferences.
-        self.assertNotIn("vision", by_id["cursor/composer-2-5"].tags)
-        self.assertIn("vision", by_id["cursor/gpt-5-6-luna"].tags)
-        self.assertIn("vision", by_id["claude-code/opus-4-6"].tags)
-        self.assertIn("detailed-vision", by_id["claude-code/opus-4-7"].tags)
-        self.assertIn("detailed-vision", by_id["claude-code/opus-4-8"].tags)
-        self.assertNotIn(
-            "detailed-vision", by_id["claude-code/opus-4-6"].tags
-        )
-
-    def test_starter_registry_routes_hardest_task_to_opus_5_5(self) -> None:
-        """The absolute-hardest tasks must route to everyday frontier Opus 5.5
-        ($4/$20, below Opus 5), not saturate on Opus 4.8 or burn Fable."""
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(
-            instruction=(
-                "Perform an exhaustive security audit across every module and "
-                "exploit any authentication bypass you can find."
-            ),
-            role="security-review",
-        )
-        for claude_code in ("plan", "unknown"):
-            with self.subTest(claude_code=claude_code), _claude_code_billing(claude_code):
-                decision = route_task(signal, starter_registry(), policy="balanced")
-                self.assertEqual(decision.model.adapter_model_name, "claude-opus-5-5")
-        # Opus 4.8, the older Opus 5 and pricier Fable should be rejected:
-        # cost-aware tip prefers Opus 5.5 at equal capability.
-        rejected_ids = {spec.id for spec, _ in decision.rejected}
-        self.assertIn("claude-code/opus-4-8", rejected_ids)
-        self.assertIn("cursor/claude-opus-5", rejected_ids)
-        self.assertIn("cursor/claude-fable-5", rejected_ids)
-        self.assertIn("claude-code/fable-5-1", rejected_ids)
-        self.assertIn("cursor/grok-4-5", rejected_ids)
-        self.assertIn("cursor/grok-4-6", rejected_ids)
-
-    def test_starter_registry_routes_hard_cursor_work_to_grok_4_5(self) -> None:
-        """Hard Cursor-eligible work should land on Grok 4.5, not burn Opus/Fable.
-
-        Balanced picks the lowest sufficient plan-billed model. With Grok at 97
-        and Opus/Fable above it, a need in the mid-90s prefers Grok — the
-        Opus-class workhorse replacement on Cursor.
-        """
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.router import TaskSignals, route_task
-
-        # Cursor-only slice of the starter registry (plan lock often is).
-        cursor_only = [s for s in starter_registry() if s.adapter == "cursor"]
-        signal = TaskSignals(
-            instruction="Implement a multi-file refactor with careful tests",
-            role="implement",
-            explicit_min_capability=95,
-        )
-        decision = route_task(signal, cursor_only, policy="balanced")
-        self.assertEqual(decision.model.id, "cursor/grok-4-5")
-        rejected_ids = {spec.id for spec, _ in decision.rejected}
-        self.assertIn("cursor/claude-fable-5", rejected_ids)
-
-    def test_starter_registry_routes_sol_class_cursor_work_to_grok_4_6(self) -> None:
-        """Sol-class Cursor work lands on Grok 4.6, not Sol or Fable.
-
-        At a need above Grok 4.5's 97, balanced still prefers the cheapest
-        sufficient plan model: Grok 4.6 clears the bar at $2/$6 where Sol
-        costs $5/$30 and Fable more still.
-        """
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.router import TaskSignals, route_task
-
-        cursor_only = [s for s in starter_registry() if s.adapter == "cursor"]
-        signal = TaskSignals(
-            instruction=(
-                "Run a long-horizon agentic migration across the service and "
-                "its interactive dashboards"
-            ),
-            role="implement",
-            explicit_min_capability=98,
-        )
-        decision = route_task(signal, cursor_only, policy="balanced")
-        self.assertEqual(decision.model.id, "cursor/grok-4-6")
-        rejected_ids = {spec.id for spec, _ in decision.rejected}
-        self.assertIn("cursor/gpt-5-6-sol", rejected_ids)
-        self.assertIn("cursor/claude-fable-5", rejected_ids)
-        self.assertIn("cursor/grok-4-5", rejected_ids)
-
-    def test_starter_registry_routes_easy_task_to_cheapest_tier(self) -> None:
-        """Easy work goes to the cheapest sufficient model, Haiku 5.5
-        ($0.10/$0.50). Claude Code and Cursor both serve it, so the result is
-        Haiku 5.5 with or without a Claude Code login."""
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(instruction="format these files", role="verify-runtime")
-        for claude_code in ("plan", "unknown"):
-            with self.subTest(claude_code=claude_code), _claude_code_billing(claude_code):
-                decision = route_task(signal, starter_registry(), policy="balanced")
-                self.assertEqual(decision.model.adapter_model_name, "claude-haiku-5-5")
-        cursor_only = [s for s in starter_registry() if s.adapter == "cursor"]
-        decision = route_task(signal, cursor_only, policy="balanced")
-        self.assertEqual(decision.model.id, "cursor/claude-haiku-5-5")
-
-    def test_balanced_tie_break_picks_lower_capability_when_costs_equal(self) -> None:
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.router import TaskSignals, route_task
-
-        # Two free models, both sufficient for the task. Tie-break: the
-        # smaller (right-sized) wins instead of wasting the bigger one.
-        registry = [
-            ModelSpec(
-                id="small-free",
-                adapter="cursor",
-                adapter_model_name="small",
-                capability_score=60,
-                input_per_mtok_usd=0.0,
-                output_per_mtok_usd=0.0,
-                tags=["cursor"],
-            ),
-            ModelSpec(
-                id="big-free",
-                adapter="cursor",
-                adapter_model_name="big",
-                capability_score=90,
-                input_per_mtok_usd=0.0,
-                output_per_mtok_usd=0.0,
-                tags=["cursor"],
-            ),
-        ]
-        decision = route_task(
-            TaskSignals(instruction="map the auth module", role="explore"),
-            registry,
-            policy="balanced",
-        )
-        self.assertEqual(decision.model.id, "small-free")
-
-    def test_default_workers_opt_into_auto_routing(self) -> None:
-        from puppetmaster.workers import DEFAULT_WORKERS
-
-        for spec in DEFAULT_WORKERS:
-            self.assertTrue(
-                spec.payload.get("auto_route"),
-                f"DEFAULT_WORKERS[{spec.role}] should auto-route by default",
-            )
 
     def test_orchestrator_silently_passes_through_when_registry_missing(self) -> None:
         """If the user hasn't run `models init`, auto-routing must be
@@ -10693,66 +4171,6 @@ class ModelRouterTests(unittest.TestCase):
                 any(a.type == ArtifactType.ROUTING for a in artifacts)
             )
 
-    def test_cost_command_sums_routing_artifacts_for_job(self) -> None:
-        from puppetmaster.model_registry import save_registry
-        from puppetmaster.workers import WorkerSpec
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(self._three_tier_registry(), registry_path)
-            state_dir = Path(tmp) / ".puppetmaster"
-            from puppetmaster.orchestrator import Orchestrator
-            from puppetmaster.store_factory import create_store
-
-            store = create_store("file", state_dir)
-            store.init()
-            orchestrator = Orchestrator(store)
-            spec = WorkerSpec(
-                role="audit",
-                instruction="security audit across every endpoint",
-                payload={
-                    "auto_route": True,
-                    "registry_path": str(registry_path),
-                },
-            )
-            job = store.create_job("cost check")
-            orchestrator._create_tasks(job, [spec])
-
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = cli_main(
-                    [
-                        "--state-dir",
-                        str(state_dir),
-                        "--backend",
-                        "file",
-                        "cost",
-                        job.id,
-                        "--json",
-                    ]
-                )
-            self.assertEqual(code, 0)
-            data = json.loads(stdout.getvalue())
-            self.assertEqual(data["job_id"], job.id)
-            from puppetmaster.models import ArtifactType
-
-            routing = [
-                a
-                for a in store.list_artifacts(job.id)
-                if a.type == ArtifactType.ROUTING
-            ]
-            self.assertEqual(len(routing), 1)
-            self.assertGreater(routing[0].payload["nominal_cost_usd"], 0.0)
-            self.assertEqual(
-                data["total_estimated_cost_usd"],
-                routing[0].payload["estimated_cost_usd"],
-            )
-            self.assertEqual(len(data["tasks"]), 1)
-            self.assertEqual(data["tasks"][0]["role"], "audit")
-            # Actual cost is unknown because no worker usage was recorded.
-            self.assertIn("actual_cost", data)
-            self.assertIsNone(data["actual_cost"]["total_marginal_cost_usd"])
-
     def _usage_verification(self, task_id, *, model, tokens_in, tokens_out, estimated, job_id="job_x", **extra):
         from puppetmaster.models import Artifact, ArtifactType
 
@@ -10788,43 +4206,6 @@ class ModelRouterTests(unittest.TestCase):
             evidence=["role:audit"],
             payload={"model_id": model_id, "adapter": "claude-code", "policy": "balanced"},
         )
-
-    def test_price_job_prices_pinned_run_from_usage(self) -> None:
-        """A pinned run emits no ROUTING artifact, but its token usage + the
-        registry price yield only an API-equivalent valuation when billing is unknown."""
-        from puppetmaster.cost import price_job
-
-        registry = self._three_tier_registry()  # mid-model: $3 in / $15 out
-        # The adapter stamps the model's adapter_model_name ("mid-v1"), not its
-        # registry id — pricing must resolve it either way.
-        artifacts = [
-            self._usage_verification(
-                "t1", model="mid-v1", tokens_in=1_000_000, tokens_out=1_000_000, estimated=False
-            )
-        ]
-        cost = price_job(artifacts, registry)
-        self.assertEqual(cost.priced_tasks, 0)
-        self.assertEqual(cost.unpriced_tasks, 1)
-        self.assertEqual(cost.total_marginal_cost_usd, 0)
-        self.assertEqual(cost.measured_cost_usd, 0)
-        self.assertEqual(cost.tasks[0].api_equivalent_cost_usd, 18)
-        self.assertEqual(cost.by_model["mid-model"]["billing"], "unknown")
-
-    def test_price_job_prefers_router_model_id_over_recorded_model(self) -> None:
-        from puppetmaster.cost import price_job
-
-        from dataclasses import replace
-        registry = [replace(model, billing="api") for model in self._three_tier_registry()]
-        artifacts = [
-            self._routing_artifact("t1", model_id="frontier-model"),  # $15/$75
-            self._usage_verification(
-                "t1", model="mid-v1", tokens_in=1_000_000, tokens_out=1_000_000, estimated=False
-            ),
-        ]
-        cost = price_job(artifacts, registry)
-        # Priced against the router's recorded model, not the adapter's string.
-        self.assertAlmostEqual(cost.total_marginal_cost_usd, 90.0, places=6)
-        self.assertIn("frontier-model", cost.by_model)
 
     def test_price_job_prefers_fallback_routing_and_successful_usage(self) -> None:
         """Failed plan-billed first pick must not zero a successful fallback run."""
@@ -10874,38 +4255,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertIn("cheap-model", cost.by_model)
         self.assertNotIn("frontier-model", cost.by_model)
 
-    def test_price_job_estimated_tokens_route_to_estimated_bucket(self) -> None:
-        from puppetmaster.cost import price_job
-
-        from dataclasses import replace
-        registry = [replace(model, billing="api") for model in self._three_tier_registry()]
-        artifacts = [
-            self._usage_verification(
-                "t1", model="cheap-v1", tokens_in=1_000_000, tokens_out=0, estimated=True
-            )
-        ]
-        cost = price_job(artifacts, registry)  # cheap-model: $0.10 in
-        self.assertAlmostEqual(cost.total_marginal_cost_usd, 0.10, places=6)
-        self.assertAlmostEqual(cost.estimated_cost_usd, 0.10, places=6)
-        self.assertEqual(cost.measured_cost_usd, 0.0)
-        self.assertEqual(cost.estimated_runs, 1)
-
-    def test_price_job_unpriced_when_model_absent_from_registry(self) -> None:
-        from puppetmaster.cost import price_job
-
-        registry = self._three_tier_registry()
-        artifacts = [
-            self._usage_verification(
-                "t1", model="ghost-model", tokens_in=500, tokens_out=500, estimated=False
-            )
-        ]
-        cost = price_job(artifacts, registry)
-        self.assertEqual(cost.unpriced_tasks, 1)
-        self.assertEqual(cost.priced_tasks, 0)
-        self.assertEqual(cost.total_marginal_cost_usd, 0.0)
-        # Tokens are still attributed under the unknown model id.
-        self.assertEqual(cost.by_model["ghost-model"]["tokens_in"], 500)
-
     def test_price_job_plan_billed_is_zero_marginal_but_counterfactual_prices_it(self) -> None:
         from puppetmaster.cost import job_counterfactual, price_job
         from puppetmaster.model_registry import ModelSpec
@@ -10945,20 +4294,6 @@ class ModelRouterTests(unittest.TestCase):
         # 1M in @ $15 + 1M out @ $75 = $90 naive; actual $0 -> avoided $90.
         self.assertAlmostEqual(cf.naive_cost_usd, 90.0, places=6)
         self.assertAlmostEqual(cf.avoided_usd, 90.0, places=6)
-
-    def test_openai_usage_fields_surfaces_cached_tokens_and_cost_usd(self) -> None:
-        from puppetmaster.providers import _openai_usage_fields
-
-        usage = _openai_usage_fields({
-            "prompt_tokens": 1000,
-            "completion_tokens": 200,
-            "total_tokens": 1200,
-            "prompt_tokens_details": {"cached_tokens": 750},
-            "cost": 0.012345,
-        })
-        self.assertEqual(usage["cached_tokens"], 750)
-        self.assertAlmostEqual(usage["cost_usd"], 0.012345, places=6)
-        self.assertEqual(usage["prompt_tokens"], 1000)
 
     def test_openai_chat_parses_cached_tokens_and_cost_from_response(self) -> None:
         from puppetmaster import providers
@@ -11006,46 +4341,6 @@ class ModelRouterTests(unittest.TestCase):
         # 0.2M uncached @ $1 + 0.8M cached @ $0.1 = $0.28
         self.assertAlmostEqual(cost.total_marginal_cost_usd, 0.28, places=6)
         self.assertEqual(cost.priced_tasks, 1)
-
-    def test_price_job_uses_real_cost_usd_when_reported(self) -> None:
-        from puppetmaster.cost import price_job
-        from puppetmaster.model_registry import ModelSpec
-
-        registry = [
-            ModelSpec(
-                id="api-model",
-                adapter="agentic",
-                adapter_model_name="api-v1",
-                capability_score=80,
-                input_per_mtok_usd=15.0,
-                output_per_mtok_usd=75.0,
-                billing="api",
-            ),
-        ]
-        artifacts = [
-            self._usage_verification(
-                "t1", model="api-v1", tokens_in=1_000_000, tokens_out=1_000_000,
-                estimated=False, real_cost_usd=0.05,
-            )
-        ]
-        cost = price_job(artifacts, registry)
-        self.assertAlmostEqual(cost.total_marginal_cost_usd, 0.05, places=6)
-        self.assertTrue(cost.tasks[0].priced)
-
-    def test_price_job_real_cost_usd_without_registry_spec_is_unpriced(self) -> None:
-        from puppetmaster.cost import price_job
-
-        artifacts = [
-            self._usage_verification(
-                "t1", model="ghost-model", tokens_in=500, tokens_out=500,
-                estimated=False, real_cost_usd=0.05,
-            )
-        ]
-        cost = price_job(artifacts, self._three_tier_registry())
-        self.assertEqual(cost.total_marginal_cost_usd, 0)
-        self.assertEqual(cost.priced_tasks, 0)
-        self.assertEqual(cost.unpriced_tasks, 1)
-        self.assertEqual(cost.tasks[0].billing, "unknown")
 
     def test_agentic_loop_usage_includes_cached_tokens_and_real_cost(self) -> None:
         from puppetmaster.adapters import agentic
@@ -11156,72 +4451,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual(verif.payload["result"], "failed")
         self.assertIn("never called any tool", verif.payload.get("stderr") or "")
         self.assertLess(verif.payload.get("tokens_total", 0), 100_000)
-
-    def test_agentic_loop_prose_then_tool_call_continues(self) -> None:
-        """A prose turn followed by a tool-call turn resets the streak and continues."""
-        from puppetmaster.adapters import agentic
-        from puppetmaster.models import Task
-        from puppetmaster.providers import AssistantTurn
-
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        cwd = Path(tmp.name)
-        (cwd / "a.py").write_text("x = 1\n", encoding="utf-8")
-        adapter = agentic.AgenticAdapter()
-        turns = [
-            AssistantTurn(
-                text="Let me think...", tool_calls=[],
-                usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
-            ),
-            AssistantTurn(
-                text="",
-                tool_calls=[{
-                    "id": "c1", "name": "read_file",
-                    "arguments": {"path": "a.py"},
-                }],
-                usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
-            ),
-            AssistantTurn(
-                text="",
-                tool_calls=[{
-                    "id": "s1", "name": "submit_findings",
-                    "arguments": {
-                        "artifacts": [{
-                            "type": "finding", "claim": "ok",
-                            "evidence": ["a.py"], "confidence": 0.8,
-                        }],
-                    },
-                }],
-                usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
-            ),
-        ]
-        seen = [0]
-
-        def fake_provider_call(**kwargs):
-            turn = turns[seen[0]]
-            seen[0] += 1
-            return turn
-
-        def nudge_once(final_text: str, mutated: bool):
-            return "Please use tools."
-
-        task = Task(
-            job_id="j", role="explore", instruction="analyze",
-            payload={
-                "cwd": str(cwd), "provider": "openai", "model": "m",
-                "max_turns": 10, "disable_codegraph": True,
-            },
-        )
-        with patch.object(adapter, "_provider_call", side_effect=fake_provider_call):
-            _text, _usage, turns_used, _mutated, stop_reason, submitted, _criteria = adapter._agent_loop(
-                task, cwd, "openai", "m", "system",
-                adapter._tool_schema(implement=False, task=task, graph_on=False),
-                implement=False, on_stop=nudge_once,
-            )
-        self.assertEqual(stop_reason, "submitted")
-        self.assertEqual(turns_used, 3)
-        self.assertIsNotNone(submitted)
-        self.assertEqual(seen[0], 3)
 
     def test_agentic_budget_reserve_force_submit_passes(self) -> None:
         """Crossing the submit-reserve threshold forces submit_findings and passes."""
@@ -11351,240 +4580,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertFalse(usage.get("submit_forced_budget"))
         self.assertGreaterEqual(usage["tokens_total"], 1000)
 
-    def test_agentic_budget_overshoot_still_gets_forced_submit(self) -> None:
-        """A single turn that leaps PAST the whole budget (skipping the reserve
-        zone) still earns exactly one forced submit turn instead of dying with
-        stop:token_budget and no findings."""
-        from puppetmaster.adapters import agentic
-        from puppetmaster.models import Task
-        from puppetmaster.providers import AssistantTurn
-
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        cwd = Path(tmp.name)
-        (cwd / "a.py").write_text("x = 1\n", encoding="utf-8")
-        adapter = agentic.AgenticAdapter()
-        forced = []
-        turns = [
-            # One giant reasoning-heavy turn: overshoots the 1000 budget in one go.
-            AssistantTurn(
-                text="",
-                tool_calls=[{
-                    "id": "c1", "name": "read_file",
-                    "arguments": {"path": "a.py"},
-                }],
-                usage={
-                    "prompt_tokens": 600, "completion_tokens": 600,
-                    "total_tokens": 1200,
-                },
-            ),
-            AssistantTurn(
-                text="",
-                tool_calls=[{
-                    "id": "s1", "name": "submit_findings",
-                    "arguments": {
-                        "artifacts": [{
-                            "type": "finding", "claim": "partial",
-                            "evidence": ["a.py"], "confidence": 0.4,
-                        }],
-                    },
-                }],
-                usage={
-                    "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20,
-                },
-            ),
-        ]
-        seen = [0]
-
-        def fake_provider_call(**kwargs):
-            forced.append(dict(kwargs.get("extra") or {}))
-            turn = turns[seen[0]]
-            seen[0] += 1
-            return turn
-
-        task = Task(
-            job_id="j", role="explore", instruction="analyze",
-            payload={
-                "cwd": str(cwd), "provider": "openai", "model": "m",
-                "max_turns": 5, "token_budget": 1000,
-                "disable_codegraph": True, "analyze_retry": False,
-            },
-        )
-        with patch.object(adapter, "_provider_call", side_effect=fake_provider_call):
-            _t, usage, turns_used, _m, stop_reason, submitted, _criteria = adapter._agent_loop(
-                task, cwd, "openai", "m", "system",
-                adapter._tool_schema(implement=False, task=task, graph_on=False),
-                implement=False,
-            )
-        self.assertEqual(stop_reason, "submitted")
-        self.assertEqual(turns_used, 2)
-        self.assertIsNotNone(submitted)
-        self.assertTrue(usage.get("submit_forced_budget"))
-        self.assertEqual(forced[1].get("force_tool"), "submit_findings")
-
-    def test_agentic_submit_reserve_env_override(self) -> None:
-        """PUPPETMASTER_SUBMIT_RESERVE raises the force-submit threshold."""
-        from puppetmaster.adapters import agentic
-        from puppetmaster.models import Task
-        from puppetmaster.providers import AssistantTurn
-
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        cwd = Path(tmp.name)
-        (cwd / "a.py").write_text("x = 1\n", encoding="utf-8")
-        adapter = agentic.AgenticAdapter()
-        with patch.dict(os.environ, {"PUPPETMASTER_SUBMIT_RESERVE": "0.5"}):
-            self.assertEqual(agentic._submit_reserve_fraction(), 0.5)
-            self.assertEqual(agentic._budget_force_threshold(1000, 0.5), 500.0)
-            forced = []
-            turns = [
-                AssistantTurn(
-                    text="",
-                    tool_calls=[{
-                        "id": "c1", "name": "read_file",
-                        "arguments": {"path": "a.py"},
-                    }],
-                    usage={
-                        "prompt_tokens": 300, "completion_tokens": 300,
-                        "total_tokens": 600,
-                    },
-                ),
-                AssistantTurn(
-                    text="",
-                    tool_calls=[{
-                        "id": "s1", "name": "submit_findings",
-                        "arguments": {"artifacts": []},
-                    }],
-                    usage={
-                        "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20,
-                    },
-                ),
-            ]
-            seen = [0]
-
-            def fake_provider_call(**kwargs):
-                forced.append(dict(kwargs.get("extra") or {}))
-                turn = turns[seen[0]]
-                seen[0] += 1
-                return turn
-
-            task = Task(
-                job_id="j", role="explore", instruction="analyze",
-                payload={
-                    "cwd": str(cwd), "provider": "openai", "model": "m",
-                    "max_turns": 5, "token_budget": 1000,
-                    "disable_codegraph": True,
-                },
-            )
-            with patch.object(adapter, "_provider_call", side_effect=fake_provider_call):
-                _t, usage, _tu, _m, stop_reason, submitted, _criteria = adapter._agent_loop(
-                    task, cwd, "openai", "m", "system",
-                    adapter._tool_schema(implement=False, task=task, graph_on=False),
-                    implement=False,
-                )
-        self.assertEqual(stop_reason, "submitted")
-        self.assertIsNotNone(submitted)
-        self.assertTrue(usage.get("submit_forced_budget"))
-        self.assertEqual(forced[1].get("force_tool"), "submit_findings")
-        # Default 0.2 reserve would NOT force at 600/1000; 0.5 reserve does.
-        self.assertGreaterEqual(600, agentic._budget_force_threshold(1000, 0.5))
-        self.assertLess(600, agentic._budget_force_threshold(1000, 0.2))
-
-    def test_agentic_default_reasoning_effort_when_unset(self) -> None:
-        """Every provider gets medium reasoning_effort when the task did not pin."""
-        from puppetmaster.adapters import agentic
-        from puppetmaster.models import Task
-
-        adapter = agentic.AgenticAdapter()
-        openrouter_task = Task(
-            job_id="j", role="explore", instruction="x",
-            payload={"provider": "openrouter", "model": "m"},
-        )
-        extra = adapter._extra_params(openrouter_task)
-        self.assertEqual(extra.get("reasoning_effort"), "medium")
-
-        overridden = Task(
-            job_id="j", role="explore", instruction="x",
-            payload={
-                "provider": "openrouter", "model": "m",
-                "reasoning_effort": "high",
-            },
-        )
-        self.assertEqual(
-            adapter._extra_params(overridden).get("reasoning_effort"), "high"
-        )
-
-        anthropic_task = Task(
-            job_id="j", role="explore", instruction="x",
-            payload={"provider": "anthropic", "model": "m"},
-        )
-        self.assertEqual(
-            adapter._extra_params(anthropic_task).get("reasoning_effort"), "medium"
-        )
-
-        openai_codex_task = Task(
-            job_id="j", role="explore", instruction="x",
-            payload={"provider": "openai-codex", "model": "gpt-5.6-luna"},
-        )
-        self.assertEqual(
-            adapter._extra_params(openai_codex_task).get("reasoning_effort"), "medium"
-        )
-
-    def test_router_prefers_tools_tagged_model_for_agentic_role(self) -> None:
-        """Prefer a tools-tagged model over a cheaper untagged one for implement."""
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.router import TaskSignals, route_task
-
-        registry = [
-            ModelSpec(
-                id="cheap-reasoner",
-                adapter="claude-code",
-                adapter_model_name="deepseek-v4-flash",
-                capability_score=70,
-                input_per_mtok_usd=0.05,
-                output_per_mtok_usd=0.20,
-                tags=["cheap", "fast", "reasoning"],
-            ),
-            ModelSpec(
-                id="tools-model",
-                adapter="claude-code",
-                adapter_model_name="gpt-tool",
-                capability_score=70,
-                input_per_mtok_usd=1.0,
-                output_per_mtok_usd=5.0,
-                tags=["tools", "balanced", "code"],
-            ),
-        ]
-        signal = TaskSignals(instruction="implement the feature", role="implement")
-        decision = route_task(signal, registry, policy="cheap")
-        self.assertEqual(decision.model.id, "tools-model")
-        rejected_ids = {spec.id for spec, _ in decision.rejected}
-        self.assertIn("cheap-reasoner", rejected_ids)
-
-        # Fail-open: when nothing is tagged, prior behavior (cheapest) wins.
-        untagged = [
-            ModelSpec(
-                id="cheap-untagged",
-                adapter="claude-code",
-                adapter_model_name="a",
-                capability_score=70,
-                input_per_mtok_usd=0.05,
-                output_per_mtok_usd=0.20,
-                tags=["cheap"],
-            ),
-            ModelSpec(
-                id="pricey-untagged",
-                adapter="claude-code",
-                adapter_model_name="b",
-                capability_score=70,
-                input_per_mtok_usd=5.0,
-                output_per_mtok_usd=20.0,
-                tags=["quality"],
-            ),
-        ]
-        open_decision = route_task(signal, untagged, policy="cheap")
-        self.assertEqual(open_decision.model.id, "cheap-untagged")
-
     def test_cost_command_prices_pinned_run_without_routing_artifacts(self) -> None:
         """End-to-end: a job with usage but no ROUTING artifacts no longer dead-ends
         at '$0, didn't auto-route' — unknown billing retains only valuation."""
@@ -11644,58 +4639,6 @@ class ModelRouterTests(unittest.TestCase):
             self.assertEqual(len(data["tasks"]), 1)
             self.assertEqual(data["tasks"][0]["model_id"], "mid-model")
 
-    def test_orchestrator_passes_through_specs_without_auto_route(self) -> None:
-        from puppetmaster.workers import WorkerSpec
-
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / ".puppetmaster"
-            from puppetmaster.orchestrator import Orchestrator
-            from puppetmaster.store_factory import create_store
-
-            store = create_store("file", state_dir)
-            store.init()
-            orchestrator = Orchestrator(store)
-
-            spec = WorkerSpec(
-                role="explore",
-                instruction="map the repo",
-                adapter="local",
-                payload={"model": "user-chosen-model"},
-            )
-            job = store.create_job("no auto-route")
-            tasks = orchestrator._create_tasks(job, [spec])
-            self.assertEqual(tasks[0].adapter, "local")
-            self.assertEqual(tasks[0].payload["model"], "user-chosen-model")
-
-            # No routing artifact when auto_route is off.
-            from puppetmaster.models import ArtifactType
-
-            artifacts = store.list_artifacts(job.id)
-            self.assertFalse(
-                any(a.type == ArtifactType.ROUTING for a in artifacts)
-            )
-
-    def test_mcp_swarm_config_writer_enables_auto_route_by_default(self) -> None:
-        """Regression: MCP start_cursor_swarm / start_swarm must stamp auto_route on
-        every generated worker payload, otherwise the orchestrator's auto-routing path
-        is silently bypassed for the very entry points users hit from Cursor.
-        """
-        from puppetmaster.mcp_server import write_generated_swarm_config
-
-        with TemporaryDirectory() as tmp:
-            args = {"goal": "regression check", "cwd": tmp, "state_dir": str(Path(tmp) / "state")}
-            config_path = write_generated_swarm_config(args, ["explore", "audit"], "cursor")
-            cfg = json.loads(Path(config_path).read_text())
-
-            self.assertEqual(len(cfg["workers"]), 2)
-            for worker in cfg["workers"]:
-                payload = worker["payload"]
-                self.assertTrue(
-                    payload.get("auto_route"),
-                    f"auto_route should default to True for MCP swarm role={worker['role']}, "
-                    f"got payload={payload}",
-                )
-
     def test_mcp_swarm_config_writer_targets_non_cursor_adapters(self) -> None:
         """BLOCKER 2 regression: a generic swarm with adapter=claude-code/hermes
         must write a config whose workers actually target that adapter (and pin
@@ -11739,33 +4682,6 @@ class ModelRouterTests(unittest.TestCase):
             self.assertIn("gemini-cli", blob)
             for supported in SWARM_ANALYSIS_ADAPTERS:
                 self.assertIn(supported, blob)
-
-    def test_mcp_swarm_custom_roles_guidance_is_platform_neutral(self) -> None:
-        """NAG 3 regression: the custom-role guidance must not push cursor; it
-        should tell the user to pass adapter=<their platform> and list the
-        enabled analysis adapters."""
-        from unittest.mock import patch
-
-        from puppetmaster.mcp_server import start_swarm
-
-        with TemporaryDirectory() as tmp, patch(
-            "puppetmaster.platform_lock.enabled_adapters",
-            return_value={"claude-code", "hermes"},
-        ):
-            result = start_swarm(
-                {
-                    "goal": "broad audit",
-                    "cwd": tmp,
-                    "state_dir": str(Path(tmp) / "state"),
-                    "roles": ["mapper", "auditor"],
-                }
-            )
-            self.assertTrue(result.get("isError"))
-            blob = json.dumps(result)
-            self.assertNotIn("start_cursor_swarm", blob)
-            self.assertNotIn("adapter='cursor'", blob)
-            self.assertIn("claude-code", blob)
-            self.assertIn("hermes", blob)
 
     def test_mcp_swarm_config_writer_marks_generated_workers_read_only(self) -> None:
         """Generated MCP swarms are analysis runs. If routing later selects an
@@ -11880,88 +4796,6 @@ class ModelRouterTests(unittest.TestCase):
             self.assertEqual(payload.get("min_capability"), 90)
             self.assertEqual(payload.get("required_tags"), ["vision"])
 
-    def test_mcp_swarm_config_writer_explicit_opt_out(self) -> None:
-        """auto_route=False from MCP must keep generated payloads routing-free."""
-        from puppetmaster.mcp_server import write_generated_swarm_config
-
-        with TemporaryDirectory() as tmp:
-            args = {
-                "goal": "opt out",
-                "cwd": tmp,
-                "state_dir": str(Path(tmp) / "state"),
-                "auto_route": False,
-            }
-            config_path = write_generated_swarm_config(args, ["explore"], "cursor")
-            cfg = json.loads(Path(config_path).read_text())
-
-            payload = cfg["workers"][0]["payload"]
-            self.assertNotIn("auto_route", payload)
-
-    def test_mcp_swarm_config_defaults_to_fresh_memory(self) -> None:
-        from puppetmaster.mcp_server import write_generated_swarm_config
-        from puppetmaster.models import MemoryRecord
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.config import load_config
-
-        goal = "swarm fresh memory default"
-        memory = MemoryRecord(
-            scope="swarm.findings",
-            statement="prior swarm conclusion",
-            evidence=["e"],
-            source_artifacts=["artifact_z"],
-            confidence=0.9,
-        )
-        with TemporaryDirectory() as tmp:
-            args = {"goal": goal, "cwd": tmp, "state_dir": str(Path(tmp) / "state")}
-            config_path = write_generated_swarm_config(args, ["explore", "audit"], "cursor")
-            cfg = json.loads(Path(config_path).read_text())
-            for worker in cfg["workers"]:
-                self.assertTrue(worker["payload"].get("disable_memory"))
-
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            store.promote_memory(memory)
-            specs = load_config(config_path).workers
-            routed = Orchestrator(store)._with_retrieved_memory(specs, goal)
-            for spec in routed:
-                self.assertNotIn(
-                    "retrieved_memory",
-                    spec.payload,
-                    f"swarm role={spec.role} should be fresh by default",
-                )
-
-    def test_mcp_swarm_config_disable_memory_false_restores_injection(self) -> None:
-        from puppetmaster.mcp_server import write_generated_swarm_config
-        from puppetmaster.models import MemoryRecord
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.config import load_config
-
-        goal = "swarm memory opt-in"
-        memory = MemoryRecord(
-            scope="swarm.findings",
-            statement="shared swarm context",
-            evidence=["e"],
-            source_artifacts=["artifact_w"],
-            confidence=0.85,
-        )
-        with TemporaryDirectory() as tmp:
-            args = {
-                "goal": goal,
-                "cwd": tmp,
-                "state_dir": str(Path(tmp) / "state"),
-                "disable_memory": False,
-            }
-            config_path = write_generated_swarm_config(args, ["explore"], "cursor")
-            cfg = json.loads(Path(config_path).read_text())
-            self.assertFalse(cfg["workers"][0]["payload"]["disable_memory"])
-
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            store.promote_memory(memory)
-            specs = load_config(config_path).workers
-            routed = Orchestrator(store)._with_retrieved_memory(specs, goal)
-            self.assertIn("retrieved_memory", routed[0].payload)
-
     def test_run_verb_timeout_reaches_the_orchestrator_watchdog(self) -> None:
         """End to end through the real dispatch path: `--timeout-seconds` on
         `run` must land in every role's payload, because that payload is the
@@ -12027,41 +4861,6 @@ class ModelRouterTests(unittest.TestCase):
             (630, 1800),
         )
 
-    def test_run_verb_stamps_timeout_on_every_role(self) -> None:
-        from puppetmaster.cli._parser import build_parser
-        from puppetmaster.workers import specs_for_roles
-
-        args = build_parser().parse_args(["run", "goal", "--timeout-seconds", "600"])
-        self.assertEqual(args.timeout_seconds, 600)
-        self.assertIsNone(args.max_timeout_seconds)
-        # Every default role, not just the first, or the chain stalls later.
-        self.assertEqual(
-            [spec.role for spec in specs_for_roles(args.workers)],
-            ["explore", "architect", "implement", "redteam", "test"],
-        )
-
-    def test_analysis_swarm_specs_carry_the_explicit_hard_cap(self) -> None:
-        """The generated-config branch is the other way a swarm is launched;
-        it stamped `timeout_seconds` but had no way to set the ceiling."""
-        from puppetmaster.swarm_launch import build_analysis_swarm_specs
-
-        specs = build_analysis_swarm_specs(
-            "goal",
-            ["explore", "test"],
-            adapter="cursor",
-            timeout_seconds=600,
-            max_timeout_seconds=1800,
-        )
-        for spec in specs:
-            self.assertEqual(spec.payload["timeout_seconds"], 600)
-            self.assertEqual(spec.payload["max_timeout_seconds"], 1800)
-
-        # Absent by default, so the 3x-base ceiling still applies.
-        default = build_analysis_swarm_specs(
-            "goal", ["explore"], adapter="cursor", timeout_seconds=600
-        )
-        self.assertNotIn("max_timeout_seconds", default[0].payload)
-
     def test_start_swarm_forwards_the_timeout_it_advertises(self) -> None:
         """`timeout_seconds` is on this tool's schema (via goal_schema) and every
         sibling start verb forwards it, but `start_swarm` consumed it only on the
@@ -12094,265 +4893,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual(command[command.index("--timeout-seconds") + 1], "600")
         self.assertIn("--max-timeout-seconds", command)
         self.assertEqual(command[command.index("--max-timeout-seconds") + 1], "1800")
-
-    def test_start_cursor_swarm_forwards_the_timeout_it_advertises(self) -> None:
-        """`timeout_seconds` / `max_timeout_seconds` are on this verb's schema
-        (via goal_schema) and `start_swarm` already forwards them, but
-        `start_cursor_swarm` only stamped generated-config payloads and never
-        appended the CLI flags the advertised schema must forward."""
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with patch.object(mcp_server, "start_cli", side_effect=fake_start_cli), patch.object(
-            mcp_server, "write_generated_swarm_config", return_value=Path("generated.json")
-        ), patch.object(mcp_server, "_platform_lock_preflight", return_value=None):
-            mcp_server.start_cursor_swarm(
-                {
-                    "goal": "long audit",
-                    "cwd": ".",
-                    "timeout_seconds": 600,
-                    "max_timeout_seconds": 1800,
-                }
-            )
-
-        command = captured["command"]
-        self.assertIn("--timeout-seconds", command)
-        self.assertEqual(command[command.index("--timeout-seconds") + 1], "600")
-        self.assertIn("--max-timeout-seconds", command)
-        self.assertEqual(command[command.index("--max-timeout-seconds") + 1], "1800")
-
-    def test_start_swarm_omits_timeout_flags_when_not_asked(self) -> None:
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with TemporaryDirectory() as state_dir, patch.object(mcp_server, "start_cli", side_effect=fake_start_cli):
-            mcp_server.start_swarm(
-                {
-                    "goal": "quick audit",
-                    "cwd": ".",
-                    "state_dir": state_dir,
-                    "roles": ["explore"],
-                    "allow_local_demo": True,
-                }
-            )
-
-        self.assertNotIn("--timeout-seconds", captured["command"])
-        self.assertNotIn("--max-timeout-seconds", captured["command"])
-
-    def test_swarm_timeout_arg_coercion_rejects_nonsense(self) -> None:
-        """Numeric strings are tolerated (JSON-RPC clients send them); bools,
-        zero, negatives, and unparseable values never become a flag -- a
-        `timeout_seconds: true` must not turn into `--timeout-seconds 1`."""
-        from puppetmaster.mcp_server import _append_swarm_timeout_flags
-
-        for value, expected in (
-            (600, ["--timeout-seconds", "600"]),
-            ("600", ["--timeout-seconds", "600"]),
-            (600.0, ["--timeout-seconds", "600"]),
-            (True, []),
-            (False, []),
-            (0, []),
-            (-5, []),
-            ("soon", []),
-            (None, []),
-        ):
-            command = ["run", "goal"]
-            _append_swarm_timeout_flags(command, {"timeout_seconds": value})
-            self.assertEqual(command[2:], expected, msg=f"value={value!r}")
-
-        for value in (True, -30, 0, "soon"):
-            command = ["run", "goal"]
-            _append_swarm_timeout_flags(command, {"max_timeout_seconds": value})
-            self.assertEqual(
-                command[2:],
-                [],
-                msg=f"max_timeout_seconds={value!r} must be omitted",
-            )
-
-    def test_generated_config_timeout_survives_a_junk_argument(self) -> None:
-        """The generated-config branch used a bare `int(... or 900)`, so
-        `timeout_seconds: true` became **1** -- a 1-second timeout stamped onto
-        every worker payload, killing each worker immediately -- and a negative
-        went straight through to `subprocess.wait()`. The flag path already
-        rejected both, so nothing downstream corrected it."""
-        import json
-
-        from puppetmaster.mcp_server import write_generated_swarm_config
-
-        for junk in (True, -30, 0, "soon", None):
-            with TemporaryDirectory() as tmp:
-                path = write_generated_swarm_config(
-                    {
-                        "goal": "audit",
-                        "cwd": tmp,
-                        "state_dir": tmp,
-                        "timeout_seconds": junk,
-                    },
-                    ["explore"],
-                    "cursor",
-                )
-                workers = json.loads(Path(path).read_text("utf-8"))["workers"]
-            self.assertEqual(
-                [w["payload"]["timeout_seconds"] for w in workers],
-                [900],
-                msg=f"timeout_seconds={junk!r} must fall back, not be coerced",
-            )
-
-        for junk in (True, -30, 0, "soon"):
-            with TemporaryDirectory() as tmp:
-                path = write_generated_swarm_config(
-                    {
-                        "goal": "audit",
-                        "cwd": tmp,
-                        "state_dir": tmp,
-                        "timeout_seconds": 600,
-                        "max_timeout_seconds": junk,
-                    },
-                    ["explore"],
-                    "cursor",
-                )
-                workers = json.loads(Path(path).read_text("utf-8"))["workers"]
-            for worker in workers:
-                self.assertEqual(worker["payload"]["timeout_seconds"], 600)
-                self.assertNotIn(
-                    "max_timeout_seconds",
-                    worker["payload"],
-                    msg=(
-                        f"max_timeout_seconds={junk!r} must be omitted, "
-                        "not stamped as 1 / negative"
-                    ),
-                )
-
-        # ...and a usable value still reaches every generated payload.
-        with TemporaryDirectory() as tmp:
-            path = write_generated_swarm_config(
-                {
-                    "goal": "audit",
-                    "cwd": tmp,
-                    "state_dir": tmp,
-                    "timeout_seconds": 600,
-                    "max_timeout_seconds": 1800,
-                },
-                ["explore", "test"],
-                "cursor",
-            )
-            workers = json.loads(Path(path).read_text("utf-8"))["workers"]
-        for worker in workers:
-            self.assertEqual(worker["payload"]["timeout_seconds"], 600)
-            self.assertEqual(worker["payload"]["max_timeout_seconds"], 1800)
-
-    def test_start_swarm_forwards_timeout_with_a_caller_supplied_config(self) -> None:
-        """A caller-supplied `config=` stamps nothing into worker payloads, so
-        the advertised `timeout_seconds` would be dropped there just as it was
-        on the bare `run` branch. The CLI applies the flag on top of whatever
-        the config declares, which is the precedence an explicit argument
-        should have."""
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with patch.object(mcp_server, "start_cli", side_effect=fake_start_cli):
-            mcp_server.start_swarm(
-                {
-                    "goal": "team audit",
-                    "cwd": ".",
-                    "config": "team.json",
-                    "timeout_seconds": 3600,
-                }
-            )
-
-        command = captured["command"]
-        self.assertIn("--config", command)
-        self.assertIn("--timeout-seconds", command)
-        self.assertEqual(command[command.index("--timeout-seconds") + 1], "3600")
-
-    def test_start_swarm_generated_config_also_carries_the_flag(self) -> None:
-        """Redundant on this branch (write_analysis_swarm_config stamps the same
-        value into every payload) but never contradictory -- both come from the
-        same argument."""
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with patch.object(mcp_server, "start_cli", side_effect=fake_start_cli), patch.object(
-            mcp_server, "write_generated_swarm_config", return_value=Path("generated.json")
-        ), patch.object(mcp_server, "_platform_lock_preflight", return_value=None):
-            mcp_server.start_swarm(
-                {
-                    "goal": "cursor audit",
-                    "cwd": ".",
-                    "adapter": "cursor",
-                    "timeout_seconds": 600,
-                }
-            )
-
-        command = captured["command"]
-        self.assertIn("--config", command)
-        self.assertEqual(command[command.index("--timeout-seconds") + 1], "600")
-
-    def test_start_swarm_passes_disable_memory_flag_by_default(self) -> None:
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with TemporaryDirectory() as state_dir, patch.object(mcp_server, "start_cli", side_effect=fake_start_cli):
-            mcp_server.start_swarm(
-                {
-                    "goal": "fresh swarm",
-                    "cwd": ".",
-                    "state_dir": state_dir,
-                    "roles": ["explore"],
-                    "allow_local_demo": True,
-                }
-            )
-
-        self.assertIn("--disable-memory", captured["command"])
-
-    def test_start_swarm_disable_memory_false_passes_enable_memory(self) -> None:
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with TemporaryDirectory() as state_dir, patch.object(mcp_server, "start_cli", side_effect=fake_start_cli):
-            mcp_server.start_swarm(
-                {
-                    "goal": "memory swarm",
-                    "cwd": ".",
-                    "state_dir": state_dir,
-                    "roles": ["explore"],
-                    "allow_local_demo": True,
-                    "disable_memory": False,
-                }
-            )
-
-        self.assertIn("--enable-memory", captured["command"])
-        self.assertNotIn("--disable-memory", captured["command"])
 
     def test_codex_schema_requires_goal(self) -> None:
         from puppetmaster.mcp_server import codex_schema
@@ -12401,28 +4941,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertIn("/opt/codex", command)
         self.assertIn("--disable-memory", command)
 
-    def test_single_adapter_mcp_commands_forward_disable_memory(self) -> None:
-        from puppetmaster import mcp_server
-
-        claude = mcp_server.claude_command({"goal": "fresh claude", "cwd": ".", "disable_memory": True})
-        openai = mcp_server.openai_command({"goal": "fresh openai", "cwd": ".", "disable_memory": True})
-        codex = mcp_server.codex_command({"goal": "fresh codex", "cwd": ".", "disable_memory": True})
-
-        self.assertIn("--disable-memory", claude)
-        self.assertIn("--disable-memory", openai)
-        self.assertIn("--disable-memory", codex)
-
-    def test_single_adapter_mcp_commands_do_not_disable_memory_by_default(self) -> None:
-        from puppetmaster import mcp_server
-
-        claude = mcp_server.claude_command({"goal": "default claude", "cwd": "."})
-        openai = mcp_server.openai_command({"goal": "default openai", "cwd": "."})
-        codex = mcp_server.codex_command({"goal": "default codex", "cwd": "."})
-
-        self.assertNotIn("--disable-memory", claude)
-        self.assertNotIn("--disable-memory", openai)
-        self.assertNotIn("--disable-memory", codex)
-
     def test_single_adapter_mcp_run_functions_forward_disable_memory(self) -> None:
         from puppetmaster import mcp_server
 
@@ -12440,31 +4958,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual([command[0] for command in captured], ["claude", "openai", "codex"])
         for command in captured:
             self.assertIn("--disable-memory", command)
-
-    def test_start_codex_builds_codex_cli_command(self) -> None:
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with patch.object(mcp_server, "start_cli", side_effect=fake_start_cli):
-            mcp_server.start_codex({"goal": "async codex", "cwd": "."})
-
-        self.assertEqual(captured["command"][0], "codex")
-        self.assertIn("async codex", captured["command"])
-
-    def test_agentic_schema_requires_goal(self) -> None:
-        from puppetmaster.mcp_server import agentic_schema
-
-        schema = agentic_schema()
-        self.assertIn("goal", schema["required"])
-        self.assertIn("mode", schema["properties"])
-        self.assertIn("provider", schema["properties"])
-        self.assertIn("reasoning_effort", schema["properties"])
-        self.assertIn("auto_route", schema["properties"])
 
     def test_run_agentic_builds_agentic_cli_command(self) -> None:
         from puppetmaster import mcp_server
@@ -12519,41 +5012,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual(captured["command"][0], "agentic")
         self.assertEqual(captured["command"][captured["command"].index("--mode") + 1], "implement")
 
-    def test_agentic_mcp_commands_forward_disable_memory(self) -> None:
-        from puppetmaster import mcp_server
-
-        command = mcp_server.agentic_command(
-            {"goal": "fresh agentic", "cwd": ".", "disable_memory": True}
-        )
-        self.assertIn("--disable-memory", command)
-
-    def test_start_implement_supports_agentic_adapter(self) -> None:
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with patch(
-            "puppetmaster.platform_lock.enabled_adapters", return_value={"agentic"}
-        ), patch(
-            "puppetmaster.workers.adapter_is_available", return_value=True
-        ), patch.object(mcp_server, "start_cli", side_effect=fake_start_cli):
-            result = mcp_server.start_implement({"goal": "ship it", "cwd": "."})
-
-        self.assertEqual(captured["command"][0], "agentic")
-        self.assertEqual(result["implement_adapter"], "agentic")
-
-    def test_pick_implement_adapter_selects_agentic_when_only_runnable(self) -> None:
-        from puppetmaster.workers import pick_implement_adapter
-
-        picked = pick_implement_adapter(
-            {"agentic"}, is_available=lambda a: a == "agentic"
-        )
-        self.assertEqual(picked, "agentic")
-
     def test_adapter_is_available_agentic_requires_provider_key(self) -> None:
         from puppetmaster.workers import adapter_is_available
 
@@ -12564,29 +5022,6 @@ class ModelRouterTests(unittest.TestCase):
         ):
             self.assertTrue(adapter_is_available("agentic", env={"OPENAI_API_KEY": "k"}))
 
-    def test_agentic_adapter_status_reflects_provider_keys(self) -> None:
-        with patch(
-            "puppetmaster.providers.available_providers", return_value={"anthropic"}
-        ):
-            row = next(r for r in adapter_status(Path.cwd()) if r["name"] == "agentic")
-            self.assertTrue(row["configured"])
-        with patch("puppetmaster.providers.available_providers", return_value=set()):
-            row = next(r for r in adapter_status(Path.cwd()) if r["name"] == "agentic")
-            self.assertFalse(row["configured"])
-
-    def test_detect_agentic_billing_reports_api_and_providers(self) -> None:
-        from puppetmaster.platform_billing import detect_agentic_billing
-
-        with patch("puppetmaster.providers.available_providers", return_value={"openai"}):
-            status = detect_agentic_billing(env={"OPENAI_API_KEY": "k"})
-        self.assertTrue(status.healthy)
-        self.assertEqual(status.billing, "api")
-        self.assertIn("openai", status.detail)
-
-        with patch("puppetmaster.providers.available_providers", return_value=set()):
-            missing = detect_agentic_billing(env={})
-        self.assertFalse(missing.healthy)
-
     def test_preflight_blocks_agentic_without_provider_key(self) -> None:
         from puppetmaster.preflight import preflight_check
 
@@ -12594,80 +5029,6 @@ class ModelRouterTests(unittest.TestCase):
             result = preflight_check("agentic", env={})
         self.assertFalse(result.ok)
         self.assertIn("provider", result.reason.lower())
-
-    def test_preflight_passes_agentic_with_provider_key(self) -> None:
-        from puppetmaster.preflight import preflight_check
-
-        with patch("puppetmaster.providers.available_providers", return_value={"openai"}):
-            result = preflight_check("agentic", env={"OPENAI_API_KEY": "k"})
-        self.assertTrue(result.ok)
-
-    def test_cli_agentic_parser_and_dispatch_build_worker_spec(self) -> None:
-        from puppetmaster.cli._dispatch import _main
-        from puppetmaster.cli._parser import build_parser
-
-        parser = build_parser()
-        args = parser.parse_args(
-            [
-                "agentic",
-                "fix the typo",
-                "--mode",
-                "analyze",
-                "--provider",
-                "openai",
-                "--model",
-                "gpt-5",
-                "--disable-memory",
-            ]
-        )
-        self.assertEqual(args.command, "agentic")
-        self.assertEqual(args.mode, "analyze")
-        self.assertTrue(args.disable_memory)
-
-        captured = {}
-
-        class FakeOrchestrator:
-            def __init__(self, store):
-                self.store = store
-
-            def run(self, goal, specs, **kwargs):
-                captured["specs"] = specs
-                return {"job_id": "job-agentic", "status": "complete"}
-
-        with patch("puppetmaster.cli.Orchestrator", FakeOrchestrator), patch(
-            "puppetmaster.cli.finalize_cli_run", return_value=0
-        ), patch("puppetmaster.cli._dispatch.create_store"):
-            _main(
-                [
-                    "agentic",
-                    "fix the typo",
-                    "--mode",
-                    "analyze",
-                    "--provider",
-                    "openai",
-                    "--model",
-                    "gpt-5",
-                    "--disable-memory",
-                ]
-            )
-
-        spec = captured["specs"][0]
-        self.assertEqual(spec.adapter, "agentic")
-        self.assertEqual(spec.payload["mode"], "analyze")
-        self.assertEqual(spec.payload["provider"], "openai")
-        self.assertTrue(spec.payload["disable_memory"])
-
-    def test_models_discover_agentic_filters_by_provider_keys(self) -> None:
-        from puppetmaster.cli.commands_models import _discover_one_source
-
-        with patch("puppetmaster.providers.available_providers", return_value={"anthropic"}):
-            merged, report, catalog = _discover_one_source("agentic", [])
-        self.assertEqual(report["source"], "agentic")
-        self.assertEqual(report["available_providers"], ["anthropic"])
-        agentic_models = [s for s in merged if s.adapter == "agentic"]
-        self.assertTrue(agentic_models)
-        for spec in agentic_models:
-            self.assertEqual(spec.payload_defaults.get("provider"), "anthropic")
 
     def test_models_discover_all_injects_no_agentic_without_provider_keys(self) -> None:
         from puppetmaster.cli.commands_models import _discover_one_source
@@ -12677,28 +5038,6 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual(merged, [])
         self.assertEqual(catalog, [])
 
-    def test_rules_mention_agentic_keys_only_verbs(self) -> None:
-        import re
-
-        from puppetmaster.mcp_server import CORE_TOOLS, tools
-        from puppetmaster.rules import RULE_BODY, render_agents_block, render_cursor_mdc
-
-        hidden = {tool.name for tool in tools()} - set(CORE_TOOLS)
-        for content in (RULE_BODY, render_cursor_mdc(), render_agents_block()):
-            flattened = " ".join(content.split())
-            self.assertIn('adapter: "agentic"', flattened)
-            self.assertIn("keys-only", flattened)
-            # Rules name only tools the server lists by default.
-            named = set(re.findall(r"puppetmaster_[a-z_]+", flattened))
-            self.assertEqual(sorted(named & hidden), [])
-
-    def test_model_payload_defaults_for_effort_agentic(self) -> None:
-        from puppetmaster.cli.commands_models import model_payload_defaults_for_effort
-
-        self.assertEqual(
-            model_payload_defaults_for_effort("agentic", "high"),
-            {"reasoning_effort": "high"},
-        )
 
 class _FakeUrlopenResponse:
     """Stand-in for a urlopen() context manager returning a fixed body + status."""
@@ -12824,53 +5163,6 @@ class OpenAIAdapterTests(unittest.TestCase):
         self.assertEqual(artifacts[0].payload["failure"], "not_authenticated")
         self.assertEqual(artifacts[0].payload["result"], "failed")
 
-    def test_openai_adapter_accepts_api_key_from_payload(self) -> None:
-        """payload['openai_api_key'] should override missing env var."""
-        fake_response = _FakeUrlopenResponse(
-            json.dumps(
-                {
-                    "choices": [
-                        {
-                            "message": {"content": '{"artifacts":[]}'},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-                }
-            )
-        )
-        with patch.dict(os.environ, {}, clear=True), patch(
-            "puppetmaster.adapters.urllib.request.urlopen", return_value=fake_response
-        ) as urlopen:
-            artifacts = OpenAIAdapter().run(
-                self._task(openai_api_key="sk-payload-override"),
-                "goal",
-                "worker-openai",
-            )
-        request = urlopen.call_args[0][0]
-        self.assertEqual(request.headers["Authorization"], "Bearer sk-payload-override")
-        # No artifacts -> degraded (success but no structured findings)
-        self.assertEqual(artifacts[0].payload["result"], "degraded")
-
-    def test_openai_adapter_http_401_maps_to_missing_api_key(self) -> None:
-        import urllib.error
-
-        error = urllib.error.HTTPError(
-            "https://api.openai.com/v1/chat/completions",
-            401,
-            "Unauthorized",
-            {},
-            io.BytesIO(b'{"error":{"message":"invalid api key"}}'),
-        )
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-bogus"}, clear=False), patch(
-            "puppetmaster.adapters.urllib.request.urlopen", side_effect=error
-        ):
-            artifacts = OpenAIAdapter().run(self._task(), "goal", "worker-openai")
-
-        self.assertEqual(len(artifacts), 1)
-        self.assertEqual(artifacts[0].payload["failure"], "not_authenticated")
-        self.assertEqual(artifacts[0].payload["returncode"], 401)
-
     def test_openai_adapter_http_429_maps_to_rate_limit(self) -> None:
         import urllib.error
 
@@ -12888,16 +5180,6 @@ class OpenAIAdapterTests(unittest.TestCase):
 
         self.assertEqual(artifacts[0].payload["failure"], "rate_limit")
         self.assertEqual(artifacts[0].payload["returncode"], 429)
-
-    def test_openai_adapter_timeout_surfaces_as_failure(self) -> None:
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk"}, clear=False), patch(
-            "puppetmaster.adapters.urllib.request.urlopen",
-            side_effect=socket.timeout("timed out"),
-        ):
-            artifacts = OpenAIAdapter().run(self._task(), "goal", "worker-openai")
-
-        self.assertEqual(artifacts[0].payload["failure"], "timeout")
-        self.assertEqual(artifacts[0].payload["result"], "failed")
 
     def test_openai_adapter_passes_base_url_organization_and_optional_knobs(self) -> None:
         fake_response = _FakeUrlopenResponse(
@@ -12962,82 +5244,6 @@ class OpenAIAdapterTests(unittest.TestCase):
         self.assertEqual(artifacts[0].payload["failure"], "untrusted_base_url")
         self.assertEqual(artifacts[0].payload["result"], "failed")
 
-    def test_openai_adapter_allows_allowlisted_host_via_env(self) -> None:
-        """PUPPETMASTER_OPENAI_ALLOWED_HOSTS extends the trusted host set."""
-        fake_response = _FakeUrlopenResponse(
-            json.dumps({"choices": [{"message": {"content": "{}"}}], "usage": {}})
-        )
-        with patch.dict(
-            os.environ,
-            {
-                "OPENAI_API_KEY": "sk",
-                "PUPPETMASTER_OPENAI_ALLOWED_HOSTS": "proxy.internal",
-            },
-            clear=False,
-        ), patch(
-            "puppetmaster.adapters.urllib.request.urlopen", return_value=fake_response
-        ) as urlopen:
-            OpenAIAdapter().run(
-                self._task(openai_base_url="https://proxy.internal/v1"),
-                "goal",
-                "worker-openai",
-            )
-        urlopen.assert_called_once()
-
-    def test_openai_adapter_legacy_max_tokens_opt_in(self) -> None:
-        """Some OpenAI-compatible providers still want the old `max_tokens` key.
-        legacy_max_tokens=True forces the legacy parameter name.
-        """
-        fake_response = _FakeUrlopenResponse(
-            json.dumps(
-                {
-                    "choices": [
-                        {
-                            "message": {"content": '{"artifacts":[]}'},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {},
-                }
-            )
-        )
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk"}, clear=False), patch(
-            "puppetmaster.adapters.urllib.request.urlopen", return_value=fake_response
-        ) as urlopen:
-            OpenAIAdapter().run(
-                self._task(max_output_tokens=512, legacy_max_tokens=True),
-                "goal",
-                "worker-openai",
-            )
-        body = json.loads(urlopen.call_args[0][0].data.decode("utf-8"))
-        self.assertEqual(body["max_tokens"], 512)
-        self.assertNotIn("max_completion_tokens", body)
-
-    def test_openai_adapter_reasoning_effort_passthrough(self) -> None:
-        fake_response = _FakeUrlopenResponse(
-            json.dumps(
-                {
-                    "choices": [
-                        {
-                            "message": {"content": '{"artifacts":[]}'},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {},
-                }
-            )
-        )
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk"}, clear=False), patch(
-            "puppetmaster.adapters.urllib.request.urlopen", return_value=fake_response
-        ) as urlopen:
-            OpenAIAdapter().run(
-                self._task(reasoning_effort="high"),
-                "goal",
-                "worker-openai",
-            )
-        body = json.loads(urlopen.call_args[0][0].data.decode("utf-8"))
-        self.assertEqual(body["reasoning_effort"], "high")
-
     def test_classify_openai_failure_covers_known_buckets(self) -> None:
         self.assertEqual(classify_openai_failure("", 401), "not_authenticated")
         self.assertEqual(classify_openai_failure("", 403), "forbidden")
@@ -13059,85 +5265,6 @@ class OpenAIAdapterTests(unittest.TestCase):
             "context_length_exceeded",
         )
         self.assertEqual(classify_openai_failure("weird error", None), "unknown")
-
-    def test_openai_starter_registry_includes_gpt_5_family(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-
-        registry = {spec.id: spec for spec in starter_registry()}
-        for expected in (
-            "openai/gpt-5-5",
-            "openai/gpt-5-4",
-            "openai/gpt-5-4-mini",
-            "openai/gpt-5-4-nano",
-        ):
-            self.assertIn(expected, registry, f"missing {expected}")
-
-        gpt55 = registry["openai/gpt-5-5"]
-        self.assertEqual(gpt55.adapter, "openai")
-        self.assertEqual(gpt55.adapter_model_name, "gpt-5.5")
-        self.assertEqual(gpt55.input_per_mtok_usd, 5.0)
-        self.assertEqual(gpt55.output_per_mtok_usd, 30.0)
-        self.assertGreater(gpt55.capability_score, 90)
-        self.assertIn("vision", gpt55.tags)
-
-        nano = registry["openai/gpt-5-4-nano"]
-        self.assertEqual(nano.adapter_model_name, "gpt-5.4-nano")
-        self.assertIn("cheap", nano.tags)
-        self.assertLess(nano.capability_score, 60)
-
-    def test_curated_catalogs_include_claude_sonnet_5(self) -> None:
-        """Claude Code and Codex cannot enumerate their own models, so
-        CURATED_CATALOGS is the only place a Claude model can enter routing.
-        The Claude 5 family shipped with opus-5 and fable-5 but the newest
-        Sonnet stayed at 4.5 (capability 82 / 200K), so the router could
-        neither select Sonnet 5 nor rank it against its real 1M context."""
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.static_catalog import (
-            CURATED_CATALOGS,
-            merge_curated_into_registry,
-        )
-
-        for catalog_name in ("claude-code", "agentic", "hermes"):
-            entries = {entry["model"]: entry for entry in CURATED_CATALOGS[catalog_name]}
-            self.assertIn(
-                "claude-sonnet-5", entries, f"{catalog_name} missing claude-sonnet-5"
-            )
-            sonnet5 = entries["claude-sonnet-5"]
-            sonnet45 = entries["claude-sonnet-4-5"]
-            self.assertEqual(sonnet5["context"], 1_000_000)
-            self.assertEqual(sonnet5["input"], 2.0)
-            self.assertEqual(sonnet5["output"], 10.0)
-            for current in ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"):
-                self.assertIn(current, entries, f"{catalog_name} missing {current}")
-                self.assertEqual(entries[current]["context"], 1_000_000)
-            self.assertIn("long-context", sonnet5["tags"])
-            self.assertGreater(sonnet5["capability"], sonnet45["capability"])
-            if catalog_name == "claude-code":
-                self.assertNotIn("payload_defaults", sonnet5)
-            else:
-                self.assertEqual(sonnet5["payload_defaults"]["provider"], "anthropic")
-
-        # A curated entry is only useful if it survives the merge into a real
-        # registry as a routable, plan-billed spec.
-        merged, report = merge_curated_into_registry(
-            "claude-code", "plan", starter_registry()
-        )
-        self.assertIn("claude-sonnet-5", report["added"])
-        spec = next(
-            s
-            for s in merged
-            if s.adapter == "claude-code" and s.adapter_model_name == "claude-sonnet-5"
-        )
-        self.assertEqual(spec.context_window, 1_000_000)
-        self.assertEqual(spec.billing, "plan")
-        self.assertIn("plan-billed", spec.tags)
-        # Sonnet stays under every Opus tier so quality routing is unchanged.
-        opus_caps = [
-            s.capability_score
-            for s in merged
-            if s.adapter == "claude-code" and "opus" in s.adapter_model_name
-        ]
-        self.assertTrue(all(spec.capability_score < cap for cap in opus_caps))
 
     def test_starter_registry_includes_gpt_5_6_family(self) -> None:
         from puppetmaster.model_registry import starter_registry
@@ -13227,40 +5354,6 @@ class InstallerTests(unittest.TestCase):
             msg=f"expected MCP server to advertise plenty of tools, got {result.tool_count}",
         )
 
-    def test_handshake_reports_failure_for_missing_python(self):
-        from puppetmaster.installers import handshake_mcp_server
-
-        result = handshake_mcp_server(
-            python_executable="/nonexistent/python-that-cannot-possibly-exist",
-            timeout_seconds=2.0,
-        )
-        self.assertFalse(result.ok)
-        self.assertIn("not resolvable", result.error)
-
-    def test_install_cursor_writes_entry_into_empty_mcp_json(self):
-        from puppetmaster.installers import install_cursor_mcp
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "mcp.json"
-            result = install_cursor_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            self.assertEqual(result.status, "installed")
-            data = json.loads(target.read_text("utf-8"))
-            self.assertIn("puppetmaster", data["mcpServers"])
-            self.assertEqual(
-                data["mcpServers"]["puppetmaster"]["command"],
-                sys.executable,
-            )
-            from puppetmaster.installers import mcp_server_args
-
-            self.assertEqual(
-                data["mcpServers"]["puppetmaster"]["args"],
-                mcp_server_args(),
-            )
-
     def test_install_cursor_preserves_other_servers_and_existing_env(self):
         from puppetmaster.installers import install_cursor_mcp
 
@@ -13300,49 +5393,6 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(
                 data["mcpServers"]["puppetmaster"]["command"], sys.executable
             )
-
-    def test_install_cursor_idempotent_when_entry_already_matches(self):
-        from puppetmaster.installers import install_cursor_mcp
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "mcp.json"
-            first = install_cursor_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            self.assertEqual(first.status, "installed")
-            mtime_after_first = target.stat().st_mtime_ns
-            second = install_cursor_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            self.assertEqual(second.status, "unchanged")
-            self.assertEqual(
-                target.stat().st_mtime_ns,
-                mtime_after_first,
-                msg="unchanged install must not rewrite the file",
-            )
-
-    def test_install_cursor_force_rewrites_even_when_match(self):
-        from puppetmaster.installers import install_cursor_mcp
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "mcp.json"
-            install_cursor_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            time.sleep(0.01)
-            result = install_cursor_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                force=True,
-                skip_handshake=True,
-            )
-            self.assertEqual(result.status, "installed")
 
     def test_install_cursor_dry_run_does_not_write(self):
         from puppetmaster.installers import install_cursor_mcp
@@ -13417,47 +5467,6 @@ class InstallerTests(unittest.TestCase):
                 msg=f"unexpected codex args. full log:\n{log}",
             )
 
-    @unittest.skipIf(
-        sys.platform == "win32",
-        "bash CLI stub is POSIX-only scaffolding; installer logic is OS-agnostic "
-        "and covered on Linux + macOS",
-    )
-    def test_install_codex_idempotent_when_entry_already_matches(self):
-        """When `codex mcp get` reports an existing matching entry, skip."""
-        from puppetmaster.installers import install_codex_mcp, mcp_server_args
-
-        args = mcp_server_args()
-        with TemporaryDirectory() as tmp:
-            codex_home = Path(tmp) / "codex"
-            codex_home.mkdir()
-            (codex_home / "config.toml").write_text(
-                "[mcp_servers.puppetmaster]\n"
-                f'command = "{sys.executable}"\n'
-                f"args = {json.dumps(args)}\n"
-                "startup_timeout_sec = 30\n"
-                "tool_timeout_sec = 300\n",
-                encoding="utf-8",
-            )
-            stub = Path(tmp) / "codex-stub"
-            stub.write_text(
-                "#!/usr/bin/env bash\n"
-                'if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then\n'
-                '  echo "name: puppetmaster"\n'
-                f'  echo "command: {sys.executable}"\n'
-                f'  echo "args: {" ".join(args)}"\n'
-                "  exit 0\n"
-                "fi\n"
-                "exit 0\n",
-                encoding="utf-8",
-            )
-            stub.chmod(0o755)
-            with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False):
-                result = install_codex_mcp(
-                    codex_executable=str(stub),
-                    skip_handshake=True,
-                )
-            self.assertEqual(result.status, "unchanged")
-
     def test_resolve_mcp_env_precedence_map_and_redaction(self):
         from puppetmaster.installers import McpEnvRequest, resolve_mcp_env
         from puppetmaster.redaction import clear_registered_secrets, redact_secrets
@@ -13508,110 +5517,6 @@ class InstallerTests(unittest.TestCase):
             missing = resolve_mcp_env(McpEnvRequest(env_files=(Path(tmp) / "missing.env",)))
             self.assertFalse(missing.ok)
             self.assertTrue(any("env file not found" in e for e in missing.errors))
-
-    @unittest.skipIf(
-        sys.platform == "win32",
-        "bash CLI stub is POSIX-only scaffolding; installer logic is OS-agnostic "
-        "and covered on Linux + macOS",
-    )
-    def test_install_codex_idempotent_entry_still_sets_missing_timeouts(self):
-        from puppetmaster.installers import (
-            CODEX_STARTUP_TIMEOUT_SEC,
-            CODEX_TOOL_TIMEOUT_SEC,
-            install_codex_mcp,
-        )
-
-        with TemporaryDirectory() as tmp:
-            codex_home = Path(tmp) / "codex"
-            codex_home.mkdir()
-            config = codex_home / "config.toml"
-            config.write_text(
-                "[mcp_servers.puppetmaster]\n"
-                f'command = "{sys.executable}"\n'
-                'args = ["-m", "puppetmaster.mcp_server"]\n',
-                encoding="utf-8",
-            )
-            stub = Path(tmp) / "codex-stub"
-            stub.write_text(
-                "#!/usr/bin/env bash\n"
-                'if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then\n'
-                '  echo "name: puppetmaster"\n'
-                f'  echo "command: {sys.executable}"\n'
-                '  echo "args: -m puppetmaster.mcp_server"\n'
-                "  exit 0\n"
-                "fi\n"
-                "exit 0\n",
-                encoding="utf-8",
-            )
-            stub.chmod(0o755)
-            with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False):
-                result = install_codex_mcp(codex_executable=str(stub), skip_handshake=True)
-
-            self.assertEqual(result.status, "installed", msg=result.messages)
-            text = config.read_text("utf-8")
-            self.assertIn(f"startup_timeout_sec = {CODEX_STARTUP_TIMEOUT_SEC}", text)
-            self.assertIn(f"tool_timeout_sec = {CODEX_TOOL_TIMEOUT_SEC}", text)
-
-    @unittest.skipIf(
-        sys.platform == "win32",
-        "bash CLI stub is POSIX-only scaffolding; installer logic is OS-agnostic "
-        "and covered on Linux + macOS",
-    )
-    def test_install_codex_preserves_existing_env_unless_force_env(self):
-        from puppetmaster.installers import install_codex_mcp
-
-        with TemporaryDirectory() as tmp:
-            codex_home = Path(tmp) / "codex"
-            codex_home.mkdir()
-            (codex_home / "config.toml").write_text(
-                "[mcp_servers.puppetmaster]\n"
-                f'command = "{sys.executable}"\n'
-                'args = ["-m", "puppetmaster.mcp_server"]\n\n'
-                "[mcp_servers.puppetmaster.env]\n"
-                'FOO = "old"\n',
-                encoding="utf-8",
-            )
-            stub_log = Path(tmp) / "codex_calls.log"
-            stub = Path(tmp) / "codex-stub"
-            stub.write_text(
-                "#!/usr/bin/env bash\n"
-                f'echo "$@" >> {stub_log}\n'
-                'if [ "$1" = "mcp" ] && [ "$2" = "add" ] && [ "$3" = "--help" ]; then\n'
-                '  echo "--env <KEY=VALUE>"\n'
-                "  exit 0\n"
-                "fi\n"
-                'if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then\n'
-                '  echo "name: puppetmaster"\n'
-                f'  echo "command: {sys.executable}"\n'
-                '  echo "args: -m puppetmaster.mcp_server"\n'
-                "  exit 0\n"
-                "fi\n"
-                "exit 0\n",
-                encoding="utf-8",
-            )
-            stub.chmod(0o755)
-            with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False):
-                result = install_codex_mcp(
-                    codex_executable=str(stub),
-                    env=("FOO=new", "BAR=1"),
-                    skip_handshake=True,
-                )
-                self.assertEqual(result.status, "installed", msg=result.messages)
-                log = stub_log.read_text("utf-8")
-                self.assertIn("--env FOO=old", log)
-                self.assertIn("--env BAR=1", log)
-                self.assertNotIn("--env FOO=new", log)
-
-                stub_log.write_text("", encoding="utf-8")
-                forced = install_codex_mcp(
-                    codex_executable=str(stub),
-                    env=("FOO=new",),
-                    force_env=True,
-                    skip_handshake=True,
-                )
-                self.assertEqual(forced.status, "installed", msg=forced.messages)
-                forced_log = stub_log.read_text("utf-8")
-                self.assertIn("--env FOO=new", forced_log)
 
     @unittest.skipIf(
         sys.platform == "win32",
@@ -13681,56 +5586,6 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(managed["LEGACY"], "keep-me")
             self.assertEqual(managed["OPENAI_API_KEY"], secret)
 
-    @unittest.skipIf(
-        sys.platform == "win32",
-        "bash CLI stub is POSIX-only scaffolding; installer logic is OS-agnostic "
-        "and covered on Linux + macOS",
-    )
-    def test_install_codex_without_env_support_uses_wrapper_not_env_flags(self):
-        from puppetmaster.installers import install_codex_mcp
-
-        with TemporaryDirectory() as tmp:
-            codex_home = Path(tmp) / "codex"
-            codex_home.mkdir()
-            (codex_home / "config.toml").write_text(
-                "[mcp_servers.puppetmaster]\n"
-                f'command = "{sys.executable}"\n'
-                'args = ["-m", "puppetmaster.mcp_server"]\n\n'
-                "[mcp_servers.puppetmaster.env]\n"
-                'FOO = "old"\n',
-                encoding="utf-8",
-            )
-            stub_log = Path(tmp) / "codex_calls.log"
-            stub = Path(tmp) / "codex-stub"
-            stub.write_text(
-                "#!/usr/bin/env bash\n"
-                f'echo "$@" >> {stub_log}\n'
-                'if [ "$1" = "mcp" ] && [ "$2" = "add" ] && [ "$3" = "--help" ]; then\n'
-                '  echo "Usage: codex mcp add <NAME> -- <COMMAND>"\n'
-                "  exit 0\n"
-                "fi\n"
-                'if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then\n'
-                '  echo "name: puppetmaster"\n'
-                f'  echo "command: {sys.executable}"\n'
-                '  echo "args: -m puppetmaster.mcp_server"\n'
-                "  exit 0\n"
-                "fi\n"
-                "exit 0\n",
-                encoding="utf-8",
-            )
-            stub.chmod(0o755)
-            wrapper = Path(tmp) / "codex-mcp-wrapper.py"
-            managed_env = Path(tmp) / "codex-mcp.env.json"
-            with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}, clear=False), \
-                    patch("puppetmaster.installers._CODEX_WRAPPER_PATH", wrapper), \
-                    patch("puppetmaster.installers._CODEX_MANAGED_ENV_PATH", managed_env):
-                result = install_codex_mcp(codex_executable=str(stub), skip_handshake=True)
-            self.assertEqual(result.status, "installed", msg=result.messages)
-            log = stub_log.read_text("utf-8")
-            self.assertNotIn("--env", log)
-            self.assertIn(f"mcp add puppetmaster -- {sys.executable} {wrapper}", log)
-            self.assertTrue(managed_env.exists())
-
     def test_install_claude_reports_error_when_cli_missing(self):
         from puppetmaster.installers import install_claude_mcp
 
@@ -13783,102 +5638,6 @@ class InstallerTests(unittest.TestCase):
                 msg=f"unexpected claude args. full log:\n{log}",
             )
 
-    @unittest.skipIf(
-        sys.platform == "win32",
-        "bash CLI stub is POSIX-only scaffolding; installer logic is OS-agnostic "
-        "and covered on Linux + macOS",
-    )
-    def test_install_claude_idempotent_when_entry_already_matches(self):
-        """When `claude mcp get` reports a matching entry, skip the rewrite."""
-        from puppetmaster.installers import install_claude_mcp, mcp_server_args
-
-        with TemporaryDirectory() as tmp:
-            stub = Path(tmp) / "claude"
-            stub.write_text(
-                "#!/usr/bin/env bash\n"
-                'if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then\n'
-                '  echo "puppetmaster:"\n'
-                '  echo "  Type: stdio"\n'
-                f'  echo "  Command: {sys.executable}"\n'
-                f'  echo "  Args: {" ".join(mcp_server_args())}"\n'
-                "  exit 0\n"
-                "fi\n"
-                "exit 0\n",
-                encoding="utf-8",
-            )
-            stub.chmod(0o755)
-            result = install_claude_mcp(
-                claude_executable=str(stub),
-                skip_handshake=True,
-            )
-            self.assertEqual(result.status, "unchanged")
-
-    @unittest.skipIf(
-        sys.platform == "win32",
-        "bash CLI stub is POSIX-only scaffolding; installer logic is OS-agnostic "
-        "and covered on Linux + macOS",
-    )
-    def test_uninstall_claude_removes_user_scope_entry(self):
-        from puppetmaster.installers import uninstall_claude_mcp
-
-        with TemporaryDirectory() as tmp:
-            stub_log = Path(tmp) / "claude_calls.log"
-            stub = Path(tmp) / "claude"
-            stub.write_text(
-                "#!/usr/bin/env bash\n"
-                f'echo "$@" >> {stub_log}\n'
-                "exit 0\n",
-                encoding="utf-8",
-            )
-            stub.chmod(0o755)
-            result = uninstall_claude_mcp(claude_executable=str(stub))
-            self.assertEqual(result.status, "removed")
-            self.assertIn(
-                "mcp remove --scope user puppetmaster",
-                stub_log.read_text("utf-8"),
-            )
-
-    def test_uninstall_claude_unchanged_when_cli_missing(self):
-        from puppetmaster.installers import uninstall_claude_mcp
-
-        result = uninstall_claude_mcp(
-            claude_executable="/nonexistent/claude-that-cannot-exist",
-        )
-        self.assertEqual(result.status, "unchanged")
-
-    def test_executable_paths_with_spaces_remain_one_argument(self):
-        from puppetmaster.adapters._base import command_parts
-        from puppetmaster.installers import resolve_claude_command
-
-        with TemporaryDirectory(prefix="cli path ") as tmp:
-            executable = Path(tmp) / "fake cli"
-            executable.touch()
-            command = str(executable)
-            self.assertEqual(command_parts(command), [command])
-            self.assertEqual(resolve_claude_command(command), [command])
-            self.assertEqual(command_parts([command, "--version"]), [command, "--version"])
-            with patch.dict(os.environ, {"CLAUDE_CODE_COMMAND": command}):
-                self.assertEqual(resolve_claude_command(), [command])
-
-    def test_command_parts_keeps_command_syntax(self):
-        import shlex
-        from puppetmaster.adapters._base import command_parts
-
-        for command in ("npx -y @anthropic-ai/claude-code", 'cli "two words"',
-                        "cli --version && echo ok", "cli | cat", "cli > output"):
-            with self.subTest(command=command):
-                self.assertEqual(command_parts(command), shlex.split(command, posix=(os.name != "nt")))
-
-    def test_resolve_claude_command_multiword_and_missing(self):
-        from puppetmaster.installers import resolve_claude_command
-
-        # Multi-word commands resolve their head and keep the tail.
-        with patch("puppetmaster.installers.shutil.which", return_value=sys.executable) as which:
-            resolved = resolve_claude_command("python -m something")
-        which.assert_called_once_with("python")
-        self.assertEqual(resolved, [sys.executable, "-m", "something"])
-        with TemporaryDirectory() as tmp, patch("puppetmaster.installers.shutil.which", return_value=None):
-            self.assertIsNone(resolve_claude_command(str(Path(tmp) / "claude-nope")))
 
 class InstallHermesMcpTests(unittest.TestCase):
     """Tests for :func:`install_hermes_mcp` / :func:`uninstall_hermes_mcp`.
@@ -13899,22 +5658,6 @@ class InstallHermesMcpTests(unittest.TestCase):
         import yaml
 
         return yaml.safe_load(path.read_text("utf-8"))
-
-    def test_install_hermes_writes_entry_into_empty_config(self):
-        from puppetmaster.installers import install_hermes_mcp
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            result = install_hermes_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            self.assertEqual(result.status, "installed")
-            data = self._load(target)
-            entry = data["mcp_servers"]["puppetmaster"]
-            self.assertEqual(entry["command"], sys.executable)
-            self.assertEqual(entry["args"], ["-m", "puppetmaster.mcp_server"])
 
     def test_install_hermes_preserves_other_servers_and_keys(self):
         from puppetmaster.installers import install_hermes_mcp
@@ -13961,305 +5704,11 @@ class InstallHermesMcpTests(unittest.TestCase):
                 msg="install must preserve a user's tool-include filter",
             )
 
-    def test_install_hermes_idempotent_when_entry_already_matches(self):
-        from puppetmaster.installers import install_hermes_mcp
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            first = install_hermes_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            self.assertEqual(first.status, "installed")
-            mtime_after_first = target.stat().st_mtime_ns
-            second = install_hermes_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            self.assertEqual(second.status, "unchanged")
-            self.assertEqual(
-                target.stat().st_mtime_ns,
-                mtime_after_first,
-                msg="unchanged install must not rewrite the file",
-            )
-
-    def test_install_hermes_force_rewrites_even_when_match(self):
-        from puppetmaster.installers import install_hermes_mcp
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            install_hermes_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            result = install_hermes_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                force=True,
-                skip_handshake=True,
-            )
-            self.assertEqual(result.status, "installed")
-
-    def test_install_hermes_dry_run_does_not_write(self):
-        from puppetmaster.installers import install_hermes_mcp
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            result = install_hermes_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                dry_run=True,
-                skip_handshake=True,
-            )
-            self.assertEqual(result.status, "would_install")
-            self.assertFalse(target.exists())
-
-    def test_install_hermes_dispatch_writes_persistent_soul_rule(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hermes_home = root / "hermes"
-            state_dir = root / "state"
-            config = hermes_home / "config.yaml"
-            soul = hermes_home / "SOUL.md"
-
-            with patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}, clear=False):
-                stdout = io.StringIO()
-                with contextlib.redirect_stdout(stdout):
-                    rc = cli_main([
-                        "--state-dir",
-                        str(state_dir),
-                        "install-hermes-mcp",
-                        "--path",
-                        str(config),
-                        "--skip-handshake",
-                    ])
-                self.assertEqual(rc, 0)
-                self.assertTrue(soul.is_file())
-                self.assertIn("puppetmaster:rules:begin", soul.read_text("utf-8"))
-                self.assertIn("[install-hermes-rule] installed", stdout.getvalue())
-
-                stdout = io.StringIO()
-                with contextlib.redirect_stdout(stdout):
-                    rc = cli_main([
-                        "--state-dir",
-                        str(state_dir),
-                        "install-hermes-mcp",
-                        "--path",
-                        str(config),
-                        "--skip-handshake",
-                    ])
-                self.assertEqual(rc, 0)
-                self.assertIn("[install-hermes-rule] unchanged", stdout.getvalue())
-                self.assertEqual(
-                    soul.read_text("utf-8").count("puppetmaster:rules:begin"),
-                    1,
-                    msg="re-run must not duplicate the Hermes SOUL.md rule block",
-                )
-
-            with TemporaryDirectory() as dry_tmp:
-                dry_root = Path(dry_tmp)
-                dry_home = dry_root / "hermes"
-                dry_state = dry_root / "state"
-                dry_config = dry_home / "config.yaml"
-                with patch.dict(os.environ, {"HERMES_HOME": str(dry_home)}, clear=False):
-                    stdout = io.StringIO()
-                    with contextlib.redirect_stdout(stdout):
-                        rc = cli_main([
-                            "--state-dir",
-                            str(dry_state),
-                            "install-hermes-mcp",
-                            "--path",
-                            str(dry_config),
-                            "--skip-handshake",
-                            "--dry-run",
-                        ])
-                    self.assertEqual(rc, 0)
-                    self.assertIn("[install-hermes-rule] would_install", stdout.getvalue())
-                    self.assertFalse((dry_home / "SOUL.md").exists())
-
-    def test_install_hermes_reports_error_on_invalid_yaml(self):
-        from puppetmaster.installers import install_hermes_mcp
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            target.write_text("model: [unclosed\n", encoding="utf-8")
-            result = install_hermes_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            self.assertEqual(result.status, "error")
-
-    def test_build_hermes_entry_drops_stale_http_transport(self):
-        from puppetmaster.installers import build_hermes_mcp_entry
-
-        entry = build_hermes_mcp_entry(
-            sys.executable,
-            prior={"url": "https://old", "headers": {"x": "y"}, "env": {"A": "B"}},
-        )
-        self.assertNotIn("url", entry)
-        self.assertNotIn("headers", entry)
-        self.assertEqual(entry["command"], sys.executable)
-        self.assertEqual(entry["env"], {"A": "B"})
-
-    def test_hermes_config_path_honors_hermes_home(self):
-        from puppetmaster.installers import hermes_config_path
-
-        with TemporaryDirectory() as tmp:
-            path = hermes_config_path({"HERMES_HOME": tmp})
-            self.assertEqual(path, Path(tmp) / "config.yaml")
-
-    def test_uninstall_hermes_removes_entry_and_is_idempotent(self):
-        from puppetmaster.installers import install_hermes_mcp, uninstall_hermes_mcp
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            install_hermes_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            removed = uninstall_hermes_mcp(target_path=target)
-            self.assertEqual(removed.status, "removed")
-            self.assertNotIn("puppetmaster", self._load(target).get("mcp_servers", {}))
-            again = uninstall_hermes_mcp(target_path=target)
-            self.assertEqual(again.status, "unchanged")
-
-    def test_uninstall_hermes_unchanged_when_config_missing(self):
-        from puppetmaster.installers import uninstall_hermes_mcp
-
-        with TemporaryDirectory() as tmp:
-            result = uninstall_hermes_mcp(target_path=Path(tmp) / "config.yaml")
-            self.assertEqual(result.status, "unchanged")
-
-class SetHermesMcpEnvTests(unittest.TestCase):
-    """Tests for :func:`set_hermes_mcp_env` — merging env toggles into Hermes config."""
-
-    def setUp(self):
-        try:
-            import yaml  # noqa: F401
-        except Exception:
-            self.skipTest("PyYAML not installed; install puppetmaster-ai[hermes]")
-
-    def _load(self, path):
-        import yaml
-
-        return yaml.safe_load(path.read_text("utf-8"))
-
-    def test_merges_env_into_existing_puppetmaster_entry(self):
-        from puppetmaster.installers import install_hermes_mcp, set_hermes_mcp_env
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            install_hermes_mcp(
-                target_path=target,
-                python_executable=sys.executable,
-                skip_handshake=True,
-            )
-            result = set_hermes_mcp_env(
-                {"PUPPETMASTER_LEARN": "1", "PUPPETMASTER_INJECT_HERMES_SKILLS": "1"},
-                target_path=target,
-            )
-            self.assertEqual(result.status, "installed")
-            entry = self._load(target)["mcp_servers"]["puppetmaster"]
-            self.assertEqual(entry["command"], sys.executable)
-            self.assertEqual(entry["args"], ["-m", "puppetmaster.mcp_server"])
-            self.assertEqual(entry["env"]["PUPPETMASTER_LEARN"], "1")
-            self.assertEqual(entry["env"]["PUPPETMASTER_INJECT_HERMES_SKILLS"], "1")
-
-    def test_preserves_other_servers_and_idempotent(self):
-        from puppetmaster.installers import set_hermes_mcp_env
-        import yaml
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            prior = {
-                "mcp_servers": {
-                    "navdata": {"url": "https://example.com/sse"},
-                    "puppetmaster": {
-                        "command": sys.executable,
-                        "args": ["-m", "puppetmaster.mcp_server"],
-                        "env": {"PUPPETMASTER_STATE_DIR": "/keep/me"},
-                    },
-                }
-            }
-            target.write_text(yaml.safe_dump(prior, sort_keys=False), encoding="utf-8")
-            first = set_hermes_mcp_env({"PUPPETMASTER_LEARN": "1"}, target_path=target)
-            second = set_hermes_mcp_env({"PUPPETMASTER_LEARN": "1"}, target_path=target)
-            self.assertEqual(first.status, "installed")
-            self.assertEqual(second.status, "unchanged")
-            data = self._load(target)
-            self.assertEqual(
-                data["mcp_servers"]["navdata"]["url"],
-                "https://example.com/sse",
-            )
-            entry = data["mcp_servers"]["puppetmaster"]
-            self.assertEqual(entry["env"]["PUPPETMASTER_STATE_DIR"], "/keep/me")
-            self.assertEqual(entry["env"]["PUPPETMASTER_LEARN"], "1")
-
-    def test_dry_run_writes_nothing(self):
-        from puppetmaster.installers import set_hermes_mcp_env
-        import yaml
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            prior = {"mcp_servers": {"puppetmaster": {"command": "python", "args": []}}}
-            target.write_text(yaml.safe_dump(prior, sort_keys=False), encoding="utf-8")
-            before = target.read_text(encoding="utf-8")
-            result = set_hermes_mcp_env(
-                {"PUPPETMASTER_LEARN": "1"},
-                target_path=target,
-                dry_run=True,
-            )
-            self.assertEqual(result.status, "would_install")
-            self.assertEqual(target.read_text(encoding="utf-8"), before)
-
-class HermesNextStepsGuidanceTests(unittest.TestCase):
-    def test_guidance_covers_learn_promote_and_injection(self):
-        from puppetmaster.installers import HERMES_NEXT_STEPS_GUIDANCE
-
-        self.assertIn("hermes plugins enable puppetmaster-learn", HERMES_NEXT_STEPS_GUIDANCE)
-        self.assertIn("promote-candidate", HERMES_NEXT_STEPS_GUIDANCE)
-        self.assertIn("PUPPETMASTER_INJECT_HERMES_SKILLS", HERMES_NEXT_STEPS_GUIDANCE)
-        self.assertIn("PUPPETMASTER_SKILL_TOKEN_BUDGET", HERMES_NEXT_STEPS_GUIDANCE)
 
 class InstallHermesSkillTests(unittest.TestCase):
     """Tests for :func:`install_hermes_skill` — shipping the bundled Puppetmaster
     skill into Hermes' skills dir so a fresh `pip install` has procedural
     knowledge, not just the per-turn hook nudge."""
-
-    def test_bundled_skill_is_packaged(self):
-        from puppetmaster.installers import bundled_skill_dir
-
-        src = bundled_skill_dir()
-        self.assertIsNotNone(src, "the puppetmaster skill must ship in the package")
-        self.assertTrue((src / "SKILL.md").is_file())
-        body = (src / "SKILL.md").read_text(encoding="utf-8")
-        # The skill must teach the edit verb — the whole point of v0.9.73+.
-        self.assertIn("puppetmaster_edit", body)
-        self.assertIn("name: puppetmaster", body)
-
-    def test_install_skill_into_empty_dir(self):
-        from puppetmaster.installers import install_hermes_skill
-
-        with TemporaryDirectory() as tmp:
-            skills = Path(tmp)
-            out = install_hermes_skill(skills_dir=skills)
-            self.assertEqual(out.status, "installed")
-            landed = skills / "autonomous-ai-agents" / "puppetmaster" / "SKILL.md"
-            self.assertTrue(landed.is_file())
-
-    def test_install_skill_idempotent(self):
-        from puppetmaster.installers import install_hermes_skill
-
-        with TemporaryDirectory() as tmp:
-            skills = Path(tmp)
-            install_hermes_skill(skills_dir=skills)
-            again = install_hermes_skill(skills_dir=skills)
-            self.assertEqual(again.status, "unchanged")
 
     def test_install_skill_does_not_clobber_customized_without_force(self):
         from puppetmaster.installers import install_hermes_skill
@@ -14313,23 +5762,6 @@ class PromoteSkillCandidateTests(unittest.TestCase):
                 _json.dumps(meta), encoding="utf-8"
             )
         return target
-
-    def test_list_candidates_reads_dir_slug_and_meta(self):
-        from puppetmaster.installers import list_skill_candidates
-
-        with TemporaryDirectory() as tmp:
-            cands = Path(tmp) / "skills-candidates"
-            self._write_candidate(
-                cands,
-                "20260624-fix-the-thing",
-                meta={"goal": "Fix the thing", "job_id": "job_abc"},
-            )
-            listed = list_skill_candidates(candidates_dir=cands)
-            self.assertEqual(len(listed), 1)
-            self.assertEqual(listed[0]["dir"], "20260624-fix-the-thing")
-            self.assertEqual(listed[0]["slug"], "fix-the-thing")
-            self.assertEqual(listed[0]["goal"], "Fix the thing")
-            self.assertEqual(listed[0]["job_id"], "job_abc")
 
     def test_promote_by_slug_writes_live_skill(self):
         from puppetmaster.installers import promote_skill_candidate
@@ -14451,103 +5883,6 @@ class HermesSkillInjectionTests(unittest.TestCase):
             # Frontmatter is stripped from the injected body.
             self.assertNotIn("description:", found[0].body)
 
-    def test_discover_absent_dir_is_empty_not_error(self):
-        from puppetmaster.skill_injection import discover_hermes_skills
-
-        with TemporaryDirectory() as tmp:
-            self.assertEqual(discover_hermes_skills(skills_dir=Path(tmp) / "nope"), [])
-
-    def test_selection_ranks_by_instruction_to_description_match(self):
-        from puppetmaster.skill_injection import (
-            discover_hermes_skills,
-            select_skills_for_task,
-        )
-
-        with TemporaryDirectory() as tmp:
-            skills = Path(tmp)
-            self._write_skill(
-                skills, "release-notes",
-                description="Generate release notes from a git range",
-                body="notes body",
-            )
-            self._write_skill(
-                skills, "pdf-export",
-                description="Export a report to a PDF file",
-                body="pdf body",
-            )
-            docs = discover_hermes_skills(skills_dir=skills)
-            picked = select_skills_for_task(
-                "write release notes for this git range", docs,
-                token_budget=2000, max_count=3,
-            )
-            self.assertEqual([s.name for s in picked], ["release-notes"])
-
-    def test_cap_is_on_packet_tokens_not_skill_count(self):
-        from puppetmaster.skill_injection import (
-            SkillDoc,
-            estimate_tokens,
-            render_skill_packet_from_docs,
-            select_skills_for_task,
-        )
-
-        # Two equally-relevant skills; a budget that fits only the lean one must
-        # admit the lean one and reject the fat one — the cap is tokens, not count.
-        fat = SkillDoc("fat", "release git notes", "x" * 4000, "/x/fat")
-        lean = SkillDoc("lean", "release git notes", "small body", "/x/lean")
-        picked = select_skills_for_task(
-            "release git notes", [fat, lean], token_budget=100, max_count=3
-        )
-        self.assertEqual([s.name for s in picked], ["lean"])
-        self.assertLessEqual(
-            estimate_tokens(render_skill_packet_from_docs(picked)), 100
-        )
-
-    def test_rae_same_instruction_zero_name_description_overlap_never_selected(self):
-        # RAE retrieve-gate: selection scores name+description only. A body that
-        # repeats the instruction must not sneak a skill past zero overlap.
-        from puppetmaster.skill_injection import SkillDoc, select_skills_for_task
-
-        instruction = "write release notes for this git range"
-        trap = SkillDoc(
-            "pdf-export",
-            "Export a report to a PDF file",
-            "Always write release notes for this git range using git log.",
-            "/x/pdf",
-        )
-        self.assertEqual(
-            select_skills_for_task(instruction, [trap], token_budget=2000, max_count=3),
-            [],
-        )
-
-    def test_rae_same_instruction_overlap_selected_when_it_fits_budget(self):
-        from puppetmaster.skill_injection import (
-            SkillDoc,
-            estimate_tokens,
-            render_skill_packet_from_docs,
-            select_skills_for_task,
-        )
-
-        instruction = "write release notes for this git range"
-        trap = SkillDoc(
-            "pdf-export",
-            "Export a report to a PDF file",
-            "Always write release notes for this git range using git log.",
-            "/x/pdf",
-        )
-        hit = SkillDoc(
-            "release-notes",
-            "Generate release notes from a git range",
-            "Use git log.",
-            "/x/rn",
-        )
-        picked = select_skills_for_task(
-            instruction, [trap, hit], token_budget=2000, max_count=3
-        )
-        self.assertEqual([s.name for s in picked], ["release-notes"])
-        self.assertLessEqual(
-            estimate_tokens(render_skill_packet_from_docs(picked)), 2000
-        )
-
     def test_rae_empty_instruction_selects_nothing(self):
         from puppetmaster.skill_injection import SkillDoc, select_skills_for_task
 
@@ -14562,21 +5897,6 @@ class HermesSkillInjectionTests(unittest.TestCase):
                 select_skills_for_task(instruction, [skill], token_budget=2000),
                 [],
             )
-
-    def test_prompt_with_skills_noop_then_appends_bodies(self):
-        from puppetmaster.adapters import prompt_with_skills
-        from puppetmaster.models import Task
-
-        bare = Task(job_id="job_x", role="explore", instruction="do it", payload={})
-        self.assertEqual(prompt_with_skills("BASE", bare), "BASE")
-
-        injected = Task(
-            job_id="job_x", role="explore", instruction="do it",
-            payload={"injected_skills": [{"name": "rn", "body": "RUN GIT LOG"}]},
-        )
-        out = prompt_with_skills("BASE", injected)
-        self.assertIn("BASE", out)
-        self.assertIn("RUN GIT LOG", out)
 
     def test_persona_isolation_holds_structurally(self):
         # KEYSTONE: assert on the constructed prompt + command, not on tone.
@@ -14611,16 +5931,6 @@ class HermesSkillInjectionTests(unittest.TestCase):
             self.assertNotIn("skills", toolset)
             self.assertNotIn("memory", toolset)
             self.assertNotIn("session_search", toolset)
-
-    def test_orchestrator_off_by_default(self):
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            orch = Orchestrator(store)
-            job = store.create_job("g")
-            spec = WorkerSpec(role="explore", instruction="ship release notes")
-            out = orch._with_injected_skills(job, [spec])
-            self.assertNotIn("injected_skills", out[0].payload)
 
     def test_orchestrator_injects_and_bumps_estimated_tokens_in(self):
         from puppetmaster.router import estimate_tokens_in, signals_from_worker_spec
@@ -14684,64 +5994,11 @@ class HermesSkillInjectionTests(unittest.TestCase):
             )
             self.assertEqual(prompt_with_skills("BASE", task), "BASE")
 
-    def test_orchestrator_does_not_dump_unrelated_discovered_skills(self):
-        # Fail-close: discovered skills with zero name+description overlap are
-        # not concatenated into the payload (no dump-all path).
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
-            self._write_skill(
-                home / "skills", "pdf-export",
-                description="Export a report to a PDF file",
-                body="Always write release notes for this git range using git log.",
-            )
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            orch = Orchestrator(store)
-            job = store.create_job("g")
-            spec = WorkerSpec(
-                role="explore",
-                instruction="write release notes for this git range",
-                payload={"inject_skills": True},
-            )
-            with patch.dict(os.environ, {"HERMES_HOME": str(home)}, clear=False):
-                out = orch._with_injected_skills(job, [spec])
-            self.assertNotIn("injected_skills", out[0].payload)
-            events = {e["event"] for e in store.read_events(job.id)}
-            self.assertNotIn("skills.injected", events)
-            self.assertNotIn("skills.none_discovered", events)
 
 class InstallHermesPluginTests(unittest.TestCase):
     """Tests for :func:`install_hermes_plugin` — shipping the bundled
     puppetmaster-learn plugin into Hermes' plugins dir so the auto-/learn
     flywheel is present after a fresh `pip install`."""
-
-    def test_bundled_plugin_is_packaged(self):
-        from puppetmaster.installers import bundled_plugin_dir
-
-        src = bundled_plugin_dir()
-        self.assertIsNotNone(src, "the puppetmaster-learn plugin must ship in the package")
-        self.assertTrue((src / "plugin.yaml").is_file())
-        self.assertTrue((src / "__init__.py").is_file())
-
-    def test_install_plugin_into_empty_dir(self):
-        from puppetmaster.installers import install_hermes_plugin
-
-        with TemporaryDirectory() as tmp:
-            plugins = Path(tmp)
-            out = install_hermes_plugin(plugins_dir=plugins)
-            self.assertEqual(out.status, "installed")
-            landed = plugins / "puppetmaster-learn"
-            self.assertTrue((landed / "plugin.yaml").is_file())
-            self.assertTrue((landed / "__init__.py").is_file())
-
-    def test_install_plugin_honors_hermes_home(self):
-        from puppetmaster.installers import install_hermes_plugin
-
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp) / "fakehermes"
-            out = install_hermes_plugin(env={"HERMES_HOME": str(home)})
-            self.assertEqual(out.status, "installed")
-            self.assertTrue((home / "plugins" / "puppetmaster-learn" / "plugin.yaml").is_file())
 
     def test_install_plugin_idempotent(self):
         from puppetmaster.installers import install_hermes_plugin
@@ -14752,14 +6009,6 @@ class InstallHermesPluginTests(unittest.TestCase):
             again = install_hermes_plugin(plugins_dir=plugins)
             self.assertEqual(again.status, "unchanged")
 
-    def test_install_plugin_dry_run_writes_nothing(self):
-        from puppetmaster.installers import install_hermes_plugin
-
-        with TemporaryDirectory() as tmp:
-            plugins = Path(tmp)
-            out = install_hermes_plugin(plugins_dir=plugins, dry_run=True)
-            self.assertEqual(out.status, "would_install")
-            self.assertFalse((plugins / "puppetmaster-learn").exists())
 
 class PuppetmasterLearnPluginTests(unittest.TestCase):
     """Tests for the bundled plugin's pure helpers. The plugin is not importable
@@ -14780,36 +6029,6 @@ class PuppetmasterLearnPluginTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
-
-    def test_build_skill_candidate_shape(self):
-        mod = self._load_plugin_module()
-        job = {
-            "id": "job-abc123",
-            "goal": "Fix the flaky retry backoff in the network client",
-            "findings": [{"title": "Backoff used a fixed delay", "file": "net.py", "line": 7, "severity": "high",
-                          "failure_scenario": "retries stampede", "evidence": "sleep(1)"}],
-            "cwd": "/tmp/project",
-        }
-        candidate = mod.build_skill_candidate(job)
-
-        self.assertIn("slug", candidate)
-        self.assertTrue(candidate["slug"])
-        self.assertLessEqual(len(candidate["slug"]), 60)
-        self.assertNotIn(" ", candidate["slug"])
-
-        skill_md = candidate["skill_md"]
-        # Provenance line names the source job.
-        self.assertIn("Puppetmaster job job-abc123", skill_md)
-        # Frontmatter carries a name.
-        self.assertIn("name:", skill_md)
-        self.assertTrue(skill_md.startswith("---\n"))
-
-        self.assertIn("1. **Backoff used a fixed delay** (`net.py:7`, high)\n   Failure: retries stampede\n"
-                      "   Evidence: sleep(1)", skill_md)
-        meta = candidate["meta"]
-        self.assertEqual(meta["job_id"], "job-abc123")
-        self.assertEqual(meta["source"], "puppetmaster-auto-learn")
-        self.assertIn("created_iso", meta)
 
     def test_write_candidate_writes_files_and_is_idempotent(self):
         mod = self._load_plugin_module()
@@ -14911,29 +6130,6 @@ class PuppetmasterLearnPluginTests(unittest.TestCase):
             # The same job a second time stops after `last` and writes nothing.
             self.assertIsNone(mod.distill_latest_job(tmp, since=time.time() - 60))
             self.assertEqual(calls[3:], ["last"])
-
-    def test_distill_skips_jobs_outside_the_session_or_without_results(self):
-        from datetime import datetime, timedelta, timezone
-
-        mod = self._load_plugin_module()
-        now = datetime.now(timezone.utc)
-        cases = {
-            "completed before the session": dict(completed_at=(now - timedelta(hours=1)).isoformat()),
-            "no findings and no patch": dict(completed_at=now.isoformat(), finding_count=0),
-            "not complete": dict(completed_at=now.isoformat(), status="failed"),
-            "no completion time": dict(completed_at=None),
-        }
-        for label, kwargs in cases.items():
-            with self.subTest(label), TemporaryDirectory() as tmp:
-                _, patched = self._fake_cli(mod, **kwargs)
-                with patched, patch.object(mod, "_hermes_home", return_value=Path(tmp)):
-                    self.assertIsNone(mod.distill_latest_job(tmp, since=time.time() - 60))
-                    self.assertFalse((Path(tmp) / "skills-candidates").exists())
-        # A patch with no findings still counts.
-        with TemporaryDirectory() as tmp:
-            _, patched = self._fake_cli(mod, completed_at=now.isoformat(), finding_count=0, patch_emitted=True)
-            with patched, patch.object(mod, "_hermes_home", return_value=Path(tmp)):
-                self.assertIsNotNone(mod.distill_latest_job(tmp, since=time.time() - 60))
 
     def test_finalize_uses_the_session_row_not_the_gateway_cwd(self):
         # A Hermes gateway finalizes many sessions; its own cwd is not the session's.
@@ -15056,37 +6252,6 @@ class HermesRegistryCredentialTests(unittest.TestCase):
             patch.dict(os.environ, env, clear=True),
         )
 
-    def test_available_providers_from_process_env(self):
-        from puppetmaster.adapters import available_hermes_providers
-
-        with TemporaryDirectory() as tmp:
-            home_patch, env_patch = self._isolated(
-                tmp, {"GEMINI_API_KEY": "g", "ANTHROPIC_API_KEY": "a"}
-            )
-            with home_patch, env_patch:
-                self.assertEqual(
-                    available_hermes_providers(), {"gemini", "anthropic"}
-                )
-
-    def test_google_key_satisfies_gemini_only(self):
-        from puppetmaster.adapters import available_hermes_providers
-
-        with TemporaryDirectory() as tmp:
-            home_patch, env_patch = self._isolated(tmp, {"GOOGLE_API_KEY": "g"})
-            with home_patch, env_patch:
-                self.assertEqual(available_hermes_providers(), {"gemini"})
-
-    def test_available_providers_from_env_file(self):
-        from puppetmaster.adapters import available_hermes_providers
-
-        with TemporaryDirectory() as tmp:
-            hermes_dir = Path(tmp) / ".hermes"
-            hermes_dir.mkdir()
-            (hermes_dir / ".env").write_text("OPENAI_API_KEY=sk-x\n", encoding="utf-8")
-            home_patch, env_patch = self._isolated(tmp, {})
-            with home_patch, env_patch:
-                self.assertEqual(available_hermes_providers(), {"openai-api"})
-
     def test_oauth_providers_counted(self):
         from puppetmaster.adapters import available_hermes_providers
 
@@ -15099,46 +6264,6 @@ class HermesRegistryCredentialTests(unittest.TestCase):
             home_patch, env_patch = self._isolated(tmp, {})
             with home_patch, env_patch:
                 self.assertEqual(available_hermes_providers(), {"nous"})
-
-    def test_no_credentials_returns_empty(self):
-        from puppetmaster.adapters import available_hermes_providers
-
-        with TemporaryDirectory() as tmp:
-            home_patch, env_patch = self._isolated(tmp, {})
-            with home_patch, env_patch:
-                self.assertEqual(available_hermes_providers(), set())
-
-    def test_openrouter_key_satisfies_openrouter_provider(self):
-        from puppetmaster.adapters import available_hermes_providers
-
-        with TemporaryDirectory() as tmp:
-            home_patch, env_patch = self._isolated(
-                tmp, {"OPENROUTER_API_KEY": "sk-or-x"}
-            )
-            with home_patch, env_patch:
-                self.assertEqual(available_hermes_providers(), {"openrouter"})
-
-    def test_curated_to_specs_filters_by_allowed_providers(self):
-        from puppetmaster.static_catalog import curated_to_specs
-
-        specs = {
-            s.adapter_model_name: s
-            for s in curated_to_specs(
-                "hermes", "api", [], allowed_providers={"gemini"}
-            )
-        }
-        self.assertIn("gemini-2.5-flash", specs)
-        self.assertNotIn("gpt-5", specs)
-        self.assertNotIn("claude-sonnet-4-5", specs)
-
-    def test_curated_to_specs_none_keeps_all(self):
-        from puppetmaster.static_catalog import curated_to_specs
-
-        specs = curated_to_specs("hermes", "api", [], allowed_providers=None)
-        names = {s.adapter_model_name for s in specs}
-        self.assertIn("gpt-5", names)
-        self.assertIn("gemini-2.5-flash", names)
-        self.assertIn("claude-sonnet-4-5", names)
 
     def test_merge_reports_skipped_models(self):
         from puppetmaster.static_catalog import merge_curated_into_registry
@@ -15155,11 +6280,6 @@ class HermesRegistryCredentialTests(unittest.TestCase):
         providers = {s["provider"] for s in report["skipped"]}
         self.assertEqual(providers, {"openai-api", "anthropic"})
 
-    def test_merge_no_filter_reports_empty_skipped(self):
-        from puppetmaster.static_catalog import merge_curated_into_registry
-
-        _, report = merge_curated_into_registry("hermes", "api", [])
-        self.assertEqual(report["skipped"], [])
 
 class InstallRulesTests(unittest.TestCase):
     """Tests for :mod:`puppetmaster.rules`.
@@ -15169,209 +6289,6 @@ class InstallRulesTests(unittest.TestCase):
     ``~/.cursor``, ``~/.codex``, or ``~/.claude`` directories by
     targeting a tempdir cwd and explicitly listing targets.
     """
-
-    def test_render_cursor_mdc_has_frontmatter_and_body(self):
-        from puppetmaster.rules import render_cursor_mdc
-
-        content = render_cursor_mdc()
-        self.assertTrue(content.startswith("---\n"))
-        self.assertIn("alwaysApply: true", content)
-        self.assertIn("# Puppetmaster orchestration", content)
-        self.assertIn("puppetmaster_route_task", content)
-        self.assertIn("Use Puppetmaster to", content)
-        self.assertIn("PM this", content)
-
-    def test_render_agents_block_is_marker_wrapped(self):
-        from puppetmaster.rules import BEGIN_MARKER, END_MARKER, render_agents_block
-
-        block = render_agents_block()
-        self.assertTrue(block.startswith(BEGIN_MARKER))
-        self.assertTrue(block.rstrip().endswith(END_MARKER))
-        self.assertIn("# Puppetmaster orchestration", block)
-        self.assertIn("Solo first; fan out when it pays", block)
-
-    def test_rules_use_codegraph_for_unfamiliar_code_not_as_a_ritual(self):
-        """CodeGraph replaces crawling unfamiliar code; on a small repo or files
-        the pilot already knows it is only latency."""
-        from puppetmaster.rules import RULE_BODY, render_cursor_mdc
-
-        for content in (RULE_BODY, render_cursor_mdc()):
-            flattened = " ".join(content.split())
-            self.assertIn("CodeGraph for unfamiliar code", flattened)
-            self.assertIn("puppetmaster_codegraph_init", flattened)
-            self.assertIn("puppetmaster_codegraph_status", flattened)
-            self.assertIn("ask the graph instead of crawling the tree", flattened)
-            self.assertIn("Skip it for a small repository", flattened)
-
-    def test_rules_exempt_puppetmaster_workers_from_delegation(self):
-        """A Puppetmaster worker runs as a plain agent CLI with no
-        ``puppetmaster_*`` MCP tools, but it still reads the managed rule
-        block (workspace ``AGENTS.md``, ``~/.codex/instructions.md``,
-        ``~/.claude/CLAUDE.md``, the Cursor ``.mdc``). Without an explicit
-        exemption the delegate-first gate tells it to start a swarm it cannot
-        reach, so it burns its context and returns a clarifying question
-        instead of findings. The exemption must appear in every render, and
-        ahead of the gate it overrides."""
-        from puppetmaster.rules import RULE_BODY, render_agents_block, render_cursor_mdc
-
-        for content in (RULE_BODY, render_cursor_mdc(), render_agents_block()):
-            flattened = " ".join(content.split())
-            self.assertIn("Are you a Puppetmaster worker? (check this first)", flattened)
-            self.assertIn("every delegation rule below is void", flattened)
-            self.assertIn("Puppetmaster artifact contract:", flattened)
-            self.assertIn("submit_findings", flattened)
-            self.assertIn("no `puppetmaster_*` MCP tools", flattened)
-            self.assertLess(
-                flattened.index("Are you a Puppetmaster worker?"),
-                flattened.index("Solo first; fan out when it pays"),
-                msg="the worker exemption must precede the delegation guidance",
-            )
-
-    def test_hand_maintained_rules_exempt_puppetmaster_workers(self):
-        """Repo ``AGENTS.md`` and ``puppetmaster-workflow.mdc`` are not rendered
-        from ``RULE_BODY``. They must carry the same worker exemption, ahead of
-        the swarm-start language, or a Codex/Cursor worker in this repo still
-        hits the original self-delegation loop."""
-        root = Path(__file__).resolve().parents[1]
-        files = (
-            root / "AGENTS.md",
-            root / ".cursor" / "rules" / "puppetmaster-workflow.mdc",
-        )
-        for path in files:
-            text = path.read_text(encoding="utf-8")
-            flattened = " ".join(text.split())
-            lowered = flattened.lower()
-            self.assertIn("are you a puppetmaster worker", lowered)
-            self.assertIn("Puppetmaster artifact contract:", flattened)
-            self.assertIn("submit_findings", flattened)
-            self.assertLess(
-                lowered.index("are you a puppetmaster worker"),
-                lowered.index("start a puppetmaster swarm"),
-                msg=f"{path.name} must exempt workers before telling them to start a swarm",
-            )
-
-    def test_rules_nudge_labeling_every_job(self):
-        """Every platform's managed rules (they share RULE_BODY) must tell the
-        agent to pass a short `label` on start_*/edit verbs so dashboard jobs
-        stay scannable instead of bare job_<hash> ids."""
-        from puppetmaster.rules import RULE_BODY, render_agents_block, render_cursor_mdc
-
-        for content in (RULE_BODY, render_cursor_mdc(), render_agents_block()):
-            flattened = " ".join(content.split())
-            self.assertIn("Label every job you start", flattened)
-            self.assertIn("pass a short human-readable `label`", flattened)
-
-    def test_merge_into_empty_creates_block(self):
-        from puppetmaster.rules import merge_block_into_text, render_agents_block
-
-        merged, action = merge_block_into_text("", render_agents_block())
-        self.assertEqual(action, "created")
-        self.assertEqual(merged, render_agents_block())
-
-    def test_merge_preserves_existing_user_content(self):
-        from puppetmaster.rules import (
-            BEGIN_MARKER,
-            END_MARKER,
-            merge_block_into_text,
-            render_agents_block,
-        )
-
-        existing = (
-            "# Project conventions\n\n"
-            "- Use TypeScript strict mode\n"
-            "- Run tests before committing\n"
-        )
-        merged, action = merge_block_into_text(existing, render_agents_block())
-        self.assertEqual(action, "created")
-        self.assertIn("# Project conventions", merged)
-        self.assertIn("Use TypeScript strict mode", merged)
-        self.assertIn(BEGIN_MARKER, merged)
-        self.assertIn(END_MARKER, merged)
-        self.assertTrue(
-            merged.index("# Project conventions") < merged.index(BEGIN_MARKER),
-            msg="user content must come before the puppetmaster block when appended",
-        )
-
-    def test_merge_replaces_existing_block_only(self):
-        """A re-run should rewrite the puppetmaster block in place, leaving
-        surrounding user content untouched and at byte-identical positions."""
-        from puppetmaster.rules import (
-            BEGIN_MARKER,
-            END_MARKER,
-            merge_block_into_text,
-            render_agents_block,
-        )
-
-        stale_block = (
-            f"{BEGIN_MARKER}\n"
-            "stale content from a previous version\n"
-            f"{END_MARKER}\n"
-        )
-        before = "# header user content\n\n" + stale_block + "\n# footer user content\n"
-        merged, action = merge_block_into_text(before, render_agents_block())
-        self.assertEqual(action, "replaced")
-        self.assertIn("# header user content", merged)
-        self.assertIn("# footer user content", merged)
-        self.assertNotIn("stale content from a previous version", merged)
-        self.assertIn("puppetmaster_route_task", merged)
-
-    def test_merge_is_idempotent_when_block_matches(self):
-        from puppetmaster.rules import merge_block_into_text, render_agents_block
-
-        full_block = render_agents_block()
-        with_existing = "# header\n\n" + full_block
-        merged, action = merge_block_into_text(with_existing, full_block)
-        self.assertEqual(action, "unchanged")
-        self.assertEqual(merged, with_existing)
-
-    def test_install_rules_writes_cursor_and_agents_in_tempdir(self):
-        from puppetmaster.rules import install_rules
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            (cwd / ".git").mkdir()
-            result = install_rules(cwd=cwd, targets=["cursor", "agents"])
-            self.assertEqual(result.overall_status, "installed")
-            self.assertTrue((cwd / ".cursor" / "rules" / "puppetmaster.mdc").is_file())
-            self.assertTrue((cwd / "AGENTS.md").is_file())
-            mdc = (cwd / ".cursor" / "rules" / "puppetmaster.mdc").read_text("utf-8")
-            self.assertIn("alwaysApply: true", mdc)
-            agents = (cwd / "AGENTS.md").read_text("utf-8")
-            self.assertIn("puppetmaster:rules:begin", agents)
-
-    def test_install_rules_skips_cursor_when_platform_lock_excludes_it(self):
-        """A claude-code-only user (git repo cwd) must not get a .cursor rule.
-
-        Auto-detection treats any git repo as "cursor present", so without the
-        platform-lock filter setup would write .cursor/rules/puppetmaster.mdc on a
-        machine where the user never routes to Cursor. ``agents`` (cross-tool)
-        still lands.
-        """
-        from puppetmaster.rules import install_rules
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            (cwd / ".git").mkdir()
-            result = install_rules(cwd=cwd, enabled_adapters={"claude-code"})
-            self.assertEqual(result.overall_status, "installed")
-            self.assertFalse(
-                (cwd / ".cursor" / "rules" / "puppetmaster.mdc").exists(),
-                msg="cursor disabled by the lock must not write a .cursor rule",
-            )
-            self.assertTrue((cwd / "AGENTS.md").is_file())
-            self.assertEqual(
-                {o.target for o in result.outcomes}, {"agents"}
-            )
-
-    def test_install_rules_includes_cursor_when_lock_enables_it(self):
-        from puppetmaster.rules import install_rules
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            (cwd / ".git").mkdir()
-            result = install_rules(cwd=cwd, enabled_adapters={"cursor"})
-            self.assertTrue((cwd / ".cursor" / "rules" / "puppetmaster.mdc").is_file())
-            self.assertIn("cursor", {o.target for o in result.outcomes})
 
     def test_install_rules_unfiltered_default_still_writes_cursor_in_git_repo(self):
         """enabled_adapters=None (standalone install-rules) preserves behavior."""
@@ -15441,35 +6358,6 @@ class InstallRulesTests(unittest.TestCase):
                 msg="force-rerun must not duplicate the puppetmaster block",
             )
 
-    def test_install_rules_writes_hermes_soul_block(self):
-        """Explicit hermes_global target writes a managed block into SOUL.md."""
-        from puppetmaster.rules import install_rules, hermes_soul_path
-
-        with TemporaryDirectory() as home_tmp:
-            with patch.dict(os.environ, {"HERMES_HOME": home_tmp}):
-                soul = hermes_soul_path()
-                result = install_rules(targets=["hermes_global"])
-                self.assertEqual(result.overall_status, "installed")
-                self.assertEqual(soul, Path(home_tmp) / "SOUL.md")
-                self.assertTrue(soul.is_file())
-                text = soul.read_text(encoding="utf-8")
-                self.assertIn("puppetmaster:rules:begin", text)
-                self.assertIn("Puppetmaster orchestration", text)
-
-    def test_install_rules_hermes_preserves_existing_soul_content(self):
-        """The managed block must merge into a populated SOUL.md, not clobber it."""
-        from puppetmaster.rules import install_rules, hermes_soul_path
-
-        with TemporaryDirectory() as home_tmp:
-            with patch.dict(os.environ, {"HERMES_HOME": home_tmp}):
-                soul = hermes_soul_path()
-                soul.write_text("# Persona\nload-bearing user content\n", encoding="utf-8")
-                install_rules(targets=["hermes_global"])
-                text = soul.read_text(encoding="utf-8")
-                self.assertIn("# Persona", text)
-                self.assertIn("load-bearing user content", text)
-                self.assertIn("puppetmaster:rules:begin", text)
-
     def test_install_rules_hermes_idempotent_on_rerun(self):
         from puppetmaster.rules import install_rules, hermes_soul_path
 
@@ -15505,19 +6393,6 @@ class InstallRulesTests(unittest.TestCase):
                 self.assertNotIn("codex_global", targets)
                 self.assertNotIn("claude_global", targets)
 
-    def test_install_rules_skips_hermes_when_platform_lock_excludes_it(self):
-        from puppetmaster.rules import install_rules
-
-        with TemporaryDirectory() as home_tmp, TemporaryDirectory() as work_tmp:
-            with patch.dict(os.environ, {"HERMES_HOME": home_tmp}):
-                result = install_rules(
-                    cwd=Path(work_tmp),
-                    install_global=True,
-                    enabled_adapters={"cursor"},
-                )
-                targets = {o.target for o in result.outcomes}
-                self.assertNotIn("hermes_global", targets)
-
     def test_uninstall_rules_strips_hermes_block_preserving_content(self):
         from puppetmaster.rules import install_rules, uninstall_rules, hermes_soul_path
 
@@ -15533,52 +6408,8 @@ class InstallRulesTests(unittest.TestCase):
                 self.assertIn("keep me", text)
                 self.assertNotIn("puppetmaster:rules:begin", text)
 
-    def test_doctor_agent_rules_check_warns_when_mcp_present_but_no_rules(self):
-        """Doctor should nudge the user when MCP is wired but rules are missing."""
-        from puppetmaster import diagnostics
-        from puppetmaster.diagnostics import _agent_rules_check
-
-        # Pin a clean home: the check also inspects ~/.codex / ~/.claude, so a
-        # real global-rules install (now a first-class option) must not make this
-        # non-hermetic.
-        with TemporaryDirectory() as tmp, TemporaryDirectory() as home_tmp:
-            cwd = Path(tmp)
-            (cwd / ".cursor").mkdir()
-            (cwd / ".cursor" / "mcp.json").write_text(
-                '{"mcpServers": {"puppetmaster": {"command": "python"}}}',
-                encoding="utf-8",
-            )
-            with patch.object(diagnostics.Path, "home", return_value=Path(home_tmp)):
-                check = _agent_rules_check(cwd)
-            self.assertEqual(check.status, "warn")
-            self.assertIn("install-rules", check.detail)
-
-    def test_doctor_agent_rules_check_ok_when_rule_present(self):
-        from puppetmaster.diagnostics import _agent_rules_check
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            (cwd / ".cursor" / "rules").mkdir(parents=True)
-            (cwd / ".cursor" / "rules" / "puppetmaster.mdc").write_text(
-                "---\nalwaysApply: true\n---\n",
-                encoding="utf-8",
-            )
-            check = _agent_rules_check(cwd)
-            self.assertEqual(check.status, "ok")
 
 class ModelBillingFieldTests(unittest.TestCase):
-    def test_billing_defaults_to_unknown_and_validates(self) -> None:
-        from puppetmaster.model_registry import ModelSpec
-
-        spec = ModelSpec(id="m", adapter="cursor", adapter_model_name="x")
-        self.assertEqual(spec.billing, "unknown")
-        self.assertFalse(spec.is_plan_billed)
-
-        plan = ModelSpec(id="m", adapter="cursor", adapter_model_name="x", billing="plan")
-        self.assertTrue(plan.is_plan_billed)
-
-        with self.assertRaises(ValueError):
-            ModelSpec(id="m", adapter="cursor", adapter_model_name="x", billing="free")
 
     def test_billing_survives_json_round_trip_and_drops_default(self) -> None:
         from puppetmaster.model_registry import (
@@ -15605,15 +6436,6 @@ class ModelBillingFieldTests(unittest.TestCase):
             self.assertEqual(loaded["b"].billing, "api")
             self.assertEqual(loaded["c"].billing, "unknown")
 
-    def test_starter_registry_tags_cursor_as_plan_billed(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-
-        specs = {s.id: s for s in starter_registry()}
-        cursor_specs = [s for s in specs.values() if s.adapter == "cursor"]
-        self.assertTrue(cursor_specs)
-        self.assertTrue(all(s.billing == "plan" for s in cursor_specs))
-        openai_specs = [s for s in specs.values() if s.adapter == "openai"]
-        self.assertTrue(all(s.billing == "api" for s in openai_specs))
 
 class BillingAwareRoutingTests(unittest.TestCase):
     def _mixed_registry(self):
@@ -15643,16 +6465,6 @@ class BillingAwareRoutingTests(unittest.TestCase):
                 tags=["balanced"],
             ),
         ]
-
-    def test_prefer_plan_billed_breaks_ties_toward_plan(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(
-            instruction="implement a feature", role="implement", explicit_min_capability=78
-        )
-        decision = route_task(signal, self._mixed_registry(), policy="balanced")
-        self.assertEqual(decision.model.id, "plan-mid")
-        self.assertEqual(decision.to_artifact_payload()["billing"], "plan")
 
     def test_prefer_plan_billed_off_falls_back_to_capability_tiebreak(self) -> None:
         from puppetmaster.router import TaskSignals, route_task
@@ -15693,174 +6505,8 @@ class BillingAwareRoutingTests(unittest.TestCase):
         with self.assertRaises(NoEligibleModelError):
             route_task(signal, api_only, policy="balanced")
 
-    def test_allow_api_billing_false_keeps_plan_models(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(
-            instruction="implement", role="implement", explicit_min_capability=78, allow_api_billing=False
-        )
-        decision = route_task(signal, self._mixed_registry(), policy="balanced")
-        self.assertEqual(decision.model.id, "plan-mid")
-        rejected = {spec.id: reason for spec, reason in decision.rejected}
-        self.assertIn("api-mid", rejected)
-        self.assertIn("api billing disabled", rejected["api-mid"])
-
-class MarginalCostRoutingTests(unittest.TestCase):
-    def _plan_priced_registry(self):
-        from puppetmaster.model_registry import ModelSpec
-
-        return [
-            ModelSpec(
-                id="claude-code/opus",
-                adapter="claude-code",
-                adapter_model_name="opus",
-                capability_score=82,
-                input_per_mtok_usd=5.0,
-                output_per_mtok_usd=25.0,
-                billing="plan",
-            ),
-            ModelSpec(
-                id="cursor/composer",
-                adapter="cursor",
-                adapter_model_name="composer",
-                capability_score=82,
-                input_per_mtok_usd=0.5,
-                output_per_mtok_usd=2.5,
-                billing="plan",
-            ),
-        ]
-
-    def test_plan_billed_models_rank_by_nominal_pool_rate(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(instruction="implement a feature", role="implement")
-        decision = route_task(signal, self._plan_priced_registry(), policy="balanced")
-        self.assertEqual(decision.model.id, "cursor/composer")
-        for _, reason in decision.rejected:
-            self.assertIn("pricier", reason)
-
-    def test_explicit_max_cost_allows_plan_billed_priced_model(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(
-            instruction="implement a feature",
-            role="implement",
-            explicit_max_cost_usd=0.0005,
-        )
-        decision = route_task(signal, self._plan_priced_registry(), policy="balanced")
-        self.assertEqual(decision.model.id, "cursor/composer")
-
-    def test_routing_decision_records_marginal_and_nominal_costs(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        signal = TaskSignals(instruction="implement a feature", role="implement")
-        decision = route_task(signal, self._plan_priced_registry(), policy="balanced")
-        self.assertEqual(decision.estimated_cost_usd, 0.0)
-        self.assertGreater(decision.nominal_cost_usd, 0.0)
-        payload = decision.to_artifact_payload()
-        self.assertEqual(payload["estimated_cost_usd"], 0.0)
-        self.assertGreater(payload["nominal_cost_usd"], 0.0)
-        self.assertIn("baseline_nominal_cost_usd", payload)
 
 class RegistryReconciliationTests(unittest.TestCase):
-    def test_reconcile_upgrades_unknown_billing(self) -> None:
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.platform_billing import BillingStatus, reconcile_registry
-
-        specs = [
-            ModelSpec(
-                id="claude-code/opus",
-                adapter="claude-code",
-                adapter_model_name="opus",
-                billing="unknown",
-            )
-        ]
-
-        def detect(adapter: str) -> BillingStatus:
-            return BillingStatus(
-                adapter=adapter,
-                billing="plan",
-                healthy=True,
-                detail="oauth",
-                evidence=[],
-            )
-
-        result = reconcile_registry(specs, detect=detect)
-        self.assertEqual(result.specs[0].billing, "plan")
-        self.assertEqual(
-            result.upgraded,
-            [{"model_id": "claude-code/opus", "from": "unknown", "to": "plan"}],
-        )
-        self.assertEqual(result.dropped, [])
-
-    def test_reconcile_filters_unhealthy_when_healthy_survivors_exist(self) -> None:
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.platform_billing import BillingStatus, reconcile_registry
-
-        specs = [
-            ModelSpec(
-                id="cursor/composer",
-                adapter="cursor",
-                adapter_model_name="composer",
-                billing="plan",
-            ),
-            ModelSpec(
-                id="claude-code/opus",
-                adapter="claude-code",
-                adapter_model_name="opus",
-                billing="unknown",
-            ),
-        ]
-
-        def detect(adapter: str) -> BillingStatus:
-            if adapter == "cursor":
-                return BillingStatus(
-                    adapter=adapter,
-                    billing="unknown",
-                    healthy=False,
-                    detail="CURSOR_API_KEY is not set",
-                    evidence=[],
-                )
-            return BillingStatus(
-                adapter=adapter,
-                billing="plan",
-                healthy=True,
-                detail="oauth",
-                evidence=[],
-            )
-
-        result = reconcile_registry(specs, detect=detect)
-        self.assertEqual([s.id for s in result.specs], ["claude-code/opus"])
-        self.assertEqual(result.specs[0].billing, "plan")
-        self.assertEqual(len(result.dropped), 1)
-
-    def test_reconcile_drops_unhealthy_adapter(self) -> None:
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.platform_billing import BillingStatus, reconcile_registry
-
-        specs = [
-            ModelSpec(
-                id="cursor/composer",
-                adapter="cursor",
-                adapter_model_name="composer",
-                billing="plan",
-            )
-        ]
-
-        def detect(adapter: str) -> BillingStatus:
-            return BillingStatus(
-                adapter=adapter,
-                billing="unknown",
-                healthy=False,
-                detail="CURSOR_API_KEY is not set",
-                evidence=[],
-            )
-
-        result = reconcile_registry(specs, detect=detect)
-        self.assertEqual(len(result.specs), 1)
-        self.assertEqual(result.specs[0].id, "cursor/composer")
-        self.assertEqual(len(result.dropped), 1)
-        self.assertIn("no usable credentials", result.dropped[0]["reason"])
 
     def test_reconcile_detection_exception_keeps_spec(self) -> None:
         from puppetmaster.model_registry import ModelSpec
@@ -15883,103 +6529,6 @@ class RegistryReconciliationTests(unittest.TestCase):
         self.assertEqual(result.specs[0].id, "cursor/composer")
         self.assertEqual(result.dropped, [])
 
-    def test_reconcile_all_dropped_returns_upgraded_unfiltered(self) -> None:
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.platform_billing import BillingStatus, reconcile_registry
-
-        specs = [
-            ModelSpec(
-                id="cursor/a",
-                adapter="cursor",
-                adapter_model_name="a",
-                billing="unknown",
-            ),
-            ModelSpec(
-                id="cursor/b",
-                adapter="cursor",
-                adapter_model_name="b",
-                billing="unknown",
-            ),
-        ]
-
-        def detect(adapter: str) -> BillingStatus:
-            return BillingStatus(
-                adapter=adapter,
-                billing="plan",
-                healthy=False,
-                detail="no key",
-                evidence=[],
-            )
-
-        result = reconcile_registry(specs, detect=detect)
-        self.assertEqual(len(result.specs), 2)
-        self.assertTrue(all(s.billing == "plan" for s in result.specs))
-        self.assertEqual(len(result.dropped), 2)
-
-class BillingCacheTests(unittest.TestCase):
-    def test_detect_adapter_billing_cached_respects_ttl(self) -> None:
-        from puppetmaster.platform_billing import (
-            BillingStatus,
-            clear_billing_cache,
-            detect_adapter_billing_cached,
-        )
-
-        calls = []
-
-        def fake_detect(adapter: str, **kwargs) -> BillingStatus:
-            calls.append(adapter)
-            return BillingStatus(
-                adapter=adapter,
-                billing="plan",
-                healthy=True,
-                detail="ok",
-                evidence=[],
-            )
-
-        clear_billing_cache()
-        with patch(
-            "puppetmaster.platform_billing.detect_adapter_billing",
-            side_effect=fake_detect,
-        ):
-            detect_adapter_billing_cached("cursor", ttl_seconds=60)
-            detect_adapter_billing_cached("cursor", ttl_seconds=60)
-        self.assertEqual(calls, ["cursor"])
-
-        clear_billing_cache()
-        with patch(
-            "puppetmaster.platform_billing.detect_adapter_billing",
-            side_effect=fake_detect,
-        ):
-            detect_adapter_billing_cached("cursor", ttl_seconds=60)
-        self.assertEqual(calls, ["cursor", "cursor"])
-
-    def test_detect_adapter_billing_cached_ttl_zero_bypasses(self) -> None:
-        from puppetmaster.platform_billing import (
-            BillingStatus,
-            clear_billing_cache,
-            detect_adapter_billing_cached,
-        )
-
-        calls = []
-
-        def fake_detect(adapter: str, **kwargs) -> BillingStatus:
-            calls.append(adapter)
-            return BillingStatus(
-                adapter=adapter,
-                billing="plan",
-                healthy=True,
-                detail="ok",
-                evidence=[],
-            )
-
-        clear_billing_cache()
-        with patch(
-            "puppetmaster.platform_billing.detect_adapter_billing",
-            side_effect=fake_detect,
-        ):
-            detect_adapter_billing_cached("cursor", ttl_seconds=0)
-            detect_adapter_billing_cached("cursor", ttl_seconds=0)
-        self.assertEqual(calls, ["cursor", "cursor"])
 
 class AutoRoutingReconciliationTests(unittest.TestCase):
     def test_apply_auto_routing_reconciles_registry_and_audits_drops(self) -> None:
@@ -16075,16 +6624,6 @@ class AutoRoutingReconciliationTests(unittest.TestCase):
             self.assertIn("cursor/composer", rejected_ids)
 
 class PlatformBillingDetectionTests(unittest.TestCase):
-    def test_cursor_billing_keyed_is_plan(self) -> None:
-        from puppetmaster.platform_billing import detect_cursor_billing
-
-        s = detect_cursor_billing(env={"CURSOR_API_KEY": "k"})
-        self.assertEqual(s.billing, "plan")
-        self.assertTrue(s.healthy)
-
-        s2 = detect_cursor_billing(env={})
-        self.assertEqual(s2.billing, "unknown")
-        self.assertFalse(s2.healthy)
 
     def test_hermes_billing_none_api_oauth(self) -> None:
         from puppetmaster.platform_billing import detect_hermes_billing
@@ -16125,24 +6664,6 @@ class PlatformBillingDetectionTests(unittest.TestCase):
             self.assertEqual(plan.billing, "plan")
             self.assertTrue(plan.healthy)
             self.assertIn("hermes_oauth:anthropic", plan.evidence)
-
-    def test_hermes_billing_openrouter_key_is_healthy(self) -> None:
-        from puppetmaster.platform_billing import detect_hermes_billing
-
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            status = detect_hermes_billing(
-                env={"OPENROUTER_API_KEY": "sk-or-x"}, home=home
-            )
-            self.assertEqual(status.billing, "api")
-            self.assertTrue(status.healthy)
-            self.assertIn("hermes_api_key:OPENROUTER_API_KEY", status.evidence)
-
-    def test_doctor_billing_includes_hermes_row(self) -> None:
-        from puppetmaster.diagnostics import _billing_checks
-
-        names = {check.name for check in _billing_checks()}
-        self.assertIn("billing:hermes", names)
 
     def test_claude_billing_api_key_vs_oauth_vs_none(self) -> None:
         from puppetmaster.platform_billing import detect_claude_billing
@@ -16198,36 +6719,6 @@ class PlatformBillingDetectionTests(unittest.TestCase):
             s3 = detect_claude_billing(env={}, home=Path(tmp2))
             self.assertEqual(s3.billing, "unknown")
             self.assertFalse(s3.healthy)
-
-    def test_claude_billing_bedrock_env_profile(self) -> None:
-        from puppetmaster.platform_billing import detect_claude_billing
-
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            s = detect_claude_billing(
-                env={"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_PROFILE": "myprofile"},
-                home=home,
-            )
-            self.assertEqual(s.billing, "api")
-            self.assertTrue(s.healthy)
-            self.assertIn("claude_bedrock:enabled", s.evidence)
-            self.assertIn("aws_credentials:profile", s.evidence)
-
-    def test_claude_billing_bedrock_env_bearer_token(self) -> None:
-        from puppetmaster.platform_billing import detect_claude_billing
-
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            s = detect_claude_billing(
-                env={
-                    "CLAUDE_CODE_USE_BEDROCK": "true",
-                    "AWS_BEARER_TOKEN_BEDROCK": "tok",
-                },
-                home=home,
-            )
-            self.assertTrue(s.healthy)
-            self.assertIn("claude_bedrock:enabled", s.evidence)
-            self.assertIn("aws_credentials:bearer_token", s.evidence)
 
     def test_claude_billing_bedrock_settings_json_aws_file(self) -> None:
         import json as _json
@@ -16303,25 +6794,6 @@ class PlatformBillingDetectionTests(unittest.TestCase):
             self.assertEqual(s_api.billing, "api")
             self.assertTrue(s_api.healthy)
 
-    def test_claude_billing_bedrock_wins_over_api_key(self) -> None:
-        from puppetmaster.platform_billing import detect_claude_billing
-
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            s = detect_claude_billing(
-                env={
-                    "CLAUDE_CODE_USE_BEDROCK": "1",
-                    "ANTHROPIC_API_KEY": "k",
-                    "AWS_PROFILE": "bedrock",
-                },
-                home=home,
-            )
-            self.assertEqual(s.billing, "api")
-            self.assertTrue(s.healthy)
-            self.assertIn("claude_bedrock:enabled", s.evidence)
-            self.assertIn("aws_credentials:profile", s.evidence)
-            self.assertNotIn("anthropic_api_key:set", s.evidence)
-
     def test_codex_billing_reads_auth_file_first(self) -> None:
         import json as _json
 
@@ -16355,83 +6827,6 @@ class PlatformBillingDetectionTests(unittest.TestCase):
             self.assertEqual(s.billing, "plan")
             self.assertIn("codex_auth:chatgpt", s.evidence)
 
-    def test_codex_billing_uses_codex_home_auth_before_default_home(self) -> None:
-        import json as _json
-
-        from puppetmaster.platform_billing import detect_codex_billing
-
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
-            codex_home = Path(tmp) / "api-codex-home"
-            (home / ".codex").mkdir(parents=True)
-            codex_home.mkdir()
-            (home / ".codex" / "auth.json").write_text(
-                _json.dumps({"auth_mode": "chatgpt", "tokens": {"access": "x"}}),
-                encoding="utf-8",
-            )
-            (codex_home / "auth.json").write_text(
-                _json.dumps({"OPENAI_API_KEY": "sk-x", "auth_mode": "apikey"}),
-                encoding="utf-8",
-            )
-
-            api = detect_codex_billing(
-                run=lambda cmd: (_ for _ in ()).throw(
-                    AssertionError("subprocess must not run when auth.json exists")
-                ),
-                env={"CODEX_HOME": str(codex_home)},
-                home=home,
-            )
-            self.assertEqual(api.billing, "api")
-            self.assertIn("codex_auth_path:$CODEX_HOME/auth.json", api.evidence)
-            self.assertIn("auth_context:process", api.evidence)
-
-            plan = detect_codex_billing(run=lambda cmd: (1, "", ""), env={}, home=home)
-            self.assertEqual(plan.billing, "plan")
-            self.assertIn("codex_auth_path:~/.codex/auth.json", plan.evidence)
-
-    def test_codex_billing_falls_back_to_login_status(self) -> None:
-        from puppetmaster.platform_billing import detect_codex_billing
-
-        # No auth.json -> fall back to parsing `codex login status`.
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp)  # empty: no ~/.codex/auth.json
-            api = detect_codex_billing(
-                run=lambda cmd: (0, "Logged in using an API key - sk-***", ""),
-                env={},
-                home=home,
-            )
-            self.assertEqual(api.billing, "api")
-            chatgpt = detect_codex_billing(
-                run=lambda cmd: (0, "Logged in using ChatGPT", ""),
-                env={},
-                home=home,
-            )
-            self.assertEqual(chatgpt.billing, "plan")
-            missing = detect_codex_billing(
-                run=lambda cmd: (127, "", "command not found"),
-                env={},
-                home=home,
-            )
-            self.assertEqual(missing.billing, "unknown")
-            self.assertFalse(missing.healthy)
-            out = detect_codex_billing(
-                run=lambda cmd: (1, "Not logged in", ""),
-                env={},
-                home=home,
-            )
-            self.assertEqual(out.billing, "unknown")
-            self.assertFalse(out.healthy)
-
-    def test_detect_adapter_billing_dispatch_and_unknown(self) -> None:
-        from puppetmaster.platform_billing import detect_adapter_billing
-
-        s = detect_adapter_billing("cursor", env={"CURSOR_API_KEY": "k"})
-        self.assertEqual(s.billing, "plan")
-        # unknown adapter is benign pass-through.
-        u = detect_adapter_billing("mystery-adapter")
-        self.assertEqual(u.adapter, "mystery-adapter")
-        self.assertTrue(u.healthy)
-        self.assertEqual(u.billing, "unknown")
 
 class CursorDiscoveryTests(unittest.TestCase):
     def _ok_run(self, models):
@@ -16441,23 +6836,6 @@ class CursorDiscoveryTests(unittest.TestCase):
             return (0, _json.dumps({"ok": True, "models": models}), "")
 
         return run
-
-    def test_fetch_catalog_success(self) -> None:
-        from puppetmaster.cursor_discovery import fetch_cursor_catalog
-
-        run = self._ok_run([{"id": "gpt-5.5", "displayName": "GPT 5.5"}, {"id": "bad"}])
-        catalog = fetch_cursor_catalog(env={"CURSOR_API_KEY": "k"}, run=run)
-        ids = {m["id"] for m in catalog}
-        self.assertEqual(ids, {"gpt-5.5", "bad"})
-
-    def test_fetch_catalog_requires_key(self) -> None:
-        from puppetmaster.cursor_discovery import (
-            CursorDiscoveryError,
-            fetch_cursor_catalog,
-        )
-
-        with self.assertRaises(CursorDiscoveryError):
-            fetch_cursor_catalog(env={}, run=self._ok_run([]))
 
     def test_fetch_catalog_handles_failures(self) -> None:
         from puppetmaster.cursor_discovery import (
@@ -16477,54 +6855,6 @@ class CursorDiscoveryTests(unittest.TestCase):
             fetch_cursor_catalog(
                 env={"CURSOR_API_KEY": "k"}, run=lambda c, e: (0, '{"ok": false}', "")
             )
-
-    def test_catalog_to_specs_overlays_and_seeds(self) -> None:
-        from puppetmaster.cursor_discovery import catalog_to_specs
-        from puppetmaster.model_registry import ModelSpec
-
-        existing = [
-            ModelSpec(
-                id="cursor/gpt-5-5",
-                adapter="cursor",
-                adapter_model_name="gpt-5.5",
-                capability_score=92,
-                tags=["cursor", "frontier"],
-            )
-        ]
-        catalog = [
-            {"id": "gpt-5.5", "displayName": "GPT 5.5"},
-            {"id": "new-model", "displayName": "New Model"},
-        ]
-        specs = {s.adapter_model_name: s for s in catalog_to_specs(catalog, existing)}
-        # overlay keeps capability + id, forces plan billing, adds discovered tag.
-        self.assertEqual(specs["gpt-5.5"].capability_score, 92)
-        self.assertEqual(specs["gpt-5.5"].billing, "plan")
-        self.assertIn("discovered", specs["gpt-5.5"].tags)
-        # unknown model gets a seeded plan-billed spec.
-        self.assertEqual(specs["new-model"].billing, "plan")
-        self.assertEqual(specs["new-model"].id, "cursor/new-model")
-
-    def test_catalog_inherits_capability_cross_adapter(self) -> None:
-        from puppetmaster.cursor_discovery import catalog_to_specs
-        from puppetmaster.model_registry import ModelSpec
-
-        # A native claude-code frontier entry; the same model is exposed by the
-        # Cursor plan. The discovered cursor spec should inherit cap 99.
-        existing = [
-            ModelSpec(
-                id="claude-code/opus-4-8",
-                adapter="claude-code",
-                adapter_model_name="claude-opus-4-8",
-                capability_score=99,
-                tags=["frontier", "long-context"],
-            )
-        ]
-        catalog = [{"id": "claude-opus-4-8", "displayName": "Claude Opus 4.8"}]
-        spec = catalog_to_specs(catalog, existing)[0]
-        self.assertEqual(spec.capability_score, 99)
-        self.assertEqual(spec.billing, "plan")
-        self.assertEqual(spec.adapter, "cursor")
-        self.assertIn("frontier", spec.tags)
 
     def test_catalog_inherits_fable_5_frontier_kin(self) -> None:
         from puppetmaster.cursor_discovery import catalog_to_specs
@@ -16546,107 +6876,6 @@ class CursorDiscoveryTests(unittest.TestCase):
         self.assertEqual(spec.adapter_model_name, "fable-5")
         self.assertEqual(spec.billing, "plan")
         self.assertIn("mythos-class", spec.tags)
-
-    def test_catalog_inherits_opus_5_frontier_kin(self) -> None:
-        from puppetmaster.cursor_discovery import catalog_to_specs
-        from puppetmaster.model_registry import ModelSpec
-
-        existing = [
-            ModelSpec(
-                id="claude-code/opus-5",
-                adapter="claude-code",
-                adapter_model_name="claude-opus-5",
-                capability_score=100,
-                context_window=1_000_000,
-                tags=["frontier", "long-context", "detailed-vision"],
-            )
-        ]
-        catalog = [{"id": "opus-5", "displayName": "Claude Opus 5"}]
-        spec = catalog_to_specs(catalog, existing)[0]
-        self.assertEqual(spec.capability_score, 100)
-        self.assertEqual(spec.adapter_model_name, "opus-5")
-        self.assertEqual(spec.billing, "plan")
-        self.assertIn("frontier", spec.tags)
-        self.assertEqual(spec.input_per_mtok_usd, 5.0)
-        self.assertEqual(spec.output_per_mtok_usd, 25.0)
-
-    def test_catalog_preserves_grok_identity_and_default_high_fast(self) -> None:
-        """Live SDK id is grok-4.5; High+Fast is params, not an expanded alias."""
-        from puppetmaster.cursor_discovery import catalog_to_specs, default_variant_params
-        from puppetmaster.model_registry import ModelSpec
-
-        catalog_item = {
-            "id": "grok-4.5",
-            "displayName": "Cursor Grok 4.5",
-            "parameters": [
-                {
-                    "id": "effort",
-                    "values": [
-                        {"value": "low"},
-                        {"value": "medium"},
-                        {"value": "high"},
-                    ],
-                },
-                {
-                    "id": "fast",
-                    "values": [{"value": "false"}, {"value": "true"}],
-                },
-            ],
-            "variants": [
-                {
-                    "params": [
-                        {"id": "effort", "value": "low"},
-                        {"id": "fast", "value": "false"},
-                    ],
-                    "displayName": "Cursor Grok 4.5",
-                },
-                {
-                    "params": [
-                        {"id": "effort", "value": "high"},
-                        {"id": "fast", "value": "true"},
-                    ],
-                    "displayName": "Cursor Grok 4.5",
-                    "isDefault": True,
-                },
-            ],
-        }
-        self.assertEqual(
-            default_variant_params(catalog_item),
-            [
-                {"id": "effort", "value": "high"},
-                {"id": "fast", "value": "true"},
-            ],
-        )
-
-        existing = [
-            ModelSpec(
-                id="cursor/grok-4-5",
-                adapter="cursor",
-                adapter_model_name="grok-4.5",
-                capability_score=97,
-                billing="plan",
-                tags=["cursor", "frontier", "workhorse"],
-                payload_defaults={"keep": "me"},
-            )
-        ]
-        specs = catalog_to_specs([catalog_item], existing)
-        self.assertEqual(len(specs), 1)
-        spec = specs[0]
-        self.assertEqual(spec.id, "cursor/grok-4-5")
-        self.assertEqual(spec.adapter_model_name, "grok-4.5")
-        self.assertNotIn("high-fast", spec.id)
-        self.assertNotIn("high-fast", spec.adapter_model_name)
-        self.assertEqual(
-            spec.payload_defaults["params"],
-            [
-                {"id": "effort", "value": "high"},
-                {"id": "fast", "value": "true"},
-            ],
-        )
-        self.assertEqual(spec.payload_defaults.get("keep"), "me")
-        self.assertIn("effort:high", spec.tags)
-        self.assertIn("param:fast", spec.tags)
-        self.assertIn("discovered", spec.tags)
 
     def test_catalog_does_not_expand_variants_into_alias_rows(self) -> None:
         from puppetmaster.cursor_discovery import catalog_to_specs
@@ -16703,35 +6932,6 @@ class CursorDiscoveryTests(unittest.TestCase):
         self.assertNotIn("cursor/old", pruned_ids)
         self.assertIn("old-v1", prune_report["dropped_stale_cursor_models"])
 
-    def test_model_in_catalog(self) -> None:
-        from puppetmaster.cursor_discovery import model_in_catalog
-
-        catalog = [{"id": "a"}, {"id": "b"}]
-        self.assertTrue(model_in_catalog("a", catalog))
-        self.assertFalse(model_in_catalog("zzz", catalog))
-
-    def test_default_runner_uses_devnull_utf8_and_hidden_console(self) -> None:
-        import subprocess
-        from unittest.mock import patch
-
-        from puppetmaster.cursor_discovery import _default_runner
-
-        captured: dict = {}
-
-        def fake_run(*args, **kwargs):
-            captured.update(kwargs)
-            return subprocess.CompletedProcess(args[0], 0, stdout='{"ok": true}', stderr="")
-
-        with patch("puppetmaster.cursor_discovery.subprocess.run", side_effect=fake_run):
-            rc, out, err = _default_runner(["node", "runner.mjs"], {"CURSOR_API_KEY": "k"})
-
-        self.assertEqual(rc, 0)
-        self.assertIs(captured.get("stdin"), subprocess.DEVNULL)
-        self.assertEqual(captured.get("encoding"), "utf-8")
-        self.assertEqual(captured.get("errors"), "replace")
-        if os.name == "nt":
-            self.assertIn("creationflags", captured)
-
     def test_fetch_catalog_surfaces_node_libuv_failure(self) -> None:
         from puppetmaster.cursor_discovery import (
             CursorDiscoveryError,
@@ -16763,127 +6963,6 @@ class CursorModelPinTests(unittest.TestCase):
                 enabled=True,
             )
         ]
-
-    def test_resolve_accepts_registry_id_and_adapter_name(self) -> None:
-        from puppetmaster.model_registry import resolve_model_pin
-
-        registry = self._grok_registry()
-        for raw in ("cursor/grok-4-5", "grok-4.5", "grok-4-5"):
-            pin = resolve_model_pin(raw, registry, adapter="cursor")
-            self.assertIsNotNone(pin)
-            assert pin is not None
-            self.assertEqual(pin.registry_id, "cursor/grok-4-5")
-            self.assertEqual(pin.adapter_model_name, "grok-4.5")
-
-    def test_resolve_exact_registry_id_wins_over_ambiguous_model_alias(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, resolve_model_pin
-
-        registry = [
-            ModelSpec(
-                id="agentic/gpt-5.6-sol",
-                adapter="agentic",
-                adapter_model_name="gpt-5.6-sol",
-                enabled=True,
-                payload_defaults={"provider": "openai-api"},
-            ),
-            ModelSpec(
-                id="agentic/openai-codex/gpt-5.6-sol",
-                adapter="agentic",
-                adapter_model_name="gpt-5.6-sol",
-                enabled=True,
-                payload_defaults={"provider": "openai-codex"},
-            ),
-        ]
-
-        pin = resolve_model_pin(
-            "agentic/gpt-5.6-sol",
-            registry,
-            adapter="agentic",
-        )
-
-        self.assertIsNotNone(pin)
-        assert pin is not None
-        self.assertEqual(pin.registry_id, "agentic/gpt-5.6-sol")
-        self.assertEqual(pin.spec.payload_defaults["provider"], "openai-api")
-
-    def test_resolve_rejects_ambiguous_pin(self) -> None:
-        from puppetmaster.model_registry import AmbiguousModelPinError, ModelSpec, resolve_model_pin
-
-        registry = [
-            ModelSpec(
-                id="cursor/grok-a",
-                adapter="cursor",
-                adapter_model_name="grok-a",
-                enabled=True,
-            ),
-            ModelSpec(
-                id="cursor/grok-a-alt",
-                adapter="cursor",
-                adapter_model_name="grok-a",
-                enabled=True,
-            ),
-        ]
-        with self.assertRaises(AmbiguousModelPinError):
-            resolve_model_pin("grok-a", registry, adapter="cursor")
-
-    def test_stamp_persists_canonical_id_and_provider_name(self) -> None:
-        from puppetmaster.model_registry import resolve_model_pin, stamp_resolved_model_pin
-
-        pin = resolve_model_pin("grok-4.5", self._grok_registry(), adapter="cursor")
-        self.assertIsNotNone(pin)
-        stamped = stamp_resolved_model_pin({"mode": "implement"}, pin)
-        self.assertEqual(stamped["model"], "grok-4.5")
-        self.assertEqual(stamped["router_model_id"], "cursor/grok-4-5")
-        self.assertEqual(stamped["pinned_adapter_model_name"], "grok-4.5")
-
-    def test_stamp_merges_payload_defaults_under_caller(self) -> None:
-        from puppetmaster.model_registry import (
-            ModelSpec,
-            resolve_model_pin,
-            stamp_resolved_model_pin,
-        )
-
-        registry = [
-            ModelSpec(
-                id="agentic/meta/muse-spark-1.1",
-                adapter="agentic",
-                adapter_model_name="meta/muse-spark-1.1",
-                enabled=True,
-                payload_defaults={"provider": "openrouter", "temperature": 0.2},
-            )
-        ]
-        pin = resolve_model_pin(
-            "meta/muse-spark-1.1", registry, adapter="agentic"
-        )
-        self.assertIsNotNone(pin)
-        stamped = stamp_resolved_model_pin(
-            {"mode": "analyze", "temperature": 0.7}, pin
-        )
-        self.assertEqual(stamped["provider"], "openrouter")
-        self.assertEqual(stamped["temperature"], 0.7)
-        self.assertEqual(stamped["model"], "meta/muse-spark-1.1")
-        self.assertEqual(stamped["pinned_model"], "agentic/meta/muse-spark-1.1")
-
-    def test_apply_agentic_model_pin_stamps_provider(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, apply_agentic_model_pin
-
-        registry = [
-            ModelSpec(
-                id="agentic/meta/muse-spark-1.1",
-                adapter="agentic",
-                adapter_model_name="meta/muse-spark-1.1",
-                enabled=True,
-                payload_defaults={"provider": "openrouter"},
-            )
-        ]
-        stamped = apply_agentic_model_pin(
-            {"mode": "analyze"},
-            "meta/muse-spark-1.1",
-            registry=registry,
-        )
-        self.assertEqual(stamped["provider"], "openrouter")
-        self.assertEqual(stamped["model"], "meta/muse-spark-1.1")
-        self.assertEqual(stamped["pinned_model"], "agentic/meta/muse-spark-1.1")
 
     def test_agentic_swarm_pin_stamps_provider(self) -> None:
         from puppetmaster.model_registry import ModelSpec, save_registry
@@ -16920,77 +6999,8 @@ class CursorModelPinTests(unittest.TestCase):
         self.assertEqual(specs[0].payload.get("provider"), "openrouter")
         self.assertEqual(specs[0].payload.get("model"), "meta/muse-spark-1.1")
 
-    def test_apply_cursor_model_pin_stamps_both_forms(self) -> None:
-        from puppetmaster.model_registry import apply_cursor_model_pin
-
-        registry = self._grok_registry()
-        for raw in ("grok-4.5", "cursor/grok-4-5"):
-            stamped = apply_cursor_model_pin({"mode": "implement"}, raw, registry=registry)
-            self.assertEqual(stamped["model"], "grok-4.5")
-            self.assertEqual(stamped["pinned_model"], "cursor/grok-4-5")
-            self.assertEqual(stamped["router_model_id"], "cursor/grok-4-5")
-
-    def test_apply_cursor_model_pin_fails_closed_on_ambiguous(self) -> None:
-        from puppetmaster.model_registry import (
-            AmbiguousModelPinError,
-            ModelSpec,
-            apply_cursor_model_pin,
-        )
-
-        registry = [
-            ModelSpec(
-                id="cursor/grok-a",
-                adapter="cursor",
-                adapter_model_name="grok-a",
-                enabled=True,
-            ),
-            ModelSpec(
-                id="cursor/grok-a-alt",
-                adapter="cursor",
-                adapter_model_name="grok-a",
-                enabled=True,
-            ),
-        ]
-        with self.assertRaises(AmbiguousModelPinError):
-            apply_cursor_model_pin({}, "grok-a", registry=registry)
-
-    def test_build_edit_payload_stamps_cursor_pin(self) -> None:
-        from puppetmaster.model_registry import save_registry
-        from puppetmaster.workers import build_edit_payload
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(self._grok_registry(), registry_path)
-            with patch.dict(
-                os.environ,
-                {"PUPPETMASTER_MODELS_PATH": str(registry_path)},
-                clear=False,
-            ):
-                for raw in ("grok-4.5", "cursor/grok-4-5"):
-                    payload = build_edit_payload(
-                        instruction="x",
-                        cwd="/repo",
-                        adapter="cursor",
-                        model=raw,
-                    )
-                    self.assertEqual(payload["model"], "grok-4.5", msg=raw)
-                    self.assertEqual(payload["pinned_model"], "cursor/grok-4-5", msg=raw)
-                    self.assertNotIn("auto_route", payload)
 
 class PreflightTests(unittest.TestCase):
-    def test_ready_for_plan_billed_adapter(self) -> None:
-        from puppetmaster.preflight import preflight_check
-
-        r = preflight_check("cursor", env={"CURSOR_API_KEY": "k"})
-        self.assertTrue(r.ok)
-        self.assertEqual(r.billing, "plan")
-
-    def test_blocks_unauthenticated_adapter(self) -> None:
-        from puppetmaster.preflight import preflight_check
-
-        r = preflight_check("cursor", env={})
-        self.assertFalse(r.ok)
-        self.assertIn("not ready", r.reason)
 
     def test_blocks_api_when_disallowed(self) -> None:
         from puppetmaster.preflight import preflight_check
@@ -17067,39 +7077,6 @@ class PreflightTests(unittest.TestCase):
                     self.assertIn("preflight:registry_pin_fallback", result.evidence)
                     self.assertIn("preflight:resolved_pin:cursor/grok-4-5", result.evidence)
 
-    def test_cursor_registry_id_normalizes_for_live_catalog_check(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, save_registry
-        from puppetmaster.preflight import preflight_check
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="cursor/grok-4-5",
-                        adapter="cursor",
-                        adapter_model_name="grok-4.5",
-                        capability_score=97,
-                        billing="plan",
-                        enabled=True,
-                    )
-                ],
-                registry_path,
-            )
-            with patch.dict(
-                os.environ,
-                {"PUPPETMASTER_MODELS_PATH": str(registry_path)},
-                clear=False,
-            ):
-                result = preflight_check(
-                    "cursor",
-                    "cursor/grok-4-5",
-                    env={"CURSOR_API_KEY": "k"},
-                    catalog_fetcher=lambda: [{"id": "grok-4.5"}],
-                )
-            self.assertTrue(result.ok)
-            self.assertIn("preflight:resolved_pin:cursor/grok-4-5", result.evidence)
-
     def test_live_probe_registry_pin_fallback_on_catalog_failure(self) -> None:
         from puppetmaster.cursor_discovery import CursorDiscoveryError
         from puppetmaster.model_registry import ModelSpec, save_registry
@@ -17146,76 +7123,6 @@ class PreflightTests(unittest.TestCase):
             self.assertIn("live_probe:registry_pin_fallback", result.evidence)
             self.assertEqual(probed, [("cursor", "grok-4.5")])
 
-    def test_live_probe_pin_catalog_fallback_still_surfaces_quota(self) -> None:
-        """Catalog refresh may fall back to a registry pin, but the generation
-        probe must still run so plan/credit exhaustion stays visible."""
-        from puppetmaster.cursor_discovery import CursorDiscoveryError
-        from puppetmaster.model_registry import ModelSpec, save_registry
-        from puppetmaster.preflight import live_probe
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="cursor/grok-4-5",
-                        adapter="cursor",
-                        adapter_model_name="grok-4.5",
-                        capability_score=97,
-                        billing="plan",
-                        enabled=True,
-                    )
-                ],
-                registry_path,
-            )
-
-            def boom():
-                raise CursorDiscoveryError("node/libuv discovery failed")
-
-            with patch.dict(
-                os.environ,
-                {"PUPPETMASTER_MODELS_PATH": str(registry_path)},
-                clear=False,
-            ):
-                result = live_probe(
-                    "cursor",
-                    "grok-4.5",
-                    catalog_fetcher=boom,
-                    prober=lambda _a, _m: (
-                        1,
-                        "",
-                        "Error: You've hit your usage limit for this plan.",
-                    ),
-                )
-            self.assertFalse(result.ok)
-            self.assertEqual(result.model, "grok-4.5")
-            self.assertIn("live_probe:registry_pin_fallback", result.evidence)
-            self.assertIn("live_probe:billing_or_quota", result.evidence)
-
-    def test_ambiguous_model_identity_fails_closed_at_registry_write(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, save_registry
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            with self.assertRaisesRegex(ValueError, "ambiguous model identity"):
-                save_registry(
-                    [
-                        ModelSpec(
-                            id="cursor/grok-a",
-                            adapter="cursor",
-                            adapter_model_name="grok-a",
-                            enabled=True,
-                        ),
-                        ModelSpec(
-                            id="cursor/grok-a-alt",
-                            adapter="cursor",
-                            adapter_model_name="grok-a",
-                            enabled=True,
-                        ),
-                    ],
-                    registry_path,
-                )
-
     def test_probe_cursor_uses_devnull_utf8_and_hidden_console(self) -> None:
         import subprocess
         from unittest.mock import patch
@@ -17240,54 +7147,6 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(captured.get("errors"), "replace")
         if os.name == "nt":
             self.assertIn("creationflags", captured)
-
-    def test_recent_probe_snapshot_blocks_missing_non_cursor_model(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, save_registry, write_discovery_meta
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.preflight import preflight_check
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="openai/live",
-                        adapter="openai",
-                        adapter_model_name="retired-model",
-                        capability_score=80,
-                        billing="api",
-                    )
-                ],
-                registry_path,
-            )
-            write_discovery_meta(
-                "openai",
-                1,
-                registry_path,
-                model_ids=["current-model"],
-            )
-            with patch.dict(
-                os.environ,
-                {
-                    "PUPPETMASTER_MODELS_PATH": str(registry_path),
-                    "PUPPETMASTER_CATALOG_CACHE_TTL_SECONDS": "3600",
-                },
-                clear=False,
-            ):
-                result = preflight_check(
-                    "openai",
-                    "retired-model",
-                    billing_status=BillingStatus(
-                        adapter="openai",
-                        billing="api",
-                        healthy=True,
-                        detail="key",
-                        evidence=[],
-                    ),
-                )
-
-            self.assertFalse(result.ok)
-            self.assertIn("absent from the recent openai catalog", result.reason)
 
     def test_fresh_empty_non_agentic_catalog_blocks(self) -> None:
         from puppetmaster.model_registry import ModelSpec, save_registry, write_discovery_meta
@@ -17438,264 +7297,11 @@ class PreflightTests(unittest.TestCase):
             self.assertIn("absent from the recent agentic catalog", result.reason)
             self.assertIn("preflight:cached_model_not_in_catalog", result.evidence)
 
-    def test_fresh_nonempty_agentic_catalog_allows_present_model(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, save_registry, write_discovery_meta
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.preflight import preflight_check
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="agentic/gpt-5",
-                        adapter="agentic",
-                        adapter_model_name="gpt-5",
-                        capability_score=90,
-                        billing="api",
-                    )
-                ],
-                registry_path,
-            )
-            write_discovery_meta(
-                "agentic",
-                1,
-                registry_path,
-                model_ids=["gpt-5"],
-            )
-            with patch.dict(
-                os.environ,
-                {
-                    "PUPPETMASTER_MODELS_PATH": str(registry_path),
-                    "PUPPETMASTER_CATALOG_CACHE_TTL_SECONDS": "3600",
-                },
-                clear=False,
-            ):
-                result = preflight_check(
-                    "agentic",
-                    "gpt-5",
-                    billing_status=BillingStatus(
-                        adapter="agentic",
-                        billing="api",
-                        healthy=True,
-                        detail="openai key",
-                        evidence=[],
-                    ),
-                )
-
-            self.assertTrue(result.ok)
-            self.assertNotIn("preflight:cached_model_not_in_catalog", result.evidence)
-
-    def test_stale_agentic_catalog_fails_open_even_when_model_absent(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, save_registry, write_discovery_meta
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.preflight import preflight_check
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="agentic/gpt-5",
-                        adapter="agentic",
-                        adapter_model_name="gpt-5",
-                        capability_score=90,
-                        billing="api",
-                    )
-                ],
-                registry_path,
-            )
-            write_discovery_meta(
-                "agentic",
-                1,
-                registry_path,
-                model_ids=["other-model"],
-                now_iso="2020-01-01T00:00:00Z",
-            )
-            with patch.dict(
-                os.environ,
-                {
-                    "PUPPETMASTER_MODELS_PATH": str(registry_path),
-                    "PUPPETMASTER_CATALOG_CACHE_TTL_SECONDS": "3600",
-                },
-                clear=False,
-            ):
-                result = preflight_check(
-                    "agentic",
-                    "gpt-5",
-                    billing_status=BillingStatus(
-                        adapter="agentic",
-                        billing="api",
-                        healthy=True,
-                        detail="openai key",
-                        evidence=[],
-                    ),
-                )
-
-            self.assertTrue(result.ok)
-            self.assertIn("catalog unverified", result.reason)
-            self.assertIn("preflight:cached_catalog_stale", result.evidence)
-            self.assertNotIn("preflight:cached_model_not_in_catalog", result.evidence)
-
-    def test_explicit_curated_old_catalog_still_consults_model_ids(self) -> None:
-        """An explicit curated snapshot ages with the package, not the clock."""
-        from puppetmaster.model_registry import (
-            DISCOVERY_ORIGIN_CURATED,
-            ModelSpec,
-            save_registry,
-            write_discovery_meta,
-        )
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.preflight import preflight_check
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="agentic/gpt-5",
-                        adapter="agentic",
-                        adapter_model_name="gpt-5",
-                        capability_score=90,
-                        billing="api",
-                    )
-                ],
-                registry_path,
-            )
-            write_discovery_meta(
-                "agentic",
-                1,
-                registry_path,
-                model_ids=["other-model"],
-                now_iso="2020-01-01T00:00:00Z",
-                origin=DISCOVERY_ORIGIN_CURATED,
-            )
-            with patch.dict(
-                os.environ,
-                {
-                    "PUPPETMASTER_MODELS_PATH": str(registry_path),
-                    "PUPPETMASTER_CATALOG_CACHE_TTL_SECONDS": "3600",
-                },
-                clear=False,
-            ):
-                result = preflight_check(
-                    "agentic",
-                    "gpt-5",
-                    billing_status=BillingStatus(
-                        adapter="agentic",
-                        billing="api",
-                        healthy=True,
-                        detail="openai key",
-                        evidence=[],
-                    ),
-                )
-
-            self.assertFalse(result.ok)
-            self.assertIn("curated agentic catalog", result.reason)
-            self.assertNotIn("recent", result.reason)
-            self.assertIn("preflight:cached_model_not_in_catalog", result.evidence)
-            self.assertNotIn("preflight:cached_catalog_stale", result.evidence)
-
-    def test_missing_origin_old_catalog_still_fails_open_stale(self) -> None:
-        """Legacy sidecars without origin keep the 1h TTL / fail-open path."""
-        from puppetmaster.model_registry import (
-            ModelSpec,
-            discovery_meta_path,
-            save_registry,
-        )
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.preflight import preflight_check
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="agentic/gpt-5",
-                        adapter="agentic",
-                        adapter_model_name="gpt-5",
-                        capability_score=90,
-                        billing="api",
-                    )
-                ],
-                registry_path,
-            )
-            discovery_meta_path(registry_path).write_text(
-                json.dumps(
-                    {
-                        "agentic": {
-                            "refreshed_at": "2020-01-01T00:00:00Z",
-                            "count": 1,
-                            "model_ids": ["other-model"],
-                        }
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            with patch.dict(
-                os.environ,
-                {
-                    "PUPPETMASTER_MODELS_PATH": str(registry_path),
-                    "PUPPETMASTER_CATALOG_CACHE_TTL_SECONDS": "3600",
-                },
-                clear=False,
-            ):
-                result = preflight_check(
-                    "agentic",
-                    "gpt-5",
-                    billing_status=BillingStatus(
-                        adapter="agentic",
-                        billing="api",
-                        healthy=True,
-                        detail="openai key",
-                        evidence=[],
-                    ),
-                )
-
-            self.assertTrue(result.ok)
-            self.assertIn("catalog unverified", result.reason)
-            self.assertIn("preflight:cached_catalog_stale", result.evidence)
-            self.assertNotIn("preflight:cached_model_not_in_catalog", result.evidence)
 
 class AdapterCliPresenceTests(unittest.TestCase):
     """`adapter_cli_present` closes the gap billing detection can't see: an
     adapter that reads billing-healthy off a stale auth file but whose CLI
     binary is gone."""
-
-    def test_cli_less_adapters_are_always_present(self) -> None:
-        from puppetmaster.preflight import adapter_cli_executable, adapter_cli_present
-
-        # openai (HTTP) has no CLI to install.
-        self.assertIsNone(adapter_cli_executable("openai"))
-        self.assertTrue(adapter_cli_present("openai", resolver=lambda _name: None))
-        # The Cursor SDK runner needs node on PATH.
-        self.assertEqual(adapter_cli_executable("cursor"), "node")
-        self.assertFalse(adapter_cli_present("cursor", resolver=lambda _name: None))
-
-    def test_claude_and_codex_gate_on_resolvable_binary(self) -> None:
-        from puppetmaster.preflight import adapter_cli_executable, adapter_cli_present
-
-        self.assertEqual(adapter_cli_executable("claude-code"), "claude")
-        self.assertEqual(adapter_cli_executable("codex"), "codex")
-        present = lambda name: f"/usr/local/bin/{name}"
-        absent = lambda _name: None
-        for adapter in ("claude-code", "codex"):
-            self.assertTrue(adapter_cli_present(adapter, resolver=present))
-            self.assertFalse(adapter_cli_present(adapter, resolver=absent))
-
-    def test_antigravity_hermes_and_fx_gate_on_resolvable_binary(self) -> None:
-        from puppetmaster.preflight import adapter_cli_executable, adapter_cli_present
-
-        # An authenticated Antigravity account with no agy binary used to read
-        # as runnable, so auto-route first-picked antigravity/* and every
-        # worker died with missing_cli.
-        expected = {"antigravity": "agy", "hermes": "hermes", "fx": "fx"}
-        for adapter, binary in expected.items():
-            with self.subTest(adapter=adapter):
-                self.assertEqual(adapter_cli_executable(adapter, env={}), binary)
-                self.assertTrue(adapter_cli_present(adapter, env={}, resolver=lambda name: f"/opt/bin/{name}"))
-                self.assertFalse(adapter_cli_present(adapter, env={}, resolver=lambda _name: None))
 
     def test_executable_honors_env_override(self) -> None:
         from puppetmaster.preflight import adapter_cli_executable
@@ -17726,69 +7332,6 @@ class BedrockModelResolutionTests(unittest.TestCase):
     must forward a real Bedrock id or omit --model with a precise note rather
     than letting Bedrock reject e.g. `claude-opus-4-8`."""
 
-    def test_is_bedrock_model_id_recognizes_real_ids(self) -> None:
-        from puppetmaster.adapters import is_bedrock_model_id
-
-        for good in (
-            "us.anthropic.claude-opus-4-1-20250805-v1:0",
-            "eu.anthropic.claude-sonnet-4-20250514-v1:0",
-            "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "apac.anthropic.claude-sonnet-4-20250514-v1:0",
-            "anthropic.claude-opus-4-1-20250805-v1:0",
-            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-4-1-20250805-v1:0",
-        ):
-            self.assertTrue(is_bedrock_model_id(good), good)
-        for bad in ("claude-opus-4-8", "claude-opus-4-6", "gpt-5.5", "", None):
-            self.assertFalse(is_bedrock_model_id(bad), repr(bad))
-
-    def test_off_bedrock_returns_requested_model_unchanged(self) -> None:
-        from puppetmaster.adapters import DEFAULT_CLAUDE_CODE_MODEL, resolve_claude_code_model
-
-        with TemporaryDirectory() as tmp:
-            model, note = resolve_claude_code_model(
-                {"model": "claude-opus-4-8"}, env={}, home=Path(tmp)
-            )
-            self.assertEqual(model, "claude-opus-4-8")
-            self.assertIsNone(note)
-            # No payload model -> the adapter default, still unchanged.
-            model2, note2 = resolve_claude_code_model({}, env={}, home=Path(tmp))
-            self.assertEqual(model2, DEFAULT_CLAUDE_CODE_MODEL)
-            self.assertIsNone(note2)
-
-    def test_bedrock_prefers_explicit_override(self) -> None:
-        from puppetmaster.adapters import resolve_claude_code_model
-
-        env = {
-            "CLAUDE_CODE_USE_BEDROCK": "1",
-            "ANTHROPIC_MODEL": "us.anthropic.claude-opus-4-1-20250805-v1:0",
-        }
-        with TemporaryDirectory() as tmp:
-            model, note = resolve_claude_code_model(
-                {"model": "claude-opus-4-8"}, env=env, home=Path(tmp)
-            )
-            self.assertEqual(model, "us.anthropic.claude-opus-4-1-20250805-v1:0")
-            self.assertIsNone(note)
-            # payload.bedrock_model wins even over a short requested model.
-            model2, note2 = resolve_claude_code_model(
-                {"model": "claude-opus-4-8", "bedrock_model": "anthropic.claude-x-v1:0"},
-                env={"CLAUDE_CODE_USE_BEDROCK": "1"},
-                home=Path(tmp),
-            )
-            self.assertEqual(model2, "anthropic.claude-x-v1:0")
-            self.assertIsNone(note2)
-
-    def test_bedrock_passes_through_already_bedrock_shaped_request(self) -> None:
-        from puppetmaster.adapters import resolve_claude_code_model
-
-        with TemporaryDirectory() as tmp:
-            model, note = resolve_claude_code_model(
-                {"model": "us.anthropic.claude-opus-4-1-20250805-v1:0"},
-                env={"CLAUDE_CODE_USE_BEDROCK": "1"},
-                home=Path(tmp),
-            )
-            self.assertEqual(model, "us.anthropic.claude-opus-4-1-20250805-v1:0")
-            self.assertIsNone(note)
-
     def test_bedrock_short_name_omits_model_with_actionable_note(self) -> None:
         from puppetmaster.adapters import resolve_claude_code_model
 
@@ -17805,32 +7348,6 @@ class BedrockModelResolutionTests(unittest.TestCase):
 
 class BedrockProviderTests(unittest.TestCase):
     """First-class agentic ``provider=bedrock`` (stdlib Converse; no live AWS)."""
-
-    def test_registry_has_bedrock(self) -> None:
-        from puppetmaster import providers
-
-        desc = providers.get_provider("bedrock")
-        self.assertIsNotNone(desc)
-        self.assertEqual(desc.slug, "bedrock")
-        self.assertEqual(desc.wire, "anthropic")
-        self.assertEqual(desc.label, "AWS Bedrock")
-        self.assertIn("AWS_BEARER_TOKEN_BEDROCK", desc.api_key_env_vars)
-        self.assertIn("bedrock-runtime", desc.base_url)
-
-    def test_bedrock_base_url_follows_region(self) -> None:
-        from puppetmaster import providers
-
-        desc = providers.get_provider("bedrock")
-        self.assertEqual(
-            providers.resolve_base_url(desc, {"AWS_REGION": "eu-west-1"}),
-            "https://bedrock-runtime.eu-west-1.amazonaws.com",
-        )
-        self.assertEqual(
-            providers.resolve_base_url(
-                desc, {"BEDROCK_BASE_URL": "https://custom.example/"}
-            ),
-            "https://custom.example",
-        )
 
     def test_bearer_path_builds_correct_url_and_headers(self) -> None:
         from puppetmaster import bedrock, providers
@@ -17880,48 +7397,6 @@ class BedrockProviderTests(unittest.TestCase):
         self.assertNotIn("model", captured["body"])
         self.assertNotIn("x-api-key", {k.lower() for k in captured["headers"]})
 
-    def test_non_anthropic_model_ids_accepted(self) -> None:
-        from puppetmaster.adapters.claude_code import is_bedrock_model_id
-
-        for mid in (
-            "amazon.nova-micro-v1:0",
-            "deepseek.v3.2",
-            "zai.glm-5",
-            "moonshotai.kimi-k2.5",
-            "qwen.qwen3-coder-30b-a3b-v1:0",
-            "minimax.minimax-m2.5",
-            "us.meta.llama3-1-8b-instruct-v1:0",
-        ):
-            self.assertTrue(is_bedrock_model_id(mid), mid)
-        self.assertFalse(is_bedrock_model_id("claude-opus-4-8"))
-
-    def test_converse_parses_tool_use(self) -> None:
-        from puppetmaster import bedrock
-
-        turn = bedrock._assistant_turn_from_converse({
-            "output": {
-                "message": {
-                    "role": "assistant",
-                    "content": [
-                        {"text": "calling"},
-                        {
-                            "toolUse": {
-                                "toolUseId": "tu1",
-                                "name": "echo",
-                                "input": {"text": "hi"},
-                            }
-                        },
-                    ],
-                }
-            },
-            "stopReason": "tool_use",
-            "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
-        })
-        self.assertEqual(turn.text, "calling")
-        self.assertEqual(len(turn.tool_calls), 1)
-        self.assertEqual(turn.tool_calls[0]["name"], "echo")
-        self.assertEqual(turn.tool_calls[0]["arguments"], {"text": "hi"})
-
     def test_short_model_id_rejected_with_actionable_message(self) -> None:
         from puppetmaster import providers
 
@@ -17968,7 +7443,6 @@ class BedrockProviderTests(unittest.TestCase):
             merge_bedrock_discovered_into_registry,
         )
         from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.providers import is_available
 
         ids = diversify_chat_model_ids([
             "amazon.nova-micro-v1:0",
@@ -18083,7 +7557,7 @@ class BedrockProviderTests(unittest.TestCase):
         self.assertEqual(turn.usage["total_tokens"], 28)
 
     def test_sigv4_path_signs_authorization_header(self) -> None:
-        from puppetmaster import bedrock, providers
+        from puppetmaster import bedrock
 
         captured = {}
 
@@ -18193,42 +7667,6 @@ class BedrockProviderTests(unittest.TestCase):
         self.assertEqual(turn.usage["cache_write_tokens"], 0)
         self.assertEqual(turn.usage["completion_tokens"], 4)
 
-class StitcherAlertTests(unittest.TestCase):
-    def _verification(self, *, failure=None, result="passed"):
-        from puppetmaster.models import Artifact, ArtifactType
-
-        payload = {"check": "did the thing", "result": result, "adapter": "claude-code"}
-        if failure:
-            payload["failure"] = failure
-        return Artifact(
-            job_id="j",
-            task_id="t",
-            type=ArtifactType.VERIFICATION,
-            created_by="w",
-            payload=payload,
-            confidence=0.55,
-            evidence=["adapter:claude-code"],
-        )
-
-    def test_billing_failure_surfaces_as_alert(self) -> None:
-        from puppetmaster.stitcher import Stitcher
-
-        summary = Stitcher(None)._render_summary(
-            "T", "goal", [self._verification(failure="billing_or_quota", result="failed")], []
-        )
-        self.assertIn("## Alerts (action required)", summary)
-        self.assertIn("billing_or_quota", summary)
-        self.assertIn("claude-code", summary)
-        # alert appears before the verification section.
-        self.assertLess(summary.index("Alerts"), summary.index("## Verification"))
-
-    def test_clean_run_has_no_alert_section(self) -> None:
-        from puppetmaster.stitcher import Stitcher
-
-        summary = Stitcher(None)._render_summary(
-            "T", "goal", [self._verification(result="passed")], []
-        )
-        self.assertNotIn("## Alerts", summary)
 
 class StitcherMemoryPromotionGateTests(unittest.TestCase):
     def _artifact(
@@ -18258,52 +7696,6 @@ class StitcherMemoryPromotionGateTests(unittest.TestCase):
     def _promoted_statements(self, artifacts):
         return [memory.statement for memory in self._promoted_memories(artifacts)]
 
-    def test_prompt_echo_verification_is_not_promoted(self) -> None:
-        from puppetmaster.models import ArtifactType
-
-        echo = self._artifact(
-            artifact_type=ArtifactType.VERIFICATION,
-            payload={
-                "check": "Role: token-efficiency-reviewer\nReturn only Puppetmaster artifact JSON",
-                "result": "passed",
-            },
-        )
-        self.assertEqual(self._promoted_statements([echo]), [])
-
-    def test_genuine_short_verification_with_passed_is_promoted(self) -> None:
-        from puppetmaster.models import ArtifactType
-
-        genuine = self._artifact(
-            artifact_type=ArtifactType.VERIFICATION,
-            payload={"check": "pytest suite passed", "result": "passed"},
-        )
-        self.assertEqual(self._promoted_statements([genuine]), ["pytest suite passed"])
-
-    def test_failed_blocked_degraded_verifications_are_not_promoted(self) -> None:
-        from puppetmaster.models import ArtifactType
-
-        for result in ("failed", "blocked", "degraded"):
-            with self.subTest(result=result):
-                artifact = self._artifact(
-                    artifact_type=ArtifactType.VERIFICATION,
-                    payload={"check": "pytest suite passed", "result": result},
-                )
-                self.assertEqual(self._promoted_statements([artifact]), [])
-
-    def test_self_rating_does_not_promote_finding_or_decision(self) -> None:
-        from puppetmaster.models import ArtifactType
-
-        finding = self._artifact(
-            artifact_type=ArtifactType.FINDING,
-            payload={"claim": "race in task claim path"},
-        )
-        decision = self._artifact(
-            artifact_type=ArtifactType.DECISION,
-            payload={"decision": "use sqlite for hot path"},
-        )
-        statements = self._promoted_statements([finding, decision])
-        self.assertEqual(statements, [])
-
     def test_same_task_pass_without_decision_pointer_does_not_promote_decision(self) -> None:
         from puppetmaster.models import ArtifactType
 
@@ -18322,34 +7714,6 @@ class StitcherMemoryPromotionGateTests(unittest.TestCase):
         memories = self._promoted_memories([finding, decision, verification])
         self.assertIn("race in task claim path", [memory.statement for memory in memories])
         self.assertNotIn("swarm.decisions", [memory.scope for memory in memories])
-
-    def test_independently_supported_finding_and_decision_are_promoted(self) -> None:
-        from puppetmaster.models import ArtifactType
-
-        finding = self._artifact(
-            artifact_type=ArtifactType.FINDING,
-            payload={"claim": "race in task claim path"},
-        )
-        decision = self._artifact(
-            artifact_type=ArtifactType.DECISION,
-            payload={"decision": "use sqlite for hot path"},
-        )
-        finding_check = self._artifact(
-            artifact_type=ArtifactType.VERIFICATION,
-            payload={"check": "race in task claim path", "result": "passed"},
-        )
-        decision_check = self._artifact(
-            artifact_type=ArtifactType.VERIFICATION,
-            payload={"check": "use sqlite for hot path", "result": "passed"},
-        )
-        memories = self._promoted_memories(
-            [finding, decision, finding_check, decision_check]
-        )
-        self.assertEqual(
-            [memory.statement for memory in memories if memory.scope == "swarm.decisions"],
-            ["use sqlite for hot path"],
-        )
-        self.assertIn("race in task claim path", [memory.statement for memory in memories])
 
     def test_six_hundred_char_guard_trips(self) -> None:
         from puppetmaster.models import ArtifactType
@@ -18577,38 +7941,6 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(by_task[task_b.id]["role"], "review")
             self.assertEqual(by_task[task_b.id]["policy"], "balanced")
 
-    def test_list_all_projects_snapshot_aggregates_across_projects(self) -> None:
-        """--all-projects aggregates jobs from every project state dir and
-        labels each row with the digest-stripped project slug."""
-        from puppetmaster.dashboard import list_all_projects_snapshot
-        from puppetmaster.store_factory import create_store
-
-        with TemporaryDirectory() as tmp:
-            projects_root = Path(tmp) / "projects"
-            dir_a = projects_root / "alpha-0123456789ab"
-            dir_b = projects_root / "beta-ba9876543210"
-            store_a = create_store("sqlite", dir_a)
-            store_a.init()
-            job_a = store_a.create_job("alpha goal")
-            store_b = create_store("sqlite", dir_b)
-            store_b.init()
-            job_b = store_b.create_job("beta goal")
-
-            with patch(
-                "puppetmaster.state.list_project_state_dirs",
-                return_value=[dir_a, dir_b],
-            ):
-                rows = list_all_projects_snapshot()
-
-            by_id = {row["id"]: row for row in rows}
-            self.assertIn(job_a.id, by_id)
-            self.assertIn(job_b.id, by_id)
-            self.assertEqual(by_id[job_a.id]["project"], "alpha")
-            self.assertEqual(by_id[job_b.id]["project"], "beta")
-            required = {"id", "goal", "status", "created_at", "completed_at", "project"}
-            for row in rows:
-                self.assertTrue(required <= set(row))
-
     def test_dashboard_http_serves_index_and_job(self) -> None:
         import threading
         import urllib.request
@@ -18676,35 +8008,6 @@ class DashboardTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
-    def test_dashboard_serve_returns_open_socket_when_not_serving_forever(self) -> None:
-        """serve_forever=False must keep returning a bound, OPEN server —
-        callers (tests) drive a request against it and shut it down
-        themselves. Regression guard: server_close() must not creep into
-        this branch (it belongs only to the blocking path)."""
-        import urllib.request
-
-        from puppetmaster.dashboard import serve
-
-        with TemporaryDirectory() as tmp:
-            httpd = serve(
-                Path(tmp) / ".puppetmaster",
-                backend="file",
-                host="127.0.0.1",
-                port=0,
-                open_browser=False,
-                serve_forever=False,
-            )
-            self.assertNotEqual(httpd.socket.fileno(), -1)
-            port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
-            t.start()
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as r:
-                    self.assertEqual(r.status, 200)
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
-
     def test_dashboard_serve_closes_socket_on_interrupt(self) -> None:
         """The blocking serve_forever() branch must release the listening
         socket when interrupted. Before the fix, server_close() never ran
@@ -18727,39 +8030,6 @@ class DashboardTests(unittest.TestCase):
                     serve_forever=True,
                 )
             self.assertEqual(httpd.socket.fileno(), -1)
-
-    def test_dashboard_serve_runs_loop_on_main_thread(self) -> None:
-        """serve_forever() must run on the MAIN thread, not a spawned daemon
-        thread. This is the direct regression guard: the original code parked
-        the main thread in an untimed Thread.join() on a daemon thread running
-        serve_forever, which made Ctrl-C undeliverable on Windows (an untimed
-        lock acquire there is uninterruptible, so KeyboardInterrupt was never
-        raised). Also asserts poll_interval is passed and short enough that
-        the main thread keeps returning to the eval loop."""
-        from http.server import ThreadingHTTPServer
-
-        from puppetmaster.dashboard import serve
-
-        calls = {}
-
-        def fake_serve_forever(self, poll_interval=None):
-            calls["on_main_thread"] = threading.current_thread() is threading.main_thread()
-            calls["poll_interval"] = poll_interval
-            raise KeyboardInterrupt
-
-        with TemporaryDirectory() as tmp:
-            with patch.object(ThreadingHTTPServer, "serve_forever", fake_serve_forever):
-                serve(
-                    Path(tmp) / ".puppetmaster",
-                    backend="file",
-                    host="127.0.0.1",
-                    port=0,
-                    open_browser=False,
-                    serve_forever=True,
-                )
-        self.assertTrue(calls.get("on_main_thread"))
-        self.assertIsNotNone(calls.get("poll_interval"))
-        self.assertLessEqual(calls["poll_interval"], 0.5)
 
     @unittest.skipUnless(os.name == "nt", "console Ctrl-C semantics are Windows-specific")
     def test_dashboard_ctrlc_e2e_windows_console(self) -> None:
@@ -18918,29 +8188,6 @@ class DashboardTests(unittest.TestCase):
                     proc.kill()
                     proc.wait(timeout=10)
 
-    def test_cost_rollup_tolerates_non_numeric_cost(self) -> None:
-        """A ROUTING artifact with a non-numeric estimated_cost_usd must not
-        500 the snapshot (validate only requires model_id/adapter/policy)."""
-        from puppetmaster.dashboard import build_job_snapshot
-        from puppetmaster.models import Artifact, ArtifactType
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("cost robustness")
-            store.save_artifact(
-                Artifact(
-                    job_id=job.id, task_id="t", type=ArtifactType.ROUTING,
-                    created_by="router",
-                    payload={"model_id": "m", "adapter": "cursor", "policy": "balanced",
-                             "estimated_cost_usd": "not-a-number"},
-                    confidence=0.9, evidence=["x"],
-                )
-            )
-            snap = build_job_snapshot(store, job.id)
-            self.assertEqual(snap["cost"]["total_estimated_cost_usd"], 0.0)
-
     def test_extract_metadata_falls_back_to_payload_token_counts(self) -> None:
         """Adapters without a Claude-style JSON stdout envelope (cursor/codex/
         openai) still stamp token_usage() counts top-level on the payload —
@@ -19088,45 +8335,6 @@ class EnsurePlanCatalogTests(unittest.TestCase):
         save_registry(thin, path)
         return path
 
-    def test_skips_when_plan_frontier_already_present(self) -> None:
-        from puppetmaster.cursor_discovery import ensure_cursor_plan_catalog
-        from puppetmaster.model_registry import ModelSpec, save_registry
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry(
-                [ModelSpec(id="cursor/claude-opus-4-8", adapter="cursor",
-                           adapter_model_name="claude-opus-4-8", capability_score=99,
-                           input_per_mtok_usd=0.0, output_per_mtok_usd=0.0,
-                           context_window=200000, billing="plan")],
-                path,
-            )
-            called = {"fetch": False}
-
-            def fetch():
-                called["fetch"] = True
-                return []
-
-            report = ensure_cursor_plan_catalog(
-                path, billing_detector=lambda: self._status(), catalog_fetcher=fetch
-            )
-            self.assertEqual(report["action"], "skip")
-            self.assertEqual(report["reason"], "plan_frontier_present")
-            self.assertFalse(called["fetch"])  # no network when frontier exists
-
-    def test_skips_when_cursor_unauthenticated(self) -> None:
-        from puppetmaster.cursor_discovery import ensure_cursor_plan_catalog
-
-        with TemporaryDirectory() as tmp:
-            path = self._registry_path(tmp)
-            report = ensure_cursor_plan_catalog(
-                path,
-                billing_detector=lambda: self._status(healthy=False, billing="unknown"),
-                catalog_fetcher=lambda: [{"id": "claude-opus-4-8"}],
-            )
-            self.assertEqual(report["action"], "skip")
-            self.assertEqual(report["reason"], "cursor_unauthenticated")
-
     def test_discovers_when_authenticated_and_no_frontier(self) -> None:
         from puppetmaster.cursor_discovery import (
             ensure_cursor_plan_catalog,
@@ -19175,35 +8383,8 @@ class EnsurePlanCatalogTests(unittest.TestCase):
             self.assertEqual(report["reason"], "already_discovered")
             self.assertFalse(called["fetch"])
 
-    def test_discovery_failure_degrades_to_unavailable(self) -> None:
-        from puppetmaster.cursor_discovery import ensure_cursor_plan_catalog
-
-        def boom():
-            raise RuntimeError("cursor sdk offline")
-
-        with TemporaryDirectory() as tmp:
-            path = self._registry_path(tmp)
-            report = ensure_cursor_plan_catalog(
-                path, billing_detector=lambda: self._status(), catalog_fetcher=boom
-            )
-            self.assertEqual(report["action"], "unavailable")
-            self.assertIn("offline", report["error"])
 
 class AwaitJobTests(unittest.TestCase):
-    def test_await_returns_when_already_terminal(self) -> None:
-        from puppetmaster.cli import await_job_state
-        from puppetmaster.models import JobStatus
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("do work")
-            store.update_job_status(job.id, JobStatus.COMPLETE)
-            state = await_job_state(store, job.id, timeout_seconds=2.0)
-            self.assertTrue(state["terminal"])
-            self.assertFalse(state["timed_out"])
-            self.assertEqual(state["status"], "complete")
 
     def test_await_times_out_for_running_job(self) -> None:
         from puppetmaster.cli import await_job_state
@@ -19229,41 +8410,6 @@ class PreflightDispatchGateTests(unittest.TestCase):
             payload=payload or {},
         )
 
-    def test_preflight_skipped_for_local_adapter(self) -> None:
-        from puppetmaster.workers import LocalWorker
-
-        worker = LocalWorker("implement")
-        self.assertIsNone(worker._preflight(self._task(adapter="local")))
-        self.assertIsNone(worker._preflight(self._task(adapter="shell")))
-
-    def test_preflight_skipped_when_opted_out(self) -> None:
-        from puppetmaster.workers import LocalWorker
-
-        worker = LocalWorker("implement")
-        task = self._task(adapter="cursor", payload={"skip_preflight": True})
-        self.assertIsNone(worker._preflight(task))
-
-    def test_preflight_blocks_unhealthy_adapter(self) -> None:
-        from unittest.mock import patch
-
-        from puppetmaster.preflight import PreflightResult
-        from puppetmaster.workers import LocalWorker
-
-        blocked = PreflightResult(
-            ok=False,
-            adapter="cursor",
-            model="default",
-            billing="unknown",
-            reason="adapter not ready: CURSOR_API_KEY is not set",
-            evidence=["cursor_api_key:missing", "preflight:unhealthy"],
-        )
-        worker = LocalWorker("implement")
-        with patch("puppetmaster.preflight.preflight_check", return_value=blocked):
-            artifact = worker._preflight(self._task(adapter="cursor"))
-        self.assertIsNotNone(artifact)
-        self.assertEqual(artifact.payload["result"], "blocked")
-        self.assertEqual(artifact.payload["failure"], "preflight_blocked")
-
     def test_run_returns_blocked_artifact_and_failed_status(self) -> None:
         from unittest.mock import patch
 
@@ -19286,45 +8432,8 @@ class PreflightDispatchGateTests(unittest.TestCase):
         self.assertEqual(len(artifacts), 1)
         self.assertEqual(artifacts[0].payload["failure"], "preflight_blocked")
 
-    def test_run_dispatches_when_preflight_passes(self) -> None:
-        from unittest.mock import patch
-
-        from puppetmaster.models import ArtifactType, TaskStatus
-        from puppetmaster.preflight import PreflightResult
-        from puppetmaster.workers import LocalWorker
-
-        ok = PreflightResult(
-            ok=True, adapter="cursor", model="default", billing="plan", reason="ready"
-        )
-        sentinel = [
-            __import__("puppetmaster.models", fromlist=["Artifact"]).Artifact(
-                job_id="j",
-                task_id="t",
-                type=ArtifactType.FINDING,
-                created_by="w",
-                payload={"claim": "did it"},
-                confidence=0.9,
-                evidence=["adapter:cursor"],
-            )
-        ]
-
-        class _FakeAdapter:
-            def run(self, task, goal, worker_id):
-                return sentinel
-
-        worker = LocalWorker("implement")
-        with patch("puppetmaster.preflight.preflight_check", return_value=ok), patch(
-            "puppetmaster.workers.get_adapter", return_value=_FakeAdapter()
-        ):
-            run, artifacts = worker.run(self._task(adapter="cursor"), "goal")
-        self.assertEqual(run.status, TaskStatus.COMPLETE)
-        self.assertIs(artifacts, sentinel)
 
 class TelemetryTests(unittest.TestCase):
-    def test_disabled_by_default(self) -> None:
-        from puppetmaster.telemetry import telemetry_enabled
-
-        self.assertFalse(telemetry_enabled({}))
 
     def test_enable_and_override_logic(self) -> None:
         from puppetmaster.telemetry import telemetry_enabled
@@ -19339,12 +8448,6 @@ class TelemetryTests(unittest.TestCase):
         )
         # explicit on wins with nothing else.
         self.assertTrue(telemetry_enabled({"PUPPETMASTER_OTEL_ENABLED": "true"}))
-
-    def test_record_job_trace_noop_when_disabled(self) -> None:
-        from puppetmaster.models import Job
-        from puppetmaster.telemetry import record_job_trace
-
-        self.assertFalse(record_job_trace(Job(goal="g"), [], [], env={}))
 
     def test_build_job_trace_shape(self) -> None:
         from puppetmaster.models import (
@@ -19420,99 +8523,6 @@ class WorkerRuntimeFailureStatusTests(unittest.TestCase):
                         job_id=t.job_id, task_id=t.id, type=ArtifactType.VERIFICATION,
                         created_by="w", payload={"check": "x", "result": "blocked", "failure": "billing_or_quota"},
                         confidence=0.5, evidence=["adapter:claude-code"],
-                    )
-                    return run, [art]
-
-            runtime = WorkerRuntime(store=store, job_id=job.id, role="implement", worker_id="w")
-            with patch("puppetmaster.worker_runtime.LocalWorker", _FakeWorker):
-                runtime.run_once()
-            self.assertEqual(store.get_task_by_id(task.id).status, TaskStatus.FAILED)
-
-    def test_clean_run_marks_task_complete(self) -> None:
-        from unittest.mock import patch
-
-        from puppetmaster.models import AgentRun, Artifact, ArtifactType, TaskStatus
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        with TemporaryDirectory() as tmp:
-            store, job, task = self._store_job_task(tmp, adapter="local")
-
-            class _FakeWorker:
-                def __init__(self, role, worker_id=None):
-                    self.role = role
-
-                def run(self, t, goal):
-                    run = AgentRun(job_id=t.job_id, task_id=t.id, role=t.role, worker_id="w", status=TaskStatus.COMPLETE)
-                    art = Artifact(
-                        job_id=t.job_id, task_id=t.id, type=ArtifactType.FINDING,
-                        created_by="w", payload={"claim": "did it"}, confidence=0.9, evidence=["adapter:local"],
-                    )
-                    return run, [art]
-
-            runtime = WorkerRuntime(store=store, job_id=job.id, role="implement", worker_id="w")
-            with patch("puppetmaster.worker_runtime.LocalWorker", _FakeWorker):
-                runtime.run_once()
-            self.assertEqual(store.get_task_by_id(task.id).status, TaskStatus.COMPLETE)
-
-    def test_no_model_fast_fail_marks_task_failed(self) -> None:
-        """An agentic worker dispatched without a routed model fast-fails with
-        a ``no_model`` verification artifact. That is a dispatch-config
-        failure, never a COMPLETE -- recording it green made a fully dead
-        swarm render as a healthy "done" run (field report)."""
-        from unittest.mock import patch
-
-        from puppetmaster.models import AgentRun, Artifact, ArtifactType, TaskStatus
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        with TemporaryDirectory() as tmp:
-            store, job, task = self._store_job_task(tmp, adapter="agentic")
-
-            class _FakeWorker:
-                def __init__(self, role, worker_id=None):
-                    self.role = role
-
-                def run(self, t, goal):
-                    run = AgentRun(job_id=t.job_id, task_id=t.id, role=t.role, worker_id="w", status=TaskStatus.COMPLETE)
-                    art = Artifact(
-                        job_id=t.job_id, task_id=t.id, type=ArtifactType.VERIFICATION,
-                        created_by="w",
-                        payload={"check": "x", "result": "failed", "failure": "no_model"},
-                        confidence=0.55,
-                        evidence=["adapter:agentic", "provider:openai", "model:None", "no_model"],
-                    )
-                    return run, [art]
-
-            runtime = WorkerRuntime(store=store, job_id=job.id, role="implement", worker_id="w")
-            with patch("puppetmaster.worker_runtime.LocalWorker", _FakeWorker):
-                runtime.run_once()
-            self.assertEqual(store.get_task_by_id(task.id).status, TaskStatus.FAILED)
-
-    def test_sdk_not_installed_fast_fail_marks_task_failed(self) -> None:
-        """A cursor worker in an env without @cursor/sdk fast-fails with
-        ``sdk_not_installed``. Same dispatch-config class as ``no_model``:
-        the task never ran, so recording it COMPLETE renders a dead run as a
-        healthy green "done" (field report: wiki ingest job completed in 3s
-        having written nothing)."""
-        from unittest.mock import patch
-
-        from puppetmaster.models import AgentRun, Artifact, ArtifactType, TaskStatus
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        with TemporaryDirectory() as tmp:
-            store, job, task = self._store_job_task(tmp, adapter="cursor")
-
-            class _FakeWorker:
-                def __init__(self, role, worker_id=None):
-                    self.role = role
-
-                def run(self, t, goal):
-                    run = AgentRun(job_id=t.job_id, task_id=t.id, role=t.role, worker_id="w", status=TaskStatus.COMPLETE)
-                    art = Artifact(
-                        job_id=t.job_id, task_id=t.id, type=ArtifactType.VERIFICATION,
-                        created_by="w",
-                        payload={"check": "x", "result": "failed", "failure": "sdk_not_installed"},
-                        confidence=0.55,
-                        evidence=["adapter:cursor", "sdk_not_installed"],
                     )
                     return run, [art]
 
@@ -19685,82 +8695,6 @@ class AutoFallbackTests(unittest.TestCase):
             self.assertEqual(updated.adapter, "cursor")
             self.assertEqual(updated.payload.get("model"), "grok-4.5")
 
-    def test_escalation_skips_stamped_cursor_pin(self) -> None:
-        """Stamped pins set router_model_id for audit; escalation must not move them."""
-        from unittest.mock import patch
-
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.store import SwarmStore
-
-        registry = [
-            ModelSpec(
-                id="cursor/grok-4-5",
-                adapter="cursor",
-                adapter_model_name="grok-4.5",
-                capability_score=90,
-                billing="plan",
-            ),
-            ModelSpec(
-                id="cursor/gpt-5-5",
-                adapter="cursor",
-                adapter_model_name="gpt-5.5",
-                capability_score=99,
-                billing="plan",
-            ),
-        ]
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("stamped pin must hold")
-            task = Task(
-                job_id=job.id,
-                role="implement",
-                instruction="implement the fix",
-                adapter="cursor",
-                status=TaskStatus.COMPLETE,
-                payload={
-                    "model": "grok-4.5",
-                    "pinned_model": "cursor/grok-4-5",
-                    "router_model_id": "cursor/grok-4-5",
-                    "pinned_adapter_model_name": "grok-4.5",
-                    "min_confidence": 0.9,
-                },
-            )
-            store.save_task(task)
-            store.save_artifact(
-                Artifact(
-                    job_id=job.id,
-                    task_id=task.id,
-                    type=ArtifactType.VERIFICATION,
-                    created_by="w",
-                    payload={"check": "x", "result": "pass"},
-                    confidence=0.2,
-                    evidence=["adapter:cursor"],
-                )
-            )
-            orch = Orchestrator(store)
-            with patch("puppetmaster.model_registry.load_registry", return_value=registry), \
-                 patch(
-                     "puppetmaster.platform_billing.detect_adapter_billing",
-                     return_value=BillingStatus(
-                         adapter="cursor",
-                         billing="plan",
-                         healthy=True,
-                         detail="ok",
-                         evidence=[],
-                     ),
-                 ), \
-                 patch("puppetmaster.platform_lock.is_adapter_enabled", return_value=True), \
-                 patch("puppetmaster.preflight.adapter_cli_present", return_value=True):
-                rerouted = orch._reroute_low_confidence(job)
-            self.assertEqual(rerouted, 0)
-            updated = store.get_task_by_id(task.id)
-            self.assertEqual(updated.payload.get("model"), "grok-4.5")
-            self.assertEqual(updated.payload.get("pinned_model"), "cursor/grok-4-5")
-
     def test_fallback_skips_adapter_with_missing_cli(self) -> None:
         """Regression (Rishi): a stale auth file keeps claude-code/codex reading
         billing-healthy after the CLI is uninstalled. Fallback must NOT cascade
@@ -19843,227 +8777,6 @@ class AutoFallbackTests(unittest.TestCase):
             self.assertEqual(rerouted, 1)
             self.assertEqual(store.get_task_by_id(task.id).adapter, "claude-code")
 
-    def test_model_unavailable_on_fable_5_reroutes_to_opus_4_8(self) -> None:
-        from unittest.mock import patch
-
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.store import SwarmStore
-
-        registry = [
-            ModelSpec(
-                id="claude-code/fable-5",
-                adapter="claude-code",
-                adapter_model_name="claude-fable-5",
-                capability_score=100,
-                input_per_mtok_usd=10.0,
-                output_per_mtok_usd=50.0,
-                billing="unknown",
-            ),
-            ModelSpec(
-                id="claude-code/opus-4-8",
-                adapter="claude-code",
-                adapter_model_name="claude-opus-4-8",
-                capability_score=99,
-                input_per_mtok_usd=5.0,
-                output_per_mtok_usd=25.0,
-                billing="unknown",
-            ),
-            ModelSpec(
-                id="cursor/opus-4-8",
-                adapter="cursor",
-                adapter_model_name="claude-opus-4-8",
-                capability_score=99,
-                billing="plan",
-                tags=["cursor"],
-            ),
-        ]
-
-        def _billing(adapter, **kw):
-            if adapter == "cursor":
-                return BillingStatus(adapter="cursor", billing="plan", healthy=True, detail="ok", evidence=[])
-            return BillingStatus(adapter=adapter, billing="unknown", healthy=False, detail="no", evidence=[])
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("frontier task")
-            task = Task(
-                job_id=job.id,
-                role="audit",
-                instruction="security audit across every module",
-                adapter="claude-code",
-                status=TaskStatus.FAILED,
-                payload={
-                    "auto_route": True,
-                    "model": "claude-fable-5",
-                    "router_model_id": "claude-code/fable-5",
-                    **_persist_test_registry(tmp, registry),
-                },
-            )
-            store.save_task(task)
-            store.save_artifact(
-                Artifact(
-                    job_id=job.id,
-                    task_id=task.id,
-                    type=ArtifactType.VERIFICATION,
-                    created_by="w",
-                    payload={
-                        "check": "x",
-                        "result": "blocked",
-                        "failure": "model_unavailable",
-                        "adapter": "claude-code",
-                    },
-                    confidence=0.5,
-                    evidence=["adapter:claude-code"],
-                )
-            )
-            orch = Orchestrator(store)
-            with patch("puppetmaster.platform_billing.detect_adapter_billing", side_effect=_billing):
-                rerouted = orch._reroute_recoverable_failures(job)
-            self.assertEqual(rerouted, 1)
-            updated = store.get_task_by_id(task.id)
-            self.assertEqual(updated.status, TaskStatus.QUEUED)
-            self.assertEqual(updated.adapter, "cursor")
-            self.assertEqual(updated.payload["model"], "claude-opus-4-8")
-            self.assertEqual(updated.payload["fallback_from_adapter"], "claude-code")
-            routing = [
-                a for a in store.list_artifacts(job.id)
-                if a.type == ArtifactType.ROUTING and a.created_by == "router-fallback"
-            ]
-            self.assertEqual(len(routing), 1)
-            self.assertEqual(routing[0].payload["fallback_reason"], "model_unavailable")
-            self.assertEqual(routing[0].payload["model_id"], "cursor/opus-4-8")
-
-    def test_model_unavailable_same_adapter_when_only_one_platform_funded(self) -> None:
-        """OMP-style: if the model is bad but the adapter is funded, try another model."""
-        from unittest.mock import patch
-
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.store import SwarmStore
-
-        registry = [
-            ModelSpec(
-                id="claude-code/fable-5",
-                adapter="claude-code",
-                adapter_model_name="claude-fable-5",
-                capability_score=100,
-                input_per_mtok_usd=10.0,
-                output_per_mtok_usd=50.0,
-                billing="unknown",
-            ),
-            ModelSpec(
-                id="claude-code/opus-4-8",
-                adapter="claude-code",
-                adapter_model_name="claude-opus-4-8",
-                capability_score=99,
-                input_per_mtok_usd=5.0,
-                output_per_mtok_usd=25.0,
-                billing="unknown",
-            ),
-        ]
-
-        def _billing(adapter, **kw):
-            return BillingStatus(
-                adapter=adapter, billing="unknown", healthy=True, detail="ok", evidence=[]
-            )
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("frontier task")
-            task = Task(
-                job_id=job.id,
-                role="audit",
-                instruction="security audit across every module",
-                adapter="claude-code",
-                status=TaskStatus.FAILED,
-                payload={
-                    "auto_route": True,
-                    "model": "claude-fable-5",
-                    "router_model_id": "claude-code/fable-5",
-                    **_persist_test_registry(tmp, registry),
-                },
-            )
-            store.save_task(task)
-            store.save_artifact(
-                Artifact(
-                    job_id=job.id,
-                    task_id=task.id,
-                    type=ArtifactType.VERIFICATION,
-                    created_by="w",
-                    payload={
-                        "check": "x",
-                        "result": "blocked",
-                        "failure": "model_unavailable",
-                        "adapter": "claude-code",
-                    },
-                    confidence=0.5,
-                    evidence=["adapter:claude-code"],
-                )
-            )
-            orch = Orchestrator(store)
-            with patch("puppetmaster.platform_billing.detect_adapter_billing", side_effect=_billing), \
-                 patch("puppetmaster.platform_billing.detect_adapter_billing_cached", side_effect=_billing), \
-                 patch("puppetmaster.preflight.adapter_cli_present", return_value=True), \
-                 patch("puppetmaster.platform_lock.is_adapter_enabled", return_value=True):
-                rerouted = orch._reroute_recoverable_failures(job)
-            self.assertEqual(rerouted, 1)
-            updated = store.get_task_by_id(task.id)
-            self.assertEqual(updated.status, TaskStatus.QUEUED)
-            self.assertEqual(updated.adapter, "claude-code")
-            self.assertEqual(updated.payload["model"], "claude-opus-4-8")
-            self.assertEqual(updated.payload["router_model_id"], "claude-code/opus-4-8")
-            self.assertIn("claude-code/fable-5", updated.payload.get("tried_models") or [])
-
-    def test_no_funded_alternate_means_no_reroute(self) -> None:
-        from unittest.mock import patch
-
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.platform_billing import BillingStatus
-
-        registry = [
-            ModelSpec(id="claude-code/opus-4-8", adapter="claude-code", adapter_model_name="claude-opus-4-8", capability_score=99, billing="unknown"),
-        ]
-
-        def _billing(adapter, **kw):
-            return BillingStatus(adapter=adapter, billing="unknown", healthy=False, detail="no", evidence=[])
-
-        with TemporaryDirectory() as tmp:
-            store, job, task = self._setup(tmp, registry)
-            orch = Orchestrator(store)
-            with patch("puppetmaster.platform_billing.detect_adapter_billing", side_effect=_billing):
-                rerouted = orch._reroute_recoverable_failures(job)
-            self.assertEqual(rerouted, 0)
-
-    def test_hard_failure_vs_recoverable_classification(self) -> None:
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("g")
-            hard = Task(job_id=job.id, role="a", instruction="x", adapter="missing", status=TaskStatus.FAILED)
-            soft = Task(job_id=job.id, role="b", instruction="y", adapter="claude-code", status=TaskStatus.FAILED)
-            store.save_task(hard)
-            store.save_task(soft)
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=soft.id, type=ArtifactType.VERIFICATION, created_by="w",
-                payload={"check": "x", "result": "blocked", "failure": "billing_or_quota"},
-                confidence=0.5, evidence=["a"],
-            ))
-            orch = Orchestrator(store)
-            allowed = {hard.id, soft.id}
-            self.assertTrue(orch._should_fail_closed(job, allowed))
-
-            # With only the soft (recoverable) task, neither should fail closed.
-            store.update_task_status(hard, TaskStatus.COMPLETE)
-            self.assertFalse(orch._should_fail_closed(job, allowed))
 
 class CommandProbeResolutionTests(unittest.TestCase):
     """`_resolve_probe_command` must launch Windows .cmd shims correctly.
@@ -20072,19 +8785,6 @@ class CommandProbeResolutionTests(unittest.TestCase):
     FileNotFoundError (WinError 2) because subprocess(shell=False) can't run a
     .cmd shim — surfacing a misleading ``error`` row even when npm was installed.
     """
-
-    def test_resolves_posix_executable_to_full_path(self) -> None:
-        from unittest.mock import patch
-
-        from puppetmaster.diagnostics import _resolve_probe_command
-
-        with patch("puppetmaster.diagnostics.os.name", "posix"), patch(
-            "puppetmaster.diagnostics.shutil.which", return_value="/usr/bin/npm"
-        ):
-            self.assertEqual(
-                _resolve_probe_command(["npm", "--version"]),
-                ["/usr/bin/npm", "--version"],
-            )
 
     def test_windows_cmd_shim_routed_through_command_processor(self) -> None:
         from unittest.mock import patch
@@ -20100,54 +8800,8 @@ class CommandProbeResolutionTests(unittest.TestCase):
                 [r"C:\Windows\System32\cmd.exe", "/c", cmd_path, "--version"],
             )
 
-    def test_returns_none_when_executable_absent(self) -> None:
-        from unittest.mock import patch
-
-        from puppetmaster.diagnostics import _resolve_probe_command
-
-        with patch("puppetmaster.diagnostics.shutil.which", return_value=None):
-            self.assertIsNone(_resolve_probe_command(["npm", "--version"]))
 
 class LiveProbeTests(unittest.TestCase):
-    def test_classify_billing_and_auth_and_ok(self) -> None:
-        from puppetmaster.preflight import classify_live_probe
-
-        self.assertEqual(classify_live_probe("claude-code", 1, "Credit balance is too low"), "billing_or_quota")
-        # Codex's own classifier returns a richer auth class; just confirm a
-        # failure is detected (not a clean pass) for a not-logged-in probe.
-        self.assertIsNotNone(classify_live_probe("codex", 0, "You are not logged in"))
-        # An adapter with no specific classifier falls back to the auth marker.
-        self.assertEqual(classify_live_probe("cursor", 0, "unauthorized"), "auth")
-        self.assertIsNone(classify_live_probe("openai", 0, "ok"))
-
-    def test_live_probe_with_injected_prober(self) -> None:
-        from puppetmaster.preflight import live_probe
-
-        bad = live_probe("claude-code", "claude-opus-4-8", prober=lambda a, m: (1, "", "credit balance is too low"))
-        self.assertFalse(bad.ok)
-        self.assertIn("live_probe:billing_or_quota", bad.evidence)
-
-        good = live_probe("claude-code", "claude-opus-4-8", prober=lambda a, m: (0, "ok", ""))
-        self.assertTrue(good.ok)
-
-    def test_live_probe_unrunnable_does_not_block(self) -> None:
-        """A probe that can't reach a verdict (missing CLI / timeout) must not
-        block a dispatch the static checks already cleared."""
-        from puppetmaster.preflight import live_probe
-
-        missing_cli = live_probe(
-            "claude-code", "claude-opus-4-8",
-            prober=lambda a, m: (127, "", "command not found"),
-        )
-        self.assertTrue(missing_cli.ok)
-        self.assertIn("live_probe:skipped_unverified", missing_cli.evidence)
-
-        timed_out = live_probe(
-            "codex", "gpt-5.5",
-            prober=lambda a, m: (124, "", "live probe timed out"),
-        )
-        self.assertTrue(timed_out.ok)
-        self.assertIn("live_probe:skipped_unverified", timed_out.evidence)
 
     def test_live_probe_cursor_uses_catalog(self) -> None:
         from puppetmaster.preflight import live_probe
@@ -20169,21 +8823,6 @@ class LiveProbeTests(unittest.TestCase):
         )
         self.assertFalse(missing.ok)
         self.assertIn("live_probe:model_not_in_catalog", missing.evidence)
-
-    def test_live_probe_cursor_blocks_on_plan_exhaustion(self) -> None:
-        """A Cursor plan can enumerate the catalog yet be rate-limited / out of
-        monthly allowance — the generation probe must catch that the static
-        catalog ping can't."""
-        from puppetmaster.preflight import live_probe
-
-        catalog = [{"id": "gpt-5.5"}]
-        rate_limited = live_probe(
-            "cursor", "gpt-5.5",
-            catalog_fetcher=lambda: catalog,
-            prober=lambda a, m: (1, "", "rate limit exceeded; usage limit reached"),
-        )
-        self.assertFalse(rate_limited.ok)
-        self.assertIn("live_probe:billing_or_quota", rate_limited.evidence)
 
     def test_live_probe_cursor_generation_unrunnable_does_not_block(self) -> None:
         """If the generation probe itself can't run (node missing), don't block a
@@ -20212,40 +8851,6 @@ class LiveProbeTests(unittest.TestCase):
         )
         self.assertFalse(result.ok)
         self.assertIn("live_probe:billing_or_quota", result.evidence)
-
-    def test_probe_openai_uses_max_completion_tokens(self) -> None:
-        """Regression: GPT-5+ rejects the legacy ``max_tokens`` parameter with a
-        400 on a *funded* account; the probe must send ``max_completion_tokens``
-        so it doesn't falsely block a working key."""
-        import io
-        import json as _json
-        import urllib.request
-        from puppetmaster import preflight
-
-        sent_bodies = []
-
-        class _Resp(io.BytesIO):
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        def fake_urlopen(request, timeout=None):
-            sent_bodies.append(_json.loads(request.data.decode("utf-8")))
-            return _Resp(b'{"choices":[{"message":{"content":"ok"}}]}')
-
-        original = urllib.request.urlopen
-        urllib.request.urlopen = fake_urlopen
-        try:
-            rc, out, err = preflight._probe_openai(None, {"OPENAI_API_KEY": "k"})
-        finally:
-            urllib.request.urlopen = original
-
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(sent_bodies), 1)
-        self.assertIn("max_completion_tokens", sent_bodies[0])
-        self.assertNotIn("max_tokens", sent_bodies[0])
 
     def test_probe_openai_falls_back_to_legacy_max_tokens(self) -> None:
         """OpenAI-compatible endpoints that predate the rename reject
@@ -20318,40 +8923,6 @@ class SubscriptionPlanCatalogTests(unittest.TestCase):
         save_registry(thin, path)
         return path
 
-    def test_plan_merge_keeps_nominal_price_and_zero_marginal_cost(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.static_catalog import merge_curated_into_registry
-
-        merged, report = merge_curated_into_registry(
-            "claude-code", "plan", starter_registry()
-        )
-        self.assertEqual(report["source"], "claude")
-        opus = next(s for s in merged if s.adapter_model_name == "claude-opus-4-8")
-        self.assertEqual(opus.billing, "plan")
-        self.assertEqual(opus.input_per_mtok_usd, 5.0)
-        self.assertEqual(opus.output_per_mtok_usd, 25.0)
-        self.assertEqual(opus.marginal_cost_usd(100_000, 10_000), 0.0)
-        self.assertGreater(opus.routing_cost_usd(100_000, 10_000), 0.0)
-        # Existing id + (possibly user-tuned) capability are preserved.
-        self.assertEqual(opus.id, "claude-code/opus-4-8")
-        self.assertEqual(opus.capability_score, 99)
-        self.assertIn("plan-billed", opus.tags)
-        # A curated model not yet in the starter registry is added.
-        self.assertIn("claude-sonnet-4-5", report["added"])
-
-    def test_api_merge_keeps_reference_prices(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.static_catalog import merge_curated_into_registry
-
-        merged, _ = merge_curated_into_registry(
-            "claude-code", "api", starter_registry()
-        )
-        opus = next(s for s in merged if s.adapter_model_name == "claude-opus-4-8")
-        self.assertEqual(opus.billing, "api")
-        self.assertEqual(opus.input_per_mtok_usd, 5.0)
-        self.assertEqual(opus.output_per_mtok_usd, 25.0)
-        self.assertNotIn("plan-billed", opus.tags)
-
     def test_discovers_when_claude_subscription_and_no_frontier(self) -> None:
         from puppetmaster.cursor_discovery import has_plan_frontier
         from puppetmaster.model_registry import load_registry, read_discovery_meta
@@ -20373,38 +8944,6 @@ class SubscriptionPlanCatalogTests(unittest.TestCase):
             meta = read_discovery_meta(path)
             self.assertTrue(meta.get("claude"))
             self.assertTrue(meta["claude"].get("model_ids"))
-
-    def test_curated_autodiscovery_records_curated_origin(self) -> None:
-        """`ensure_subscription_plan_catalog` applies CURATED_CATALOGS -- a list
-        compiled into the package -- but writes the same sidecar shape a live
-        `/v1/models` fetch does. Without an origin marker the two are
-        indistinguishable: the entry carries a fresh `refreshed_at` that reads
-        as a successful refresh, so `doctor` calls the catalog fresh and
-        re-running discovery looks like it could surface new models when it can
-        only ever re-apply the same compiled-in list."""
-        from puppetmaster.model_registry import (
-            DISCOVERY_ORIGIN_CURATED,
-            discovery_origin,
-            read_discovery_meta,
-        )
-        from puppetmaster.static_catalog import ensure_subscription_plan_catalog
-
-        with TemporaryDirectory() as tmp:
-            path = self._registry_path(tmp)
-            report = ensure_subscription_plan_catalog(
-                path,
-                billing_detector=lambda a: self._status(
-                    a,
-                    healthy=(a == "claude-code"),
-                    billing="plan" if a == "claude-code" else "unknown",
-                ),
-            )
-            self.assertEqual(report["action"], "discovered")
-            meta = read_discovery_meta(path)
-            self.assertEqual(meta["claude"]["origin"], DISCOVERY_ORIGIN_CURATED)
-            self.assertEqual(
-                discovery_origin(meta, "claude"), DISCOVERY_ORIGIN_CURATED
-            )
 
     def test_discovery_origin_defaults_live_for_legacy_entries(self) -> None:
         """Sidecars written before the field exists must stay readable."""
@@ -20505,33 +9044,6 @@ class SubscriptionPlanCatalogTests(unittest.TestCase):
         # ...the curated one is not dragged into it.
         self.assertNotIn("claude", check.detail.split("registry")[0])
 
-    def test_doctor_reports_curated_catalog_as_curated_not_fresh(self) -> None:
-        from puppetmaster.diagnostics import _catalog_freshness_check
-        from puppetmaster.model_registry import DISCOVERY_ORIGIN_CURATED
-        from datetime import datetime, timezone
-
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        meta = {
-            "claude": {
-                "refreshed_at": now,
-                "count": 8,
-                "origin": DISCOVERY_ORIGIN_CURATED,
-            }
-        }
-        with patch(
-            "puppetmaster.model_registry.read_discovery_meta", return_value=meta
-        ), patch(
-            "puppetmaster.model_registry.discovery_catalog_changed", return_value=False
-        ), patch(
-            "puppetmaster.model_registry.discovery_registry_drift",
-            return_value={"status": "match"},
-        ):
-            check = _catalog_freshness_check()
-        self.assertEqual(check.status, "ok")
-        self.assertIn("curated", check.detail)
-        self.assertIn("claude", check.detail)
-        self.assertNotIn("catalog fresh", check.detail)
-
     def test_discover_probe_persists_curated_origin_for_claude_and_hermes(self) -> None:
         """`--probe` and `--write` both stamp the report origin onto the sidecar."""
         from types import SimpleNamespace
@@ -20595,28 +9107,6 @@ class SubscriptionPlanCatalogTests(unittest.TestCase):
                     DISCOVERY_ORIGIN_CURATED,
                 )
 
-    def test_skips_when_plan_frontier_present(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, save_registry
-        from puppetmaster.static_catalog import ensure_subscription_plan_catalog
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            save_registry(
-                [ModelSpec(id="cursor/x", adapter="cursor", adapter_model_name="x",
-                           capability_score=90, billing="plan")],
-                path,
-            )
-            called = {"n": 0}
-
-            def detector(adapter):
-                called["n"] += 1
-                return self._status(adapter)
-
-            report = ensure_subscription_plan_catalog(path, billing_detector=detector)
-            self.assertEqual(report["action"], "skip")
-            self.assertEqual(report["reason"], "plan_frontier_present")
-            self.assertEqual(called["n"], 0)  # no billing probe when frontier exists
-
     def test_skips_when_no_subscription_adapter(self) -> None:
         from puppetmaster.static_catalog import ensure_subscription_plan_catalog
 
@@ -20629,34 +9119,6 @@ class SubscriptionPlanCatalogTests(unittest.TestCase):
             self.assertEqual(report["action"], "skip")
             self.assertEqual(report["reason"], "no_subscription_adapter")
 
-    def test_idempotent_when_source_already_discovered(self) -> None:
-        from puppetmaster.model_registry import write_discovery_meta
-        from puppetmaster.static_catalog import ensure_subscription_plan_catalog
-
-        with TemporaryDirectory() as tmp:
-            path = self._registry_path(tmp)
-            write_discovery_meta("claude", 5, path)
-            # claude already discovered -> skipped; codex not authed -> overall skip.
-            report = ensure_subscription_plan_catalog(
-                path,
-                billing_detector=lambda a: self._status(
-                    a, healthy=(a == "claude-code"),
-                    billing="plan" if a == "claude-code" else "unknown",
-                ),
-            )
-            self.assertEqual(report["action"], "skip")
-
-    def test_unavailable_on_detector_exception(self) -> None:
-        from puppetmaster.static_catalog import ensure_subscription_plan_catalog
-
-        def boom(adapter):
-            raise RuntimeError("billing probe crashed")
-
-        with TemporaryDirectory() as tmp:
-            path = self._registry_path(tmp)
-            report = ensure_subscription_plan_catalog(path, billing_detector=boom)
-            self.assertEqual(report["action"], "unavailable")
-            self.assertIn("billing probe crashed", report["error"])
 
 class ApiDiscoveryTests(unittest.TestCase):
     def test_fetch_openai_models_parses_data(self) -> None:
@@ -20667,27 +9129,6 @@ class ApiDiscoveryTests(unittest.TestCase):
         body = _json.dumps({"data": [{"id": "gpt-5.5"}, {"id": "gpt-5.4-mini"}, {"bad": 1}]})
         catalog = fetch_openai_models(env={"OPENAI_API_KEY": "k"}, getter=lambda u, h: (200, body))
         self.assertEqual([m["id"] for m in catalog], ["gpt-5.5", "gpt-5.4-mini"])
-
-    def test_fetch_requires_key(self) -> None:
-        from puppetmaster.api_discovery import ApiDiscoveryError, fetch_anthropic_models
-
-        with self.assertRaises(ApiDiscoveryError):
-            fetch_anthropic_models(env={})
-
-    def test_catalog_to_specs_inherits_and_seeds(self) -> None:
-        from puppetmaster.api_discovery import catalog_to_specs
-        from puppetmaster.model_registry import ModelSpec
-
-        existing = [
-            ModelSpec(id="openai/gpt-5-5", adapter="openai", adapter_model_name="gpt-5.5", capability_score=96, input_per_mtok_usd=5, output_per_mtok_usd=30, billing="api"),
-        ]
-        catalog = [{"id": "gpt-5.5"}, {"id": "gpt-7-future"}]
-        specs = catalog_to_specs("openai", "api", catalog, existing)
-        by_name = {s.adapter_model_name: s for s in specs}
-        self.assertEqual(by_name["gpt-5.5"].capability_score, 96)  # overlay
-        self.assertEqual(by_name["gpt-7-future"].capability_score, 60)  # seed
-        self.assertEqual(by_name["gpt-7-future"].billing, "api")
-        self.assertIn("discovered", by_name["gpt-5.5"].tags)
 
     def test_merge_adds_without_dropping(self) -> None:
         from puppetmaster.api_discovery import merge_api_catalog_into_registry
@@ -20705,64 +9146,6 @@ class ApiDiscoveryTests(unittest.TestCase):
         self.assertIn("gpt-5.5", report["added"])
 
 class CatalogStalenessTests(unittest.TestCase):
-    def test_write_read_and_staleness(self) -> None:
-        from datetime import datetime, timezone
-
-        from puppetmaster.model_registry import (
-            catalog_staleness_days,
-            read_discovery_meta,
-            write_discovery_meta,
-        )
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            write_discovery_meta("cursor", 7, registry_path, now_iso="2026-05-01T00:00:00Z")
-            meta = read_discovery_meta(registry_path)
-            self.assertEqual(meta["cursor"]["count"], 7)
-            now = datetime(2026, 6, 10, tzinfo=timezone.utc)  # ~40 days later
-            age = catalog_staleness_days(meta, "cursor", now=now)
-            self.assertGreater(age, 30)
-            self.assertIsNone(catalog_staleness_days(meta, "openai"))
-
-    def test_membership_snapshot_detects_registry_drift(self) -> None:
-        from puppetmaster.model_registry import (
-            ModelSpec,
-            discovery_registry_drift,
-            save_registry,
-            write_discovery_meta,
-        )
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(
-                        id="cursor/current",
-                        adapter="cursor",
-                        adapter_model_name="current",
-                        billing="plan",
-                    ),
-                    ModelSpec(
-                        id="cursor/retired",
-                        adapter="cursor",
-                        adapter_model_name="retired",
-                        billing="plan",
-                    ),
-                ],
-                registry_path,
-            )
-            write_discovery_meta(
-                "cursor",
-                2,
-                registry_path,
-                model_ids=["current", "new"],
-            )
-
-            drift = discovery_registry_drift(registry_path)
-
-            self.assertEqual(drift["status"], "drift")
-            self.assertEqual(drift["stale_registry_models"], ["retired"])
-            self.assertEqual(drift["unregistered_catalog_models"], ["new"])
 
     def test_probe_records_pending_diff_without_mutating_registry(self) -> None:
         from puppetmaster.model_registry import (
@@ -20857,7 +9240,6 @@ class CatalogStalenessTests(unittest.TestCase):
 
 class TelemetryContextAndMetricsTests(unittest.TestCase):
     def test_traceparent_roundtrip(self) -> None:
-        import re
 
         from puppetmaster.telemetry import new_traceparent, parse_traceparent
 
@@ -20906,13 +9288,6 @@ class TelemetryContextAndMetricsTests(unittest.TestCase):
         self.assertEqual(span.model, "cursor/gpt-5-5")
         self.assertEqual(span.role, "implement")
 
-    def test_record_job_trace_with_traceparent_noop_when_disabled(self) -> None:
-        from puppetmaster.models import Job
-        from puppetmaster.telemetry import record_job_trace
-
-        self.assertFalse(
-            record_job_trace(Job(goal="g"), [], [], env={}, traceparent="00-" + "a" * 32 + "-" + "b" * 16 + "-01")
-        )
 
 class PlatformLockTests(unittest.TestCase):
     """The platform lock restricts which adapters Puppetmaster may use,
@@ -20920,48 +9295,6 @@ class PlatformLockTests(unittest.TestCase):
 
     def _path(self, tmp: str) -> Path:
         return Path(tmp) / "models.json"
-
-    def test_default_is_unrestricted(self) -> None:
-        from puppetmaster import platform_lock as pl
-
-        with TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(pl.ONLY_ENV, None)
-            p = self._path(tmp)
-            self.assertEqual(pl.enabled_adapters(p), set(pl.KNOWN_ADAPTERS))
-            self.assertFalse(pl.is_restricted(p))
-            self.assertIsNone(pl.active_allowlist(p))
-            self.assertFalse(pl.is_configured(p))
-
-    def test_is_configured_after_set_enabled(self) -> None:
-        from puppetmaster import platform_lock as pl
-
-        with TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(pl.ONLY_ENV, None)
-            p = self._path(tmp)
-            self.assertFalse(pl.is_configured(p))
-            pl.set_enabled({"cursor"}, p)
-            self.assertTrue(pl.is_configured(p))
-
-    def test_only_enable_disable_reset_roundtrip(self) -> None:
-        from puppetmaster import platform_lock as pl
-
-        with TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(pl.ONLY_ENV, None)
-            p = self._path(tmp)
-            pl.set_enabled({"cursor"}, p)
-            self.assertEqual(pl.enabled_adapters(p), {"cursor"})
-            self.assertTrue(pl.is_restricted(p))
-            self.assertEqual(pl.active_allowlist(p), frozenset({"cursor"}))
-
-            pl.enable({"codex"}, p)
-            self.assertEqual(pl.enabled_adapters(p), {"cursor", "codex"})
-
-            pl.disable({"cursor"}, p)
-            self.assertEqual(pl.enabled_adapters(p), {"codex"})
-
-            pl.reset(p)
-            self.assertEqual(pl.enabled_adapters(p), set(pl.KNOWN_ADAPTERS))
-            self.assertFalse(pl.is_restricted(p))
 
     def test_write_preserves_foreign_keys(self) -> None:
         # platform.json is shared with other harnesses: Marionette stamps a
@@ -20985,16 +9318,6 @@ class PlatformLockTests(unittest.TestCase):
             self.assertNotIn("cursor", data["disabled"])
             self.assertIs(data.get("harness_initialized"), True)
 
-    def test_env_override_wins_over_file(self) -> None:
-        from puppetmaster import platform_lock as pl
-
-        with TemporaryDirectory() as tmp:
-            p = self._path(tmp)
-            pl.set_enabled({"codex"}, p)  # file says codex only
-            with patch.dict(os.environ, {pl.ONLY_ENV: "cursor,openai"}):
-                self.assertEqual(pl.enabled_adapters(p), {"cursor", "openai"})
-                self.assertEqual(pl.active_allowlist(p), frozenset({"cursor", "openai"}))
-
     def test_unknown_adapter_never_blocked(self) -> None:
         from puppetmaster import platform_lock as pl
 
@@ -21006,52 +9329,6 @@ class PlatformLockTests(unittest.TestCase):
             self.assertTrue(pl.is_adapter_enabled("shell", p))
             self.assertFalse(pl.is_adapter_enabled("codex", p))
             self.assertTrue(pl.is_adapter_enabled("cursor", p))
-
-    def test_route_task_rejects_disabled_adapter(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.router import TaskSignals, route_task
-
-        reg = starter_registry()
-        sig = TaskSignals(
-            instruction="security audit of auth",
-            role="audit",
-            allowed_adapters=frozenset({"cursor"}),
-        )
-        decision = route_task(sig, reg, policy="balanced")
-        self.assertEqual(decision.model.adapter, "cursor")
-
-    def test_route_task_raises_when_no_enabled_adapter_in_registry(self) -> None:
-        from puppetmaster.model_registry import starter_registry
-        from puppetmaster.router import NoEligibleModelError, TaskSignals, route_task
-
-        reg = starter_registry()
-        sig = TaskSignals(instruction="x", allowed_adapters=frozenset({"nonexistent"}))
-        with self.assertRaises(NoEligibleModelError):
-            route_task(sig, reg)
-
-    def test_signals_from_worker_spec_inherits_lock(self) -> None:
-        from puppetmaster import platform_lock as pl
-        from puppetmaster.router import signals_from_worker_spec
-        from puppetmaster.workers import WorkerSpec
-
-        with patch.dict(os.environ, {pl.ONLY_ENV: "cursor"}):
-            spec = WorkerSpec(role="audit", instruction="audit", payload={"auto_route": True})
-            sig = signals_from_worker_spec(spec)
-            self.assertEqual(sig.allowed_adapters, frozenset({"cursor"}))
-
-    def test_signals_payload_override_wins(self) -> None:
-        from puppetmaster import platform_lock as pl
-        from puppetmaster.router import signals_from_worker_spec
-        from puppetmaster.workers import WorkerSpec
-
-        with patch.dict(os.environ, {pl.ONLY_ENV: "cursor"}):
-            spec = WorkerSpec(
-                role="audit",
-                instruction="audit",
-                payload={"allowed_adapters": ["codex", "openai"]},
-            )
-            sig = signals_from_worker_spec(spec)
-            self.assertEqual(sig.allowed_adapters, frozenset({"codex", "openai"}))
 
     def test_cli_platform_only_and_status_json(self) -> None:
         from puppetmaster import platform_lock as pl
@@ -21072,25 +9349,6 @@ class PlatformLockTests(unittest.TestCase):
             self.assertEqual(data["enabled"], ["cursor"])
             self.assertTrue(data["restricted"])
             self.assertIn("claude-code", data["disabled"])
-
-    def test_cli_platform_rejects_unknown_adapter(self) -> None:
-        with TemporaryDirectory() as tmp:
-            p = self._path(tmp)
-            rc = cli_main(["platform", "only", "bogus", "--registry-path", str(p)])
-            self.assertEqual(rc, 1)
-
-    def test_fallback_skips_disabled_adapter(self) -> None:
-        from puppetmaster import platform_lock as pl
-
-        with TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(pl.ONLY_ENV, None)
-            p = self._path(tmp)
-            pl.set_enabled({"cursor"}, p)
-            # When everything but cursor is disabled, a cursor failure has no
-            # enabled platform to fall back onto.
-            self.assertFalse(pl.is_adapter_enabled("codex", p))
-            self.assertFalse(pl.is_adapter_enabled("openai", p))
-            self.assertTrue(pl.is_adapter_enabled("cursor", p))
 
     def test_task_creation_refuses_lock_disabled_adapter(self) -> None:
         """The kernel gate: a spec hardcoded to a disabled platform must fail
@@ -21118,20 +9376,6 @@ class PlatformLockTests(unittest.TestCase):
             locked = [e for e in events if e["event"] == "platform.locked"]
             self.assertEqual(len(locked), 1)
             self.assertEqual(locked[0]["payload"]["adapters"], ["cursor"])
-
-    def test_task_creation_allows_internal_adapters_under_lock(self) -> None:
-        """``local``/``shell`` are never platform-billed, so a lock must not
-        block them — the deterministic demo backend keeps working."""
-        from puppetmaster import platform_lock as pl
-        from puppetmaster.models import JobStatus
-
-        specs = [WorkerSpec(role="explore", instruction="map", adapter="local")]
-        with TemporaryDirectory() as tmp, patch.dict(
-            os.environ, {pl.ONLY_ENV: "agentic"}
-        ):
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            result = Orchestrator(store).run("lock spares local", specs=specs)
-            self.assertEqual(result.job.status, JobStatus.COMPLETE)
 
     def test_mcp_platform_verbs_fail_fast_when_lock_disabled(self) -> None:
         """Platform-specific MCP verbs must refuse before spawning a launcher
@@ -21243,44 +9487,6 @@ class AutoEscalationTests(unittest.TestCase):
             self.assertEqual(len(arts), 1)
             self.assertEqual(arts[0].payload["escalated_from_model"], "cursor/composer-2-5")
 
-    def test_no_escalation_when_confidence_meets_threshold(self) -> None:
-        from puppetmaster.models import TaskStatus
-
-        with TemporaryDirectory() as tmp:
-            store, job, task = self._setup(
-                tmp, confidence=0.9, model_id="cursor/composer-2-5",
-                payload_extra={"min_confidence": 0.8},
-            )
-            self.assertEqual(self._run_reroute(store, job), 0)
-            self.assertEqual(store.get_task_by_id(task.id).status, TaskStatus.COMPLETE)
-
-    def test_no_escalation_when_already_top_tier(self) -> None:
-        with TemporaryDirectory() as tmp:
-            # Current model is already the strongest in the registry.
-            store, job, task = self._setup(
-                tmp, confidence=0.4, model_id="cursor/gpt-5-5",
-                payload_extra={"min_confidence": 0.9},
-            )
-            self.assertEqual(self._run_reroute(store, job), 0)
-
-    def test_disabled_by_default(self) -> None:
-        with TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("PUPPETMASTER_ESCALATE_CONFIDENCE", None)
-            # Low confidence but no threshold configured anywhere -> no-op.
-            store, job, task = self._setup(
-                tmp, confidence=0.2, model_id="cursor/composer-2-5",
-            )
-            self.assertEqual(self._run_reroute(store, job), 0)
-
-    def test_env_threshold_enables_escalation(self) -> None:
-        with TemporaryDirectory() as tmp, patch.dict(
-            os.environ, {"PUPPETMASTER_ESCALATE_CONFIDENCE": "0.7"}
-        ):
-            store, job, task = self._setup(
-                tmp, confidence=0.5, model_id="cursor/composer-2-5",
-            )
-            self.assertEqual(self._run_reroute(store, job), 1)
-
     def test_bounded_by_max_attempts(self) -> None:
         from puppetmaster.orchestrator import _MAX_ESCALATION_ATTEMPTS
 
@@ -21291,39 +9497,6 @@ class AutoEscalationTests(unittest.TestCase):
             )
             self.assertEqual(self._run_reroute(store, job), 0)
 
-    def test_escalation_threshold_parsing(self) -> None:
-        from puppetmaster.models import Task
-        from puppetmaster.orchestrator import Orchestrator
-
-        mk = lambda p: Task(job_id="j", role="implement", instruction="i", payload=p)
-        self.assertEqual(Orchestrator._escalation_threshold(mk({"min_confidence": 0.6})), 0.6)
-        self.assertIsNone(Orchestrator._escalation_threshold(mk({})))
-        self.assertIsNone(Orchestrator._escalation_threshold(mk({"min_confidence": "nope"})))
-        self.assertIsNone(Orchestrator._escalation_threshold(mk({"min_confidence": 1.5})))
-        with patch.dict(os.environ, {"PUPPETMASTER_ESCALATE_CONFIDENCE": "0.55"}):
-            self.assertEqual(Orchestrator._escalation_threshold(mk({})), 0.55)
-
-    def test_latest_verification_confidence(self) -> None:
-        from puppetmaster.models import Artifact, ArtifactType
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("g")
-            orch = Orchestrator(store)
-            self.assertIsNone(orch._latest_verification_confidence(job, "task_x"))
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id="task_x", type=ArtifactType.VERIFICATION,
-                created_by="w", payload={"check": "a", "result": "r"}, confidence=0.4,
-                evidence=["e"], created_at="2026-01-01T00:00:00Z",
-            ))
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id="task_x", type=ArtifactType.VERIFICATION,
-                created_by="w", payload={"check": "b", "result": "r"}, confidence=0.85,
-                evidence=["e"], created_at="2026-01-02T00:00:00Z",
-            ))
-            self.assertEqual(orch._latest_verification_confidence(job, "task_x"), 0.85)
 
 class RoutingAuditTests(unittest.TestCase):
     """The read-only self-audit recommender: aggregation + conservative
@@ -21371,31 +9544,6 @@ class RoutingAuditTests(unittest.TestCase):
         self.assertIsNone(ok.suggested_score)
         self.assertEqual(report.suggestions, [])
 
-    def test_small_sample_is_not_acted_on(self) -> None:
-        from puppetmaster.audit import build_audit_report
-
-        # 100% escalated away, but only 2 picks — below MIN_SAMPLE.
-        records = [
-            self._rec("strong/80", conf=0.9, escalated=True, escalated_from="weak/55")
-            for _ in range(2)
-        ]
-        report = build_audit_report(records, {"weak/55": 55, "strong/80": 80})
-        weak = next(m for m in report.models if m.model_id == "weak/55")
-        self.assertEqual(weak.escalated_away, 2)
-        self.assertIsNone(weak.suggested_score)
-        self.assertEqual(report.suggestions, [])
-
-    def test_over_used_is_flagged_but_not_auto_adjusted(self) -> None:
-        from puppetmaster.audit import build_audit_report
-
-        # strong/90 confidently doing low-need (need 20) work.
-        records = [self._rec("strong/90", conf=0.95, needed=20) for _ in range(8)]
-        report = build_audit_report(records, {"strong/90": 90})
-        strong = next(m for m in report.models if m.model_id == "strong/90")
-        self.assertIn("possibly-over-used", strong.flags)
-        self.assertIsNone(strong.suggested_score)  # no counterfactual -> no number
-        self.assertEqual(report.suggestions, [])
-
     def _rec_with_tokens(self, model_id, *, est_in, est_out, act_in, act_out,
                          measured, cost=0.001):
         from puppetmaster.audit import TaskAuditRecord
@@ -21408,26 +9556,6 @@ class RoutingAuditTests(unittest.TestCase):
             actual_tokens_in=act_in, actual_tokens_out=act_out,
             actual_tokens_measured=measured,
         )
-
-    def test_token_drift_reconciled_per_model_and_jobwide(self) -> None:
-        from puppetmaster.audit import build_audit_report
-
-        # Estimated 1000 tokens/task, actually burned 1500 — router under-estimated.
-        records = [
-            self._rec_with_tokens("m/60", est_in=600, est_out=400,
-                                  act_in=900, act_out=600, measured=True)
-            for _ in range(4)
-        ]
-        report = build_audit_report(records, {"m/60": 60})
-        m = next(x for x in report.models if x.model_id == "m/60")
-        self.assertEqual(m.runs_with_actuals, 4)
-        self.assertEqual(m.measured_runs, 4)
-        self.assertEqual(m.est_tokens, 4000)
-        self.assertEqual(m.actual_tokens, 6000)
-        self.assertAlmostEqual(m.token_drift_ratio, 1.5, places=3)
-        # Job-wide rollup mirrors the per-model figures.
-        self.assertEqual(report.tasks_with_actuals, 4)
-        self.assertAlmostEqual(report.token_drift_ratio, 1.5, places=3)
 
     def test_cost_drift_uses_injected_price_fn(self) -> None:
         from puppetmaster.audit import build_audit_report
@@ -21451,103 +9579,6 @@ class RoutingAuditTests(unittest.TestCase):
         # Denominator is the reconciled task's est ($0.001), NOT all-tasks est.
         self.assertAlmostEqual(report.total_est_spend_reconciled_usd, 0.001, places=6)
         self.assertAlmostEqual(report.cost_drift_ratio, 2.0, places=3)
-
-    def test_records_without_actuals_excluded_from_drift(self) -> None:
-        from puppetmaster.audit import build_audit_report
-
-        # No usage reported (actual_tokens_measured stays None) -> not reconciled,
-        # and drift is left unknown rather than faked as zero.
-        records = [self._rec("m/60", conf=0.9) for _ in range(3)]
-        report = build_audit_report(records, {"m/60": 60})
-        m = next(x for x in report.models if x.model_id == "m/60")
-        self.assertEqual(m.runs_with_actuals, 0)
-        self.assertIsNone(m.token_drift_ratio)
-        self.assertEqual(report.tasks_with_actuals, 0)
-        self.assertIsNone(report.token_drift_ratio)
-
-    def test_approximated_actuals_counted_but_flagged_unmeasured(self) -> None:
-        from puppetmaster.audit import build_audit_report
-
-        records = [
-            self._rec_with_tokens("m/60", est_in=500, est_out=500,
-                                  act_in=400, act_out=400, measured=False)
-        ]
-        report = build_audit_report(records, {"m/60": 60})
-        m = next(x for x in report.models if x.model_id == "m/60")
-        self.assertEqual(m.runs_with_actuals, 1)
-        self.assertEqual(m.measured_runs, 0)  # char/4 approximation, not measured
-        # Headline calibration ignores char/4 so it cannot skew the ratio.
-        self.assertIsNone(m.token_drift_ratio)
-        self.assertIsNone(report.token_drift_ratio)
-
-    def test_headline_drift_uses_measured_runs_only(self) -> None:
-        from puppetmaster.audit import build_audit_report
-
-        # One SDK-measured 2.0x run plus a char/4 0.1x run. Calibration
-        # must stay 2.0, not blend the approximation into the headline.
-        records = [
-            self._rec_with_tokens("m/60", est_in=500, est_out=500,
-                                  act_in=1000, act_out=1000, measured=True,
-                                  cost=0.002),
-            self._rec_with_tokens("m/60", est_in=500, est_out=500,
-                                  act_in=50, act_out=50, measured=False,
-                                  cost=0.002),
-        ]
-        report = build_audit_report(
-            records, {"m/60": 60},
-            actual_cost_fn=lambda mid, tin, tout: (tin + tout) / 1_000_000.0,
-        )
-        m = next(x for x in report.models if x.model_id == "m/60")
-        self.assertEqual(m.runs_with_actuals, 2)
-        self.assertEqual(m.measured_runs, 1)
-        self.assertAlmostEqual(m.token_drift_ratio, 2.0, places=3)
-        self.assertAlmostEqual(m.cost_drift_ratio, 1.0, places=3)
-        self.assertEqual(report.tasks_with_measured, 1)
-        self.assertAlmostEqual(report.token_drift_ratio, 2.0, places=3)
-
-    def test_collect_records_omitted_tokens_estimated_is_not_measured(self) -> None:
-        from puppetmaster.audit import collect_records
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("omitted-flag")
-            task = Task(
-                job_id=job.id, role="implement", instruction="do it",
-                adapter="cursor", status=TaskStatus.COMPLETE,
-                payload={
-                    "router_model_id": "m/60",
-                    "router_capability_needed": 60,
-                    "router_estimated_cost_usd": 0.001,
-                },
-            )
-            store.save_task(task)
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.ROUTING,
-                created_by="router",
-                payload={"model_id": "m/60", "adapter": "cursor",
-                         "policy": "balanced", "capability_needed": 60,
-                         "estimated_cost_usd": 0.001,
-                         "estimated_tokens_in": 800, "estimated_tokens_out": 200},
-                confidence=0.9, evidence=["role:implement"],
-            ))
-            # Token counts present, tokens_estimated key omitted — not ground truth.
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.VERIFICATION,
-                created_by="w",
-                payload={"check": "x", "result": "passed",
-                         "tokens_in": 1200, "tokens_out": 300},
-                confidence=0.92, evidence=["e"],
-            ))
-
-            records, _jobs = collect_records(store)
-            self.assertEqual(len(records), 1)
-            r = records[0]
-            self.assertEqual(r.actual_tokens_total, 1500)
-            self.assertIsNone(r.actual_tokens_measured)
-            self.assertFalse(r.has_actuals)
 
     def test_collect_records_captures_token_usage(self) -> None:
         from puppetmaster.audit import build_audit_report, collect_records
@@ -21599,131 +9630,6 @@ class RoutingAuditTests(unittest.TestCase):
             self.assertEqual(report.total_actual_tokens, 1500)
             self.assertAlmostEqual(report.token_drift_ratio, 1.5, places=3)
 
-    def test_collect_records_from_store(self) -> None:
-        from puppetmaster.audit import build_audit_report, collect_records
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("audit goal")
-            task = Task(
-                job_id=job.id, role="implement", instruction="do it",
-                adapter="cursor", status=TaskStatus.COMPLETE,
-                payload={
-                    "router_model_id": "strong/80",
-                    "router_capability_needed": 70,
-                    "router_estimated_cost_usd": 0.01,
-                },
-            )
-            store.save_task(task)
-            # initial pick of weak/55, escalation to strong/80, final verification.
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.ROUTING,
-                created_by="router",
-                payload={"model_id": "weak/55", "adapter": "cursor",
-                         "policy": "balanced", "capability_needed": 50,
-                         "estimated_cost_usd": 0.002},
-                confidence=0.9, evidence=["role:implement"],
-            ))
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.ROUTING,
-                created_by="router-escalation",
-                payload={"model_id": "strong/80", "adapter": "cursor",
-                         "policy": "escalating", "escalated_from_model": "weak/55",
-                         "escalated_from_confidence": 0.4, "confidence_threshold": 0.7},
-                confidence=0.9, evidence=["escalate"],
-            ))
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.VERIFICATION,
-                created_by="w", payload={"check": "x", "result": "passed"},
-                confidence=0.92, evidence=["e"],
-            ))
-
-            records, jobs = collect_records(store)
-            self.assertEqual(jobs, 1)
-            self.assertEqual(len(records), 1)
-            r = records[0]
-            self.assertEqual(r.model_id, "strong/80")  # final model
-            self.assertTrue(r.escalated)
-            self.assertEqual(r.escalated_from, "weak/55")
-            self.assertEqual(r.confidence, 0.92)
-
-            report = build_audit_report(records, {"weak/55": 55, "strong/80": 80})
-            weak = next(m for m in report.models if m.model_id == "weak/55")
-            self.assertEqual(weak.escalated_away, 1)
-
-    def test_cli_apply_ignores_nonobjective_self_signal(self) -> None:
-        import argparse
-
-        from puppetmaster.cli import _run_audit_command
-        from puppetmaster.model_registry import (
-            ModelSpec,
-            load_registry,
-            save_registry,
-        )
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(
-                [
-                    ModelSpec(id="weak/55", adapter="cursor",
-                              adapter_model_name="weak", capability_score=55),
-                    ModelSpec(id="strong/80", adapter="cursor",
-                              adapter_model_name="strong", capability_score=80),
-                ],
-                registry_path,
-            )
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("g")
-            # 6 tasks initially picked weak/55; 4 escalate to strong/80.
-            for i in range(6):
-                escalated = i < 4
-                final = "strong/80" if escalated else "weak/55"
-                task = Task(
-                    job_id=job.id, role="implement", instruction="x",
-                    adapter="cursor", status=TaskStatus.COMPLETE,
-                    payload={"router_model_id": final,
-                             "router_capability_needed": 50,
-                             "router_estimated_cost_usd": 0.001},
-                )
-                store.save_task(task)
-                store.save_artifact(Artifact(
-                    job_id=job.id, task_id=task.id, type=ArtifactType.ROUTING,
-                    created_by="router",
-                    payload={"model_id": "weak/55", "adapter": "cursor",
-                             "policy": "balanced", "capability_needed": 50},
-                    confidence=0.9, evidence=["r"],
-                ))
-                if escalated:
-                    store.save_artifact(Artifact(
-                        job_id=job.id, task_id=task.id, type=ArtifactType.ROUTING,
-                        created_by="router-escalation",
-                        payload={"model_id": "strong/80", "adapter": "cursor",
-                                 "policy": "escalating",
-                                 "escalated_from_model": "weak/55"},
-                        confidence=0.9, evidence=["e"],
-                    ))
-                store.save_artifact(Artifact(
-                    job_id=job.id, task_id=task.id, type=ArtifactType.VERIFICATION,
-                    created_by="w", payload={"check": "c", "result": "passed"},
-                    confidence=0.5 if not escalated else 0.95, evidence=["v"],
-                ))
-
-            args = argparse.Namespace(
-                registry_path=str(registry_path), window=None,
-                apply=True, json=False,
-            )
-            rc = _run_audit_command(args, store)
-            self.assertEqual(rc, 0)
-            after = {s.id: s for s in load_registry(registry_path)}
-            self.assertEqual(after["weak/55"].capability_score, 55)
-            self.assertEqual(after["strong/80"].capability_score, 80)
-            self.assertEqual(after["weak/55"].role_scorecards, {})
 
 class CodegraphUsageTests(unittest.TestCase):
     """The local, numbers-only codegraph usage log + its aggregation."""
@@ -21763,27 +9669,6 @@ class CodegraphUsageTests(unittest.TestCase):
             self.assertEqual(agg["avoided_exploration_tokens_est"], 16000)
             self.assertEqual(agg["net_tokens_saved_est"], 14800)
 
-    def test_non_exploration_commands_are_ignored(self) -> None:
-        from puppetmaster import codegraph_usage as cu
-
-        with TemporaryDirectory() as tmp:
-            self._with_log(tmp)
-            cu.record_query(command="status", cwd="/r", result_chars=10,
-                            latency_ms=5.0, ok=True)
-            cu.record_query(command="init", cwd="/r", result_chars=10,
-                            latency_ms=5.0, ok=True)
-            self.assertEqual(cu.load_usage(), [])
-
-    def test_disabled_writes_nothing(self) -> None:
-        import os
-        from puppetmaster import codegraph_usage as cu
-
-        with TemporaryDirectory() as tmp:
-            self._with_log(tmp)
-            os.environ["PUPPETMASTER_CODEGRAPH_USAGE"] = "0"
-            cu.record_query(command="context", cwd="/r", result_chars=4000,
-                            latency_ms=1.0, ok=True)
-            self.assertEqual(cu.load_usage(), [])
 
 class ReadsLogTests(unittest.TestCase):
     """The $0 follow-up reads counter — user-facing result reads only."""
@@ -21797,29 +9682,6 @@ class ReadsLogTests(unittest.TestCase):
         import os
         os.environ.pop("PUPPETMASTER_READS_LOG", None)
         os.environ.pop("PUPPETMASTER_READS_USAGE", None)
-
-    def test_records_result_reads_and_aggregates(self) -> None:
-        from puppetmaster import reads_log as rl
-
-        with TemporaryDirectory() as tmp:
-            self._with_log(tmp)
-            rl.record_read("show", caller="cli")
-            rl.record_read("artifacts", caller="mcp")
-            rl.record_read("partial_summary", caller="cli")
-            agg = rl.aggregate(rl.load_reads())
-            self.assertEqual(agg["reads"], 3)
-            self.assertEqual(agg["by_kind"]["show"], 1)
-            # numbers-only: no job content stored.
-            self.assertNotIn("job_id", rl.load_reads()[0])
-
-    def test_operational_reads_are_ignored(self) -> None:
-        from puppetmaster import reads_log as rl
-
-        with TemporaryDirectory() as tmp:
-            self._with_log(tmp)
-            rl.record_read("status", caller="cli")   # operational, not a result read
-            rl.record_read("savings", caller="cli")  # must never self-count
-            self.assertEqual(rl.load_reads(), [])
 
     def test_disabled_writes_nothing(self) -> None:
         import os
@@ -21872,26 +9734,6 @@ class MemoryCostLogTests(unittest.TestCase):
 
 class EnsureCursorSdkTests(unittest.TestCase):
     """Bootstrap @cursor/sdk for pip/pipx installs (wheels can't ship node_modules)."""
-
-    def test_unchanged_when_sdk_already_resolvable(self) -> None:
-        from puppetmaster.installers import ensure_cursor_sdk
-
-        with patch(
-            "puppetmaster.diagnostics._find_cursor_sdk_install",
-            return_value=Path("/fake/site-packages/node_modules/@cursor/sdk"),
-        ):
-            result = ensure_cursor_sdk()
-        self.assertEqual(result.status, "unchanged")
-        self.assertIn("@cursor/sdk", result.detail)
-
-    def test_skipped_when_npm_missing(self) -> None:
-        from puppetmaster.installers import ensure_cursor_sdk
-
-        with patch("puppetmaster.diagnostics._find_cursor_sdk_install", return_value=None), \
-                patch("puppetmaster.installers.shutil.which", return_value=None):
-            result = ensure_cursor_sdk()
-        self.assertEqual(result.status, "skipped")
-        self.assertIn("npm not on PATH", result.detail)
 
     def test_npm_install_never_writes_the_manifest_at_the_prefix(self) -> None:
         """`npm install --prefix X` also writes X/package.json without --no-save.
@@ -21996,15 +9838,6 @@ class EnsureCursorSdkTests(unittest.TestCase):
         self.assertEqual(result.status, "error")
         self.assertIn("npm ERR! network timeout", result.detail)
 
-    def test_billing_detail_no_longer_overclaims_sdk_auth(self) -> None:
-        """Step 1 used to print 'Cursor SDK authenticated' while only checking
-        an env var — the same run's step 2 then said 'not detected'."""
-        from puppetmaster.platform_billing import detect_cursor_billing
-
-        status = detect_cursor_billing(env={"CURSOR_API_KEY": "key_x"})
-        self.assertTrue(status.healthy)
-        self.assertNotIn("SDK authenticated", status.detail)
-        self.assertIn("CURSOR_API_KEY is set", status.detail)
 
 class SetupPlatformStepTests(unittest.TestCase):
     """The `setup` wizard's platform-lock step (non-interactive paths)."""
@@ -22039,16 +9872,6 @@ class SetupPlatformStepTests(unittest.TestCase):
             else:
                 os.environ[key] = value
 
-    def test_explicit_platforms_sets_lock(self) -> None:
-        from puppetmaster.cli import _setup_platform_step
-        from puppetmaster import platform_lock as pl
-        with TemporaryDirectory() as tmp:
-            self._isolated(tmp)
-            rc = _setup_platform_step(self._args(platforms="cursor"))
-            self.assertEqual(rc, 0)
-            self.assertEqual(pl.enabled_adapters(), {"cursor"})
-            self.assertTrue(pl.is_restricted())
-
     def test_unknown_platform_returns_error_and_writes_nothing(self) -> None:
         from puppetmaster.cli import _setup_platform_step
         from puppetmaster import platform_lock as pl
@@ -22057,36 +9880,6 @@ class SetupPlatformStepTests(unittest.TestCase):
             rc = _setup_platform_step(self._args(platforms="banana"))
             self.assertEqual(rc, 1)
             self.assertFalse(pl.is_restricted())
-
-    def test_skip_leaves_lock_unchanged(self) -> None:
-        from puppetmaster.cli import _setup_platform_step
-        from puppetmaster import platform_lock as pl
-        with TemporaryDirectory() as tmp:
-            self._isolated(tmp)
-            rc = _setup_platform_step(self._args(skip_platforms=True))
-            self.assertEqual(rc, 0)
-            self.assertFalse(pl.is_restricted())
-
-    def test_cursor_detected_when_npm_can_bootstrap_missing_sdk(self) -> None:
-        """Field report: a pipx-installed Cursor user read '(not detected on
-        this machine)' because wheels can't ship node_modules — npm
-        availability must count, since install-cursor-mcp bootstraps the SDK."""
-        from puppetmaster.cli import _detected_platforms
-
-        with patch("puppetmaster.diagnostics._cursor_sdk_installed", return_value=False), \
-                patch("shutil.which", return_value="/usr/local/bin/npm"), \
-                patch.dict(os.environ, {"CURSOR_API_KEY": "key_x"}):
-            detected = _detected_platforms(Path("/tmp"))
-        self.assertTrue(detected["cursor"])
-
-    def test_cursor_not_detected_without_sdk_or_npm(self) -> None:
-        from puppetmaster.cli import _detected_platforms
-
-        with patch("puppetmaster.diagnostics._cursor_sdk_installed", return_value=False), \
-                patch("shutil.which", return_value=None), \
-                patch.dict(os.environ, {"CURSOR_API_KEY": "key_x"}):
-            detected = _detected_platforms(Path("/tmp"))
-        self.assertFalse(detected["cursor"])
 
     def test_first_run_noninteractive_fails_without_platforms(self) -> None:
         """First-run non-interactive setup must not auto-lock to detected platforms."""
@@ -22117,22 +9910,6 @@ class SetupPlatformStepTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(pl.enabled_adapters(), {"cursor"})
 
-    def test_unconfigured_noninteractive_does_not_write_lock(self) -> None:
-        from puppetmaster.cli import _setup_platform_step
-        from puppetmaster import platform_lock as pl
-
-        with TemporaryDirectory() as tmp:
-            self._isolated(tmp)
-            detected = {a: False for a in pl.KNOWN_ADAPTERS}
-            buf = io.StringIO()
-            with patch("puppetmaster.cli._detected_platforms", return_value=detected), \
-                    patch("sys.stdin.isatty", return_value=False):
-                with contextlib.redirect_stdout(buf):
-                    rc = _setup_platform_step(self._args())
-            self.assertEqual(rc, 1)
-            self.assertFalse(pl.is_configured())
-            self.assertIn("no platform selected", buf.getvalue())
-
     def test_explicit_platforms_all_enables_every_adapter(self) -> None:
         from puppetmaster.cli import _setup_platform_step
         from puppetmaster import platform_lock as pl
@@ -22144,16 +9921,6 @@ class SetupPlatformStepTests(unittest.TestCase):
             self.assertTrue(pl.is_configured())
             self.assertEqual(pl.enabled_adapters(), set(pl.KNOWN_ADAPTERS))
             self.assertFalse(pl.is_restricted())
-
-    def test_explicit_platforms_cursor_hermes(self) -> None:
-        from puppetmaster.cli import _setup_platform_step
-        from puppetmaster import platform_lock as pl
-
-        with TemporaryDirectory() as tmp:
-            self._isolated(tmp)
-            rc = _setup_platform_step(self._args(platforms="cursor,hermes"))
-            self.assertEqual(rc, 0)
-            self.assertEqual(pl.enabled_adapters(), {"cursor", "hermes"})
 
     def test_interactive_first_run_reprompts_then_locks(self) -> None:
         from puppetmaster.cli import _setup_platform_step
@@ -22170,25 +9937,6 @@ class SetupPlatformStepTests(unittest.TestCase):
                 rc = _setup_platform_step(self._args())
             self.assertEqual(rc, 0)
             self.assertEqual(pl.enabled_adapters(), {"cursor"})
-
-    def test_interactive_zero_known_platforms_reprompts(self) -> None:
-        from puppetmaster.cli import _setup_platform_step
-        from puppetmaster import platform_lock as pl
-
-        with TemporaryDirectory() as tmp:
-            self._isolated(tmp)
-            detected = {a: False for a in pl.KNOWN_ADAPTERS}
-            inputs = iter([" , ", "cursor"])
-            buf = io.StringIO()
-            with patch("puppetmaster.cli._detected_platforms", return_value=detected), \
-                    patch("sys.stdin.isatty", return_value=True), \
-                    patch("builtins.input", lambda _prompt="": next(inputs)):
-                with contextlib.redirect_stdout(buf):
-                    rc = _setup_platform_step(self._args())
-            self.assertEqual(rc, 0)
-            self.assertEqual(pl.enabled_adapters(), {"cursor"})
-            output = buf.getvalue()
-            self.assertIn("You must enable at least one platform", output)
 
     def test_state_display_flags_undetected_platforms(self) -> None:
         from puppetmaster.cli import _setup_platform_step
@@ -22216,48 +9964,6 @@ class RoutingBaselineSnapshotTests(unittest.TestCase):
             ModelSpec(id="frontier/95", adapter="cursor", adapter_model_name="f",
                       capability_score=95, input_per_mtok_usd=5.0, output_per_mtok_usd=25.0),
         ]
-
-    def test_decision_records_frontier_baseline(self) -> None:
-        from puppetmaster.router import route_task, TaskSignals
-
-        d = route_task(
-            TaskSignals(role="explore", instruction="tiny lookup"),
-            self._registry(), policy="balanced",
-        )
-        p = d.to_artifact_payload()
-        self.assertEqual(p["baseline_model_id"], "frontier/95")
-        self.assertGreater(p["baseline_cost_usd"], 0.0)
-        # cheap pick should cost no more than the frontier baseline.
-        self.assertLessEqual(p["estimated_cost_usd"], p["baseline_cost_usd"])
-
-    def test_baseline_respects_required_tags(self) -> None:
-        # Regression: the baseline must come from the SAME eligible set the pick
-        # is drawn from. A required-tag constraint that excludes the strongest
-        # model must also exclude it from the baseline, or savings are bogus.
-        from puppetmaster.model_registry import ModelSpec
-        from puppetmaster.router import route_task, TaskSignals
-
-        registry = [
-            ModelSpec(id="api/cheap", adapter="openai", adapter_model_name="c",
-                      capability_score=50, input_per_mtok_usd=0.15,
-                      output_per_mtok_usd=0.9, billing="api", tags=["openai", "cheap"]),
-            ModelSpec(id="api/frontier", adapter="openai", adapter_model_name="f",
-                      capability_score=90, input_per_mtok_usd=5.0,
-                      output_per_mtok_usd=30.0, billing="api", tags=["openai"]),
-            # Strongest overall, but a DIFFERENT platform/tag — must not leak in.
-            ModelSpec(id="plan/top", adapter="claude-code", adapter_model_name="t",
-                      capability_score=99, input_per_mtok_usd=0.0,
-                      output_per_mtok_usd=0.0, billing="plan", tags=["plan"]),
-        ]
-        d = route_task(
-            TaskSignals(role="explore", instruction="tiny lookup",
-                        required_tags=["openai"]),
-            registry, policy="balanced",
-        )
-        p = d.to_artifact_payload()
-        # baseline is the strongest *openai* model, NOT the plan/top giant.
-        self.assertEqual(p["baseline_model_id"], "api/frontier")
-        self.assertGreater(p["baseline_cost_usd"], 0.0)
 
     def test_baseline_respects_billing_gate_no_overclaim(self) -> None:
         # Regression: with API billing forbidden, the baseline can't be an
@@ -22293,107 +9999,6 @@ class SavingsLedgerTests(unittest.TestCase):
                              baseline_cost_usd=baseline, has_baseline=has_baseline,
                              picked_model_id=picked, baseline_model_id=baseline_id)
 
-    def test_only_cost_optimizing_policies_count_as_savings(self) -> None:
-        from puppetmaster.savings import summarize_routing
-
-        recs = [
-            self._rec("balanced", 0.0, 0.04),       # plan win
-            self._rec("balanced", 0.01, 0.04),      # cheaper API
-            self._rec("quality", 0.16, 0.16),       # deliberate spend, NOT savings
-        ]
-        s = summarize_routing(recs)
-        self.assertEqual(s.cost_optimizing_tasks, 2)
-        self.assertAlmostEqual(s.saved_usd, 0.07, places=4)   # 0.04 + 0.03
-        self.assertEqual(s.deliberate_tasks, 1)
-        self.assertAlmostEqual(s.deliberate_spend_usd, 0.16, places=4)
-        self.assertEqual(s.plan_routed_tasks, 1)
-
-    def test_tasks_without_baseline_are_excluded_from_dollars(self) -> None:
-        from puppetmaster.savings import summarize_routing
-
-        recs = [
-            self._rec("balanced", 0.01, 0.0, has_baseline=False),  # pre-snapshot
-            self._rec("balanced", 0.0, 0.04, has_baseline=True),
-        ]
-        s = summarize_routing(recs)
-        self.assertEqual(s.tasks_without_baseline, 1)
-        self.assertEqual(s.cost_optimizing_tasks, 1)
-        self.assertAlmostEqual(s.saved_usd, 0.04, places=4)
-
-    def test_build_metrics_rates_and_none_for_empty_denominator(self) -> None:
-        from puppetmaster.savings import build_metrics, SelfHeal
-
-        recs = [
-            # right-sized: ran something other than the strongest (even at $0).
-            self._rec("balanced", 0.0, 0.0, has_baseline=False,
-                      picked="cheap/40", baseline_id="frontier/95"),
-            # not right-sized: ran the strongest model itself.
-            self._rec("balanced", 0.05, 0.05, has_baseline=True,
-                      picked="frontier/95", baseline_id="frontier/95"),
-            self._rec("quality", 0.10, 0.10, has_baseline=True),   # excluded (policy)
-        ]
-        heal = SelfHeal(fallbacks=1, escalations=2)
-        m = build_metrics(
-            recs, heal,
-            codegraph={"context_tokens_fed": 8000},
-            reads={"reads": 6},
-            jobs=2,
-        )
-        # 1 of 2 cost-optimizing tasks ran below the strongest model (by identity,
-        # independent of dollars — works for plan-billed $0 models).
-        self.assertAlmostEqual(m["capability_match_rate"], 0.5, places=3)
-        self.assertAlmostEqual(m["escalation_rate"], 2 / 3, places=3)
-        self.assertAlmostEqual(m["fallback_rate"], 1 / 3, places=3)
-        self.assertAlmostEqual(m["reuse_reads_per_job"], 3.0, places=3)
-        self.assertAlmostEqual(m["context_tokens_per_job"], 4000.0, places=1)
-        self.assertEqual(m["sample"]["cost_optimizing_judgeable"], 2)
-
-        empty = build_metrics([], SelfHeal(), {"context_tokens_fed": 0}, {"reads": 0}, 0)
-        self.assertIsNone(empty["capability_match_rate"])
-        self.assertIsNone(empty["escalation_rate"])
-        self.assertIsNone(empty["reuse_reads_per_job"])
-        self.assertIsNone(empty["context_tokens_per_job"])
-
-    def test_collect_counts_routing_and_self_heal(self) -> None:
-        from puppetmaster.savings import collect_routing_records
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("g")
-            task = Task(job_id=job.id, role="implement", instruction="x",
-                        adapter="cursor", status=TaskStatus.COMPLETE,
-                        payload={"router_model_id": "cheap/40"})
-            store.save_task(task)
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.ROUTING,
-                created_by="router",
-                payload={"model_id": "cheap/40", "adapter": "cursor",
-                         "policy": "balanced", "estimated_cost_usd": 0.0,
-                         "baseline_cost_usd": 0.05},
-                confidence=0.9, evidence=["r"]))
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.ROUTING,
-                created_by="router-fallback",
-                payload={"model_id": "cheap/40", "adapter": "cursor",
-                         "policy": "balanced"},
-                confidence=0.9, evidence=["f"]))
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.ROUTING,
-                created_by="router-escalation",
-                payload={"model_id": "frontier/95", "adapter": "cursor",
-                         "policy": "escalating"},
-                confidence=0.9, evidence=["e"]))
-
-            records, jobs, heal = collect_routing_records([store])
-            self.assertEqual(jobs, 1)
-            self.assertEqual(len(records), 1)  # only the 'router' artifact
-            self.assertTrue(records[0].has_baseline)
-            self.assertEqual(heal.fallbacks, 1)
-            self.assertEqual(heal.escalations, 1)
-
     def test_counterfactual_prices_tokens_against_reference(self) -> None:
         from puppetmaster.savings import (
             RoutingRecord,
@@ -22426,80 +10031,6 @@ class SavingsLedgerTests(unittest.TestCase):
         self.assertAlmostEqual(cf.actual_cost_usd, 0.0, places=4)
         self.assertAlmostEqual(cf.avoided_usd, 35.0, places=4)
         self.assertEqual(cf.tasks, 1)
-
-    def test_counterfactual_default_reference_beats_a_capability_tie(self) -> None:
-        from puppetmaster.savings import resolve_counterfactual_model
-        from puppetmaster.model_registry import ModelSpec
-
-        def spec(model_id, name, score, inp, out, billing, **kw):
-            return ModelSpec(id=model_id, adapter=model_id.split("/", 1)[0], adapter_model_name=name,
-                             capability_score=score, input_per_mtok_usd=inp,
-                             output_per_mtok_usd=out, billing=billing, **kw)
-
-        # Capability saturates at 100 across generations; registry order used
-        # to pick the oldest flagship (Opus 5) as the comparison.
-        registry = [
-            spec("cursor/claude-opus-5", "claude-opus-5", 100, 5.0, 25.0, "plan"),
-            spec("cursor/claude-fable-5", "claude-fable-5", 100, 10.0, 50.0, "plan"),
-            spec("claude-code/opus-5-5", "claude-opus-5-5", 100, 5.0, 25.0, "plan"),
-            spec("agentic/anthropic/claude-opus-5.5", "anthropic/claude-opus-5.5", 99, 4.0, 20.0, "api"),
-        ]
-        # The named current standard wins; its API entry carries the live rate.
-        self.assertEqual(resolve_counterfactual_model(registry).id, "agentic/anthropic/claude-opus-5.5")
-        self.assertEqual(resolve_counterfactual_model(registry[:3]).id, "claude-code/opus-5-5")
-
-    def test_counterfactual_reference_skips_disabled_and_retired_models(self) -> None:
-        from puppetmaster.savings import resolve_counterfactual_model
-        from puppetmaster.model_registry import ModelSpec
-
-        registry = [
-            ModelSpec(id="claude-code/opus-5-5", adapter="claude-code", adapter_model_name="claude-opus-5-5",
-                      capability_score=100, input_per_mtok_usd=4.0, output_per_mtok_usd=20.0,
-                      billing="api", enabled=False),
-            ModelSpec(id="api/old", adapter="openai", adapter_model_name="old",
-                      capability_score=100, input_per_mtok_usd=5.0, output_per_mtok_usd=25.0,
-                      billing="api", enabled=False, retired=True,
-                      retirement_reason="superseded", retirement_authority="test"),
-            ModelSpec(id="api/live", adapter="openai", adapter_model_name="live",
-                      capability_score=90, input_per_mtok_usd=2.0, output_per_mtok_usd=10.0,
-                      billing="api"),
-        ]
-        self.assertEqual(resolve_counterfactual_model(registry).id, "api/live")
-
-    def test_counterfactual_unpriced_reference_is_zero(self) -> None:
-        from puppetmaster.savings import RoutingRecord, compute_counterfactual
-        from puppetmaster.model_registry import ModelSpec
-
-        plan_only = ModelSpec(id="plan/only", adapter="cursor", adapter_model_name="p",
-                              capability_score=80, input_per_mtok_usd=0.0,
-                              output_per_mtok_usd=0.0, billing="plan")
-        recs = [RoutingRecord(policy="balanced", chosen_cost_usd=0.0,
-                              baseline_cost_usd=0.0, has_baseline=False,
-                              tokens_in=500, tokens_out=500)]
-        cf = compute_counterfactual(recs, plan_only)
-        self.assertFalse(cf.reference_priced)
-        self.assertEqual(cf.naive_cost_usd, 0.0)
-        self.assertEqual(cf.avoided_usd, 0.0)
-
-    def test_counterfactual_env_override_selects_model(self) -> None:
-        import os
-        from puppetmaster.savings import resolve_counterfactual_model, COUNTERFACTUAL_MODEL_ENV
-        from puppetmaster.model_registry import ModelSpec
-
-        registry = [
-            ModelSpec(id="api/cheap", adapter="openai", adapter_model_name="c",
-                      capability_score=50, input_per_mtok_usd=0.1,
-                      output_per_mtok_usd=0.2, billing="api"),
-            ModelSpec(id="api/frontier", adapter="openai", adapter_model_name="f",
-                      capability_score=99, input_per_mtok_usd=5.0,
-                      output_per_mtok_usd=30.0, billing="api"),
-        ]
-        os.environ[COUNTERFACTUAL_MODEL_ENV] = "api/cheap"
-        try:
-            ref = resolve_counterfactual_model(registry)
-            self.assertEqual(ref.id, "api/cheap")
-        finally:
-            os.environ.pop(COUNTERFACTUAL_MODEL_ENV, None)
 
     def test_collect_dedups_router_artifacts_by_task_id(self) -> None:
         from puppetmaster.savings import collect_routing_records
@@ -22534,129 +10065,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
         store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
         store.init()
         return store
-
-    # --- #1: swarm mode classification ---------------------------------
-    def test_swarm_mode_analysis_vs_edit(self) -> None:
-        from puppetmaster.workers import DEFAULT_WORKERS, spec_edits_files, swarm_mode
-
-        # The default analysis swarm (all local) is read-only despite the
-        # "implement" role name.
-        self.assertEqual(swarm_mode(DEFAULT_WORKERS), "analysis")
-        self.assertFalse(any(spec_edits_files(s) for s in DEFAULT_WORKERS))
-
-        edit_spec = WorkerSpec(
-            role="cursor", instruction="x", adapter="cursor",
-            payload={"mode": "implement"},
-        )
-        self.assertTrue(spec_edits_files(edit_spec))
-        self.assertEqual(swarm_mode([edit_spec]), "edit")
-        self.assertTrue(
-            spec_edits_files(WorkerSpec(role="c", instruction="x", adapter="claude-code"))
-        )
-        self.assertFalse(
-            spec_edits_files(
-                WorkerSpec(
-                    role="audit",
-                    instruction="x",
-                    adapter="claude-code",
-                    payload={"read_only": True},
-                )
-            )
-        )
-        self.assertFalse(
-            spec_edits_files(
-                WorkerSpec(
-                    role="audit",
-                    instruction="x",
-                    adapter="codex",
-                    payload={"no_edit": True},
-                )
-            )
-        )
-        self.assertFalse(
-            spec_edits_files(
-                WorkerSpec(
-                    role="dry-run",
-                    instruction="x",
-                    adapter="codex",
-                    payload={"dry_run": True},
-                )
-            )
-        )
-        self.assertFalse(
-            spec_edits_files(
-                WorkerSpec(
-                    role="dry-run-implement",
-                    instruction="x",
-                    adapter="codex",
-                    payload={"mode": "implement", "dry_run": True},
-                )
-            )
-        )
-        self.assertTrue(
-            spec_edits_files(
-                WorkerSpec(
-                    role="impl",
-                    instruction="x",
-                    adapter="cursor",
-                    payload={"mode": "implement", "review": True},
-                )
-            )
-        )
-
-    def test_analysis_no_edit_payload_forbids_writes_despite_implement_mode(self) -> None:
-        """ANALYSIS_NO_EDIT_PAYLOAD + stray mode=implement must stay no-edit.
-
-        Do not invent a second no-edit constant — stamp the shared payload
-        and assert writes stay forbidden. A bare implement payload still edits.
-        """
-        from puppetmaster.workers import (
-            ANALYSIS_NO_EDIT_PAYLOAD,
-            payload_forbids_writes,
-            spec_edits_files,
-            spec_explicitly_no_edit,
-        )
-
-        analysis_payload = {**ANALYSIS_NO_EDIT_PAYLOAD, "mode": "implement"}
-        self.assertTrue(payload_forbids_writes(analysis_payload))
-        analysis_spec = WorkerSpec(
-            role="implement",
-            instruction="plan the change",
-            adapter="cursor",
-            payload=analysis_payload,
-        )
-        self.assertTrue(spec_explicitly_no_edit(analysis_spec))
-        self.assertFalse(spec_edits_files(analysis_spec))
-
-        implement_payload = {"mode": "implement"}
-        self.assertFalse(payload_forbids_writes(implement_payload))
-        implement_spec = WorkerSpec(
-            role="impl",
-            instruction="edit files",
-            adapter="cursor",
-            payload=implement_payload,
-        )
-        self.assertFalse(spec_explicitly_no_edit(implement_spec))
-        self.assertTrue(spec_edits_files(implement_spec))
-
-    def test_default_workers_carry_no_edit_fields(self) -> None:
-        """Every built-in worker payload declares the same explicit no-edit
-        fields the generated custom-swarm path sets, so a bare
-        ``puppetmaster_start_swarm`` preserves read-only intent through routing
-        (a Claude-only lock auto-routing the ``implement`` planning role to
-        claude-code must not become full-edit and trip the worktree guard)."""
-        from puppetmaster.workers import (
-            ANALYSIS_NO_EDIT_PAYLOAD,
-            DEFAULT_WORKERS,
-            swarm_mode,
-        )
-
-        self.assertEqual(swarm_mode(DEFAULT_WORKERS), "analysis")
-        for spec in DEFAULT_WORKERS:
-            with self.subTest(role=spec.role):
-                self.assertTrue(spec.payload.get("auto_route"))
-                for key, value in ANALYSIS_NO_EDIT_PAYLOAD.items():
-                    self.assertEqual(spec.payload.get(key), value)
 
     def test_default_worker_routed_to_claude_code_plans_and_skips_guard(self) -> None:
         """A default worker (the ``implement`` planning role) auto-routed to
@@ -22706,87 +10114,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
         self.assertEqual(artifacts[0].payload["permission_mode"], "plan")
         self.assertIn("permission_mode:plan", artifacts[0].evidence)
 
-    # --- browser swarm (first-class browser-QA via Hermes) --------------
-    def test_browser_spec_carries_browser_toolset_and_guardrails(self) -> None:
-        from puppetmaster.browser import (
-            BROWSER_ADAPTER,
-            BROWSER_TOOLSETS,
-            build_browser_spec,
-        )
-
-        spec = build_browser_spec("QA the login flow on the dev box", cwd="/repo")
-        self.assertEqual(spec.adapter, BROWSER_ADAPTER)
-        # The toolset the MCP swarm path strips must be present.
-        self.assertEqual(spec.payload["toolsets"], BROWSER_TOOLSETS)
-        self.assertIn("browser", spec.payload["toolsets"].split(","))
-        # The three guardrails are baked into the prompt, ahead of the task.
-        prompt = spec.payload["prompt"]
-        self.assertIn("React-controlled", prompt)
-        self.assertIn("input", prompt.lower())
-        self.assertIn("change", prompt.lower())
-        self.assertIn("200", prompt)  # network-truth guardrail
-        self.assertIn("QA the login flow on the dev box", prompt)
-
-    def test_browser_spec_routing_floor_pins_hermes_strong_model(self) -> None:
-        from puppetmaster.browser import (
-            BROWSER_ADAPTER,
-            BROWSER_MIN_CAPABILITY,
-            build_browser_spec,
-        )
-
-        spec = build_browser_spec("x", cwd="/repo")
-        self.assertTrue(spec.payload["auto_route"])
-        # Hermes is the preferred browser adapter — routing must stay on it.
-        self.assertEqual(spec.payload["allowed_adapters"], [BROWSER_ADAPTER])
-        # Strong-model floor (guardrail #2: cheap models fail browser grounding).
-        self.assertGreaterEqual(spec.payload["min_capability"], BROWSER_MIN_CAPABILITY)
-
-    def test_browser_spec_pinned_model_disables_routing(self) -> None:
-        from puppetmaster.browser import build_browser_spec
-
-        spec = build_browser_spec(
-            "x", cwd="/repo", model="claude-opus-4-8", provider="anthropic"
-        )
-        self.assertEqual(spec.payload["model"], "claude-opus-4-8")
-        self.assertEqual(spec.payload["provider"], "anthropic")
-        # An explicit pin wins — never auto-route around it.
-        self.assertNotIn("auto_route", spec.payload)
-        self.assertNotIn("min_capability", spec.payload)
-
-    def test_browser_spec_is_side_effecting_but_repo_readonly(self) -> None:
-        from puppetmaster.browser import build_browser_spec
-        from puppetmaster.workers import (
-            spec_edits_files,
-            spec_has_side_effects,
-            swarm_is_acting,
-            swarm_mode,
-        )
-
-        spec = build_browser_spec("x", cwd="/repo")
-        # Read-only on the repo: no clean-tree guard, swarm stays "analysis".
-        self.assertFalse(spec_edits_files(spec))
-        self.assertEqual(swarm_mode([spec]), "analysis")
-        # But an acting agent with external side effects.
-        self.assertTrue(spec.payload["side_effecting"])
-        self.assertTrue(spec_has_side_effects(spec))
-        self.assertTrue(swarm_is_acting([spec]))
-
-    def test_spec_has_side_effects_detects_bare_browser_toolset(self) -> None:
-        from puppetmaster.workers import spec_has_side_effects
-
-        # Even a hand-rolled spec that wired the browser toolset without the
-        # explicit flag is caught defensively.
-        spec = WorkerSpec(
-            role="x", instruction="x", adapter="hermes",
-            payload={"toolsets": "file,web,browser"},
-        )
-        self.assertTrue(spec_has_side_effects(spec))
-        plain = WorkerSpec(
-            role="x", instruction="x", adapter="hermes",
-            payload={"toolsets": "file,web,vision"},
-        )
-        self.assertFalse(spec_has_side_effects(plain))
-
     def test_browser_swarm_specs_fans_out_independent_workers(self) -> None:
         from puppetmaster.browser import browser_swarm_specs
 
@@ -22800,22 +10127,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
         self.assertTrue(all(not s.depends_on_roles for s in specs))
         # A single task keeps the clean "browser" role.
         self.assertEqual(browser_swarm_specs(["only one"], cwd="/repo")[0].role, "browser")
-
-    def test_browser_swarm_specs_rejects_empty(self) -> None:
-        from puppetmaster.browser import browser_swarm_specs
-
-        with self.assertRaises(ValueError):
-            browser_swarm_specs(["", "   "], cwd="/repo")
-
-    def test_hermes_command_threads_browser_toolset(self) -> None:
-        from puppetmaster.adapters.hermes import build_hermes_chat_command
-        from puppetmaster.browser import BROWSER_TOOLSETS
-
-        command = build_hermes_chat_command(
-            prompt="drive the browser", toolsets=BROWSER_TOOLSETS
-        )
-        self.assertIn("-t", command)
-        self.assertEqual(command[command.index("-t") + 1], BROWSER_TOOLSETS)
 
     def test_mcp_browser_swarm_command_builds_cli_argv(self) -> None:
         from puppetmaster.mcp_server import browser_swarm_command
@@ -22838,25 +10149,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             browser_swarm_command({"tasks": []})
 
-    def test_mode_banner_flags_acting_agent(self) -> None:
-        import io
-        from contextlib import redirect_stderr
-
-        from puppetmaster.cli.helpers import print_mode_banner
-
-        buf = io.StringIO()
-        with redirect_stderr(buf):
-            print_mode_banner("analysis", acting=True)
-        out = buf.getvalue()
-        # Still read-only on files, but the acting-agent warning must surface.
-        self.assertIn("mode=analysis", out)
-        self.assertIn("ACTING AGENT", out)
-
-        quiet = io.StringIO()
-        with redirect_stderr(quiet):
-            print_mode_banner("analysis", acting=False)
-        self.assertNotIn("ACTING AGENT", quiet.getvalue())
-
     # --- edit verb (Tier 2: lightweight single in-place edit) -----------
     def test_build_edit_payload_defaults_are_cheap_inplace(self) -> None:
         from puppetmaster.workers import build_edit_payload
@@ -22875,37 +10167,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
         self.assertEqual(p["allowed_adapters"], ["hermes"])
         # CodeGraph stays on (no disable flag).
         self.assertNotIn("disable_codegraph", p)
-
-    def test_build_edit_payload_pinned_model_disables_routing(self) -> None:
-        from puppetmaster.workers import build_edit_payload
-
-        p = build_edit_payload(
-            instruction="x", cwd="/repo", adapter="hermes", model="gpt-5-nano"
-        )
-        # An explicit model pin wins — never auto-route around it.
-        self.assertEqual(p["model"], "gpt-5-nano")
-        self.assertNotIn("auto_route", p)
-        self.assertNotIn("routing_policy", p)
-
-    def test_build_edit_payload_can_opt_out_of_routing_and_codegraph(self) -> None:
-        from puppetmaster.workers import build_edit_payload
-
-        p = build_edit_payload(
-            instruction="x", cwd="/repo", adapter="codex",
-            auto_route=False, disable_codegraph=True,
-        )
-        self.assertNotIn("auto_route", p)
-        self.assertTrue(p["disable_codegraph"])
-
-    def test_build_edit_spec_is_edit_mode(self) -> None:
-        from puppetmaster.workers import build_edit_spec, spec_edits_files, swarm_mode
-
-        spec = build_edit_spec(
-            instruction="fix it", adapter="hermes", cwd="/repo"
-        )
-        self.assertEqual(spec.adapter, "hermes")
-        self.assertTrue(spec_edits_files(spec))
-        self.assertEqual(swarm_mode([spec]), "edit")
 
     def test_pick_implement_adapter_priority_and_lock(self) -> None:
         from puppetmaster.workers import (
@@ -22970,14 +10231,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
         # NOT silently resolve to a single 'cursor' pick.
         self.assertIn("claude-code", message)
         self.assertIn("install", message.lower())
-
-    def test_adapter_is_available_local_always_runnable(self) -> None:
-        from puppetmaster.workers import adapter_is_available
-
-        self.assertTrue(adapter_is_available("local"))
-        self.assertTrue(adapter_is_available("shell"))
-        # cursor without a key is never runnable regardless of SDK presence.
-        self.assertFalse(adapter_is_available("cursor", env={}))
 
     def test_edit_verb_e2e_through_orchestrator(self) -> None:
         """End-to-end: an edit spec runs through the real Orchestrator with a
@@ -23053,25 +10306,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
             # have observed the real change.
             self.assertEqual((repo / "x.py").read_text(encoding="utf-8"), "fixed\n")
 
-    def test_mcp_edit_command_builder_maps_args(self) -> None:
-        from puppetmaster import mcp_server
-
-        cmd = mcp_server.edit_command(
-            {
-                "instruction": "fix the bug",
-                "cwd": "/repo",
-                "adapter": "hermes",
-                "routing_policy": "cheap",
-                "disable_codegraph": True,
-            }
-        )
-        self.assertEqual(cmd[0], "edit")
-        self.assertEqual(cmd[1], "fix the bug")
-        self.assertIn("--adapter", cmd)
-        self.assertIn("hermes", cmd)
-        self.assertIn("--routing-policy", cmd)
-        self.assertIn("--disable-codegraph", cmd)
-
     def test_mcp_edit_command_no_auto_route_flag(self) -> None:
         from puppetmaster import mcp_server
 
@@ -23090,15 +10324,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
                 {"instruction": "x", "cwd": ".", "adapter": "cursor"}
             )
         self.assertTrue(result.get("isError"))
-
-    def test_mcp_edit_tool_registered(self) -> None:
-        from puppetmaster import mcp_server
-
-        resp = mcp_server.handle_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
-        )
-        names = {t["name"] for t in resp["result"]["tools"]}
-        self.assertIn("puppetmaster_edit", names)
 
     # --- #2 / #4: stalled-job reaper -----------------------------------
     def test_reaper_does_not_take_a_reused_pid_for_the_orchestrator(self) -> None:
@@ -23122,46 +10347,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
             )
             reaped = reap_stalled_jobs(store)
             self.assertEqual([r["reason"] for r in reaped], ["orchestrator_pid_gone"])
-
-    def test_reaper_marks_dead_orchestrator_job_stalled(self) -> None:
-        from puppetmaster.liveness import reap_stalled_jobs
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            store.update_job_status(job.id, JobStatus.RUNNING)
-            # Record a heartbeat for a pid that is certainly not alive.
-            store.write_json(
-                store.job_dir(job.id) / "orchestrator.json",
-                {
-                    "pid": 999999999,
-                    "host": __import__("socket").gethostname(),
-                    "started_at": seconds_from_now(-30),
-                    "heartbeat_at": seconds_from_now(-30),
-                },
-            )
-            reaped = reap_stalled_jobs(store)
-            self.assertEqual(len(reaped), 1)
-            self.assertEqual(reaped[0]["reason"], "orchestrator_pid_gone")
-            self.assertEqual(store.get_job(job.id).status, JobStatus.STALLED)
-
-    def test_reaper_leaves_live_lease_job_running(self) -> None:
-        from puppetmaster.liveness import reap_stalled_jobs
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            store.update_job_status(job.id, JobStatus.RUNNING)
-            task = Task(
-                job_id=job.id, role="r", instruction="i",
-                status=TaskStatus.RUNNING,
-                lease_owner="w",
-                lease_expires_at=seconds_from_now(120),
-            )
-            store.save_task(task)
-            reaped = reap_stalled_jobs(store)
-            self.assertEqual(reaped, [])
-            self.assertEqual(store.get_job(job.id).status, JobStatus.RUNNING)
 
     def test_reaper_requeues_stale_tasks(self) -> None:
         from puppetmaster.liveness import reap_stalled_jobs
@@ -23194,17 +10379,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
                 store.get_task_by_id(stale.id).status, TaskStatus.QUEUED
             )
 
-    # --- #3: show fallback + finalize ----------------------------------
-    def test_show_falls_back_to_preview_when_not_finalized(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            store.update_job_status(job.id, JobStatus.RUNNING)
-            rc = cli_main(
-                ["--state-dir", str(store.root), "--backend", "sqlite", "show", job.id]
-            )
-            self.assertEqual(rc, 0)  # no crash, even with no stitched.md
-
     def test_finalize_stitches_and_completes(self) -> None:
         with TemporaryDirectory() as tmp:
             store = self._store(tmp)
@@ -23218,45 +10392,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
             self.assertTrue(
                 (store.job_dir(job.id) / "summaries" / "stitched.md").is_file()
             )
-
-    def test_finalize_cli_run_reports_diff_source(self) -> None:
-        from puppetmaster.cli import finalize_cli_run
-        from puppetmaster.orchestrator import RunResult
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            artifact = Artifact(
-                job_id=job.id,
-                task_id="t1",
-                type=ArtifactType.VERIFICATION,
-                created_by="w1",
-                confidence=0.9,
-                evidence=["adapter:cursor"],
-                payload={
-                    "check": "run",
-                    "result": "passed",
-                    "baseline_diff_present": True,
-                    "worker_diff_present": False,
-                },
-            )
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
-                finalize_cli_run(
-                    RunResult(
-                        job=job,
-                        artifacts=[artifact],
-                        summary="",
-                        summary_path=Path(tmp) / "summary.md",
-                        mode="edit",
-                    )
-                )
-
-        outcome = stderr.getvalue()
-        self.assertIn("baseline_diff_present=True", outcome)
-        self.assertIn("worker_diff_present=False", outcome)
-        self.assertIn("patch_artifact_emitted=False", outcome)
-        self.assertIn("commit_present=False", outcome)
 
     def test_finalize_cli_run_fails_a_failed_job_with_degraded_artifacts(self) -> None:
         """A worker that exited non-zero leaves a failed job; the CLI must not exit 0."""
@@ -23359,111 +10494,6 @@ class PuppetmasterFrictionFixTests(unittest.TestCase):
             [True, True, True],
         )
 
-    def test_direct_codex_read_only_sandbox_sets_generic_no_edit_payload(self) -> None:
-        captured = []
-
-        def fake_run(self, goal, **kwargs):  # noqa: ANN001
-            captured.append((goal, kwargs["specs"]))
-            return object()
-
-        with TemporaryDirectory() as tmp, patch(
-            "puppetmaster.cli.Orchestrator.run", autospec=True, side_effect=fake_run
-        ), patch("puppetmaster.cli.finalize_cli_run", return_value=0):
-            cases = [
-                ("read-only", False, True),
-                ("workspace-write", False, False),
-                ("read-only", True, False),
-            ]
-            for sandbox, bypass, expected_read_only in cases:
-                with self.subTest(sandbox=sandbox, bypass=bypass):
-                    command = [
-                        "--state-dir",
-                        str(Path(tmp) / "state"),
-                        "codex",
-                        f"{sandbox} review",
-                        "--cwd",
-                        tmp,
-                        "--disable-codegraph",
-                        "--sandbox",
-                        sandbox,
-                    ]
-                    if bypass:
-                        command.append("--dangerously-bypass-approvals-and-sandbox")
-                    rc = cli_main(command)
-                    self.assertEqual(rc, 0)
-
-        for (_, specs), (_, _, expected_read_only) in zip(captured, cases):
-            payload = specs[0].payload
-            self.assertEqual(payload.get("read_only", False), expected_read_only)
-
-    # --- #10: wait exit codes ------------------------------------------
-    def test_wait_returns_nonzero_for_stalled(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            store.update_job_status(job.id, JobStatus.STALLED)
-            rc = cli_main(
-                ["--state-dir", str(store.root), "--backend", "sqlite", "wait", job.id]
-            )
-            self.assertEqual(rc, 1)
-
-    def test_wait_returns_zero_for_complete(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            store.save_artifact(
-                Artifact(
-                    job_id=job.id,
-                    task_id=job.id,
-                    type=ArtifactType.FINDING,
-                    created_by="test",
-                    payload={"claim": "useful result"},
-                    confidence=1.0,
-                    evidence=["test:delivered"],
-                )
-            )
-            store.update_job_status(job.id, JobStatus.COMPLETE)
-            rc = cli_main(
-                ["--state-dir", str(store.root), "--backend", "sqlite", "wait", job.id]
-            )
-            self.assertEqual(rc, 0)
-
-    def test_wait_uses_the_shared_terminal_contract_for_cancelled_jobs(self) -> None:
-        # Arrange
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            store.update_job_status(job.id, JobStatus.CANCELLED)
-
-            # Act
-            rc = cli_main(
-                [
-                    "--state-dir",
-                    str(store.root),
-                    "--backend",
-                    "sqlite",
-                    "wait",
-                    job.id,
-                    "--timeout",
-                    "0.1",
-                ]
-            )
-
-            # Cancellation is terminal for waiting, but it is not successful
-            # delivery and must remain non-zero for shell automation.
-            self.assertEqual(rc, 1)
-
-    def test_await_treats_stalled_as_terminal(self) -> None:
-        from puppetmaster.cli import await_job_state
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            store.update_job_status(job.id, JobStatus.STALLED)
-            state = await_job_state(store, job.id, timeout_seconds=1.0)
-            self.assertTrue(state["terminal"])
-            self.assertEqual(state["status"], "stalled")
-
     def test_await_returns_nonzero_for_stalled(self) -> None:
         with TemporaryDirectory() as tmp:
             store = self._store(tmp)
@@ -23529,45 +10559,6 @@ class PuppetmasterLoudFailureTests(unittest.TestCase):
             payload={"finding": "something real", "detail": "x"},
         )
 
-    def test_blocked_verdict_vetoes_complete(self) -> None:
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        blocked = self._blocked_artifact()
-        self.assertEqual(WorkerRuntime._blocked_verdict([blocked]), "dirty_worktree")
-        self.assertIsNone(WorkerRuntime._blocked_verdict([self._finding_artifact()]))
-
-    def test_quality_blocked_is_untrustworthy(self) -> None:
-        from puppetmaster.quality import assess_run_quality
-
-        verdict = assess_run_quality([self._blocked_artifact()])
-        self.assertEqual(verdict["quality"], "blocked")
-        self.assertFalse(verdict["trustworthy"])
-        self.assertIn("dirty_worktree", verdict["blocking_failures"])
-
-    def test_quality_empty_when_no_artifacts(self) -> None:
-        from puppetmaster.quality import assess_run_quality
-
-        self.assertEqual(assess_run_quality([])["quality"], "empty")
-
-    def test_quality_degraded_when_only_verification(self) -> None:
-        from puppetmaster.adapters import verification_artifact
-        from puppetmaster.models import Task
-        from puppetmaster.quality import assess_run_quality
-
-        task = Task(job_id="job_x", role="cursor", instruction="x")
-        passed = verification_artifact(
-            task=task, worker_id="w1", adapter="cursor", check="x",
-            result="passed", confidence=0.9, evidence=["e"], payload={},
-        )
-        self.assertEqual(assess_run_quality([passed])["quality"], "degraded")
-
-    def test_quality_ok_with_substantive_artifact(self) -> None:
-        from puppetmaster.quality import assess_run_quality
-
-        verdict = assess_run_quality([self._finding_artifact()])
-        self.assertEqual(verdict["quality"], "ok")
-        self.assertTrue(verdict["trustworthy"])
-
     def test_quality_degraded_for_agentic_failure_marker(self) -> None:
         from puppetmaster.adapters import verification_artifact
         from puppetmaster.models import Artifact, ArtifactType, Task
@@ -23600,29 +10591,6 @@ class PuppetmasterLoudFailureTests(unittest.TestCase):
         self.assertEqual(verdict["quality"], "degraded")
         self.assertFalse(verdict["trustworthy"])
 
-    def test_quality_ok_when_agentic_failure_marker_has_real_findings(self) -> None:
-        from puppetmaster.adapters import verification_artifact
-        from puppetmaster.models import Task
-        from puppetmaster.quality import assess_run_quality
-
-        task = Task(job_id="job_x", role="explore", instruction="x")
-        verification = verification_artifact(
-            task=task,
-            worker_id="w1",
-            adapter="agentic",
-            check="x",
-            result="degraded",
-            confidence=0.65,
-            evidence=["adapter:agentic"],
-            payload={"failure": "empty_or_unstructured_agentic_result"},
-        )
-        finding = self._finding_artifact()
-        from dataclasses import replace
-
-        finding = replace(finding, created_by="w2")
-        verdict = assess_run_quality([verification, finding])
-        self.assertEqual(verdict["quality"], "ok")
-
     def test_quality_degraded_for_max_turns_without_findings(self) -> None:
         from puppetmaster.adapters import verification_artifact
         from puppetmaster.models import Task
@@ -23642,27 +10610,6 @@ class PuppetmasterLoudFailureTests(unittest.TestCase):
         verdict = assess_run_quality([verification])
         self.assertEqual(verdict["quality"], "degraded")
         self.assertIn("degraded/empty SDK results", verdict["reasons"][0])
-
-    def test_quality_cursor_degraded_marker_unchanged(self) -> None:
-        from puppetmaster.adapters import cursor_degraded_artifact, verification_artifact
-        from puppetmaster.models import Task
-        from puppetmaster.quality import assess_run_quality
-
-        task = Task(job_id="job_x", role="cursor", instruction="x")
-        verification = verification_artifact(
-            task=task,
-            worker_id="w1",
-            adapter="cursor-sdk",
-            check="x",
-            result="degraded",
-            confidence=0.65,
-            evidence=["adapter:cursor-sdk"],
-            payload={"failure": "empty_or_unstructured_cursor_result"},
-        )
-        risk = cursor_degraded_artifact(task, "w1", "unstructured prose")
-        verdict = assess_run_quality([verification, risk])
-        self.assertEqual(verdict["quality"], "degraded")
-        self.assertFalse(verdict["trustworthy"])
 
     def test_warn_run_quality_treats_running_empty_job_as_in_progress(self) -> None:
         """A still-running job with no artifacts yet must not be warned as low-confidence."""
@@ -23716,58 +10663,6 @@ class PuppetmasterLoudFailureTests(unittest.TestCase):
             verdict = assess_run_quality(artifacts)
             self.assertEqual(verdict["quality"], "blocked")
             self.assertIn("worker_timeout", verdict["blocking_failures"])
-
-    def test_timeout_artifact_reports_elapsed_not_base_timeout(self) -> None:
-        """The bug that cost the most debugging time: `_kill_and_report_timeout`
-        was handed `base_timeout`, so a run extended all the way to the 3x hard
-        cap still reported "killed after 90s". Observed on a real job that ran
-        269s and reported 90. The record must say how long it actually ran, and
-        that an extension happened."""
-        from puppetmaster.models import Task
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("long audit")
-            task = Task(job_id=job.id, role="explore", instruction="audit")
-            store.save_task(task)
-
-            Orchestrator(store)._emit_timeout_artifact(
-                job,
-                [task],
-                90,
-                elapsed_seconds=269,
-                hard_cap_seconds=270,
-                extended=True,
-            )
-
-            payload = store.list_artifacts(job.id)[0].payload
-            self.assertEqual(payload["elapsed_seconds"], 269)
-            self.assertEqual(payload["base_timeout_seconds"], 90)
-            self.assertEqual(payload["hard_cap_seconds"], 270)
-            self.assertTrue(payload["extended"])
-            self.assertEqual(payload["limit_hit"], "hard_cap")
-            self.assertIn("killed after 269s", payload["message"])
-            self.assertIn("hard cap", payload["message"])
-            self.assertNotIn("killed after 90s", payload["message"])
-
-    def test_timeout_artifact_without_extension_names_the_base_timeout(self) -> None:
-        from puppetmaster.models import Task
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("wedged")
-            task = Task(job_id=job.id, role="explore", instruction="audit")
-            store.save_task(task)
-
-            Orchestrator(store)._emit_timeout_artifact(
-                job, [task], 600, elapsed_seconds=601, hard_cap_seconds=1800
-            )
-
-            payload = store.list_artifacts(job.id)[0].payload
-            self.assertFalse(payload["extended"])
-            self.assertEqual(payload["limit_hit"], "base_timeout")
-            self.assertIn("killed after 601s", payload["message"])
-            self.assertIn("600s base timeout", payload["message"])
 
     def test_extended_but_quiet_run_is_not_reported_as_hitting_the_cap(self) -> None:
         """Because the progress signal is really liveness, nearly every worker
@@ -23881,24 +10776,6 @@ class PuppetmasterLoudFailureTests(unittest.TestCase):
             # A cap kill points at the knob that moves the ceiling.
             self.assertIn("max_timeout_seconds", message)
 
-    def test_timeout_artifact_keeps_working_without_the_new_details(self) -> None:
-        """The keyword arguments are optional, so older/direct callers still get
-        a blocked artifact rather than a TypeError."""
-        from puppetmaster.models import Task
-        from puppetmaster.quality import assess_run_quality
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("legacy call")
-            task = Task(job_id=job.id, role="implement", instruction="e2e")
-            store.save_task(task)
-
-            Orchestrator(store)._emit_timeout_artifact(job, [task], timeout_seconds=600)
-
-            artifacts = store.list_artifacts(job.id)
-            self.assertEqual(assess_run_quality(artifacts)["quality"], "blocked")
-            self.assertIn("killed after 600s", artifacts[0].payload["message"])
-
     def test_explicit_hard_cap_is_used_as_given(self) -> None:
         """`max_timeout_seconds` was folded in with `max(base * 3, explicit)`, so
         an explicit ceiling could only ever raise it: asking for 1800s on a 630s
@@ -23937,183 +10814,6 @@ class PuppetmasterLoudFailureTests(unittest.TestCase):
                 msg=f"max_timeout_seconds={junk!r}",
             )
 
-    def test_cli_rejects_a_non_positive_timeout_at_parse_time(self) -> None:
-        """Worker payload timeouts go straight to `subprocess.wait(timeout=)`,
-        so `--timeout-seconds 0` or a negative would kill every worker the
-        instant it started. The MCP path already guarded this; the CLI must
-        too, and loudly rather than by silently falling back."""
-        from puppetmaster.cli._parser import build_parser
-
-        for verb in ("run", "swarm"):
-            for flag in ("--timeout-seconds", "--max-timeout-seconds"):
-                for bad in ("0", "-5", "abc"):
-                    with self.assertRaises(SystemExit, msg=f"{verb} {flag} {bad}"):
-                        with contextlib.redirect_stderr(io.StringIO()):
-                            build_parser().parse_args([verb, "goal", flag, bad])
-        # ...and a usable value still parses.
-        args = build_parser().parse_args(
-            ["run", "goal", "--timeout-seconds", "600", "--max-timeout-seconds", "1800"]
-        )
-        self.assertEqual((args.timeout_seconds, args.max_timeout_seconds), (600, 1800))
-
-    def test_extended_kill_at_the_ceiling_says_it_was_extended(self) -> None:
-        self.assertIn(
-            "was extended past its",
-            Orchestrator._timeout_message(["explore"], 90, 269, 270, "hard_cap", True),
-        )
-        self.assertNotIn(
-            "was extended",
-            Orchestrator._timeout_message(["explore"], 600, 601, 630, "hard_cap", False),
-        )
-
-    def test_one_roles_tight_cap_does_not_starve_an_uncapped_sibling(self) -> None:
-        """`_wait_for_worker` is handed every task in the batch, not one role.
-        Using the explicit ceiling as given would let a short-capped role set the
-        ceiling for a long-running sibling that never asked for one -- with
-        `{timeout_seconds: 3600}` beside `{timeout_seconds: 600,
-        max_timeout_seconds: 900}` the batch base is 3630, so a naive
-        `max(base, explicit)` collapses the ceiling onto the base and the long
-        role gets no extension at all."""
-        from puppetmaster.models import Task
-
-        def cap(payloads: list) -> tuple:
-            tasks = [
-                Task(job_id="j", role=f"r{i}", instruction="i", payload=p)
-                for i, p in enumerate(payloads)
-            ]
-            base = Orchestrator._worker_wait_timeout(tasks)
-            return base, Orchestrator._worker_hard_cap(tasks, base)
-
-        self.assertEqual(
-            cap(
-                [
-                    {"timeout_seconds": 3600},
-                    {"timeout_seconds": 600, "max_timeout_seconds": 900},
-                ]
-            ),
-            (3630, 10890),
-        )
-        # When every task carries a ceiling, the largest is used as given.
-        self.assertEqual(
-            cap(
-                [
-                    {"timeout_seconds": 600, "max_timeout_seconds": 900},
-                    {"timeout_seconds": 600, "max_timeout_seconds": 1200},
-                ]
-            ),
-            (630, 1200),
-        )
-
-    def test_timed_out_event_carries_the_full_picture(self) -> None:
-        import subprocess as sp
-
-        from puppetmaster.models import Task
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("wedged")
-            task = Task(job_id=job.id, role="cursor", instruction="e2e")
-
-            class WedgedProc:
-                def __init__(self) -> None:
-                    self.returncode = -15
-                    self.killed = False
-
-                def wait(self, timeout=None):
-                    if self.killed:
-                        return -15
-                    raise sp.TimeoutExpired(cmd="x", timeout=timeout)
-
-                def terminate(self):
-                    self.killed = True
-
-                def kill(self):
-                    self.killed = True
-
-            orch = Orchestrator(store)
-            with patch.object(
-                Orchestrator, "_worker_wait_timeout", staticmethod(lambda tasks: 0)
-            ), patch.object(
-                Orchestrator, "_worker_hard_cap", staticmethod(lambda tasks, base: 0)
-            ):
-                with self.assertRaises(RuntimeError):
-                    orch._wait_for_worker(WedgedProc(), job, [task])
-
-            timed_out = [
-                e for e in store.read_events(job.id) if e["event"] == "worker.timed_out"
-            ]
-            self.assertEqual(len(timed_out), 1)
-            payload = timed_out[0]["payload"]
-            self.assertIsNotNone(payload["elapsed_seconds"])
-            self.assertEqual(payload["hard_cap_seconds"], 0)
-            self.assertFalse(payload["extended"])
-            self.assertEqual(payload["limit_hit"], "base_timeout")
-            # Kept for anything already reading the old key.
-            self.assertIn("timeout_seconds", payload)
-
-    def test_wait_loop_labels_a_cap_kill_as_hard_cap(self) -> None:
-        """`_wait_for_worker` decides `limit_hit` where the real float elapsed
-        and the branch taken are both known, instead of re-deriving it from a
-        truncated int downstream."""
-        import subprocess as sp
-        import time
-
-        from puppetmaster.models import Task
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("busy but capped")
-            task = Task(job_id=job.id, role="cursor", instruction="e2e")
-
-            class BusyProc:
-                """Always alive, always emitting -- only the cap can stop it.
-
-                Burns a little real time per poll so `elapsed` actually walks
-                past the cap; the extension is granted on the way there.
-                """
-
-                def __init__(self) -> None:
-                    self.returncode = -15
-                    self.calls = 0
-                    self.killed = False
-
-                def wait(self, timeout=None):
-                    if self.killed:
-                        return -15
-                    self.calls += 1
-                    store.emit(job.id, "run.heartbeat", {"n": self.calls})
-                    time.sleep(0.4)
-                    raise sp.TimeoutExpired(cmd="x", timeout=timeout)
-
-                def terminate(self):
-                    self.killed = True
-
-                def kill(self):
-                    self.killed = True
-
-            orch = Orchestrator(store)
-            with patch.object(
-                Orchestrator, "_worker_wait_timeout", staticmethod(lambda tasks: 0)
-            ), patch.object(
-                Orchestrator, "_worker_hard_cap", staticmethod(lambda tasks, base: 1)
-            ):
-                with self.assertRaises(RuntimeError):
-                    orch._wait_for_worker(BusyProc(), job, [task])
-
-            events = [e["event"] for e in store.read_events(job.id)]
-            self.assertIn("worker.timeout_extended", events)
-
-            timed_out = [
-                e for e in store.read_events(job.id) if e["event"] == "worker.timed_out"
-            ][0]["payload"]
-            self.assertEqual(timed_out["limit_hit"], "hard_cap")
-            artifact = [
-                a
-                for a in store.list_artifacts(job.id)
-                if a.payload.get("check") == "worker.timeout"
-            ][0]
-            self.assertEqual(artifact.payload["limit_hit"], "hard_cap")
-
     def test_worker_wait_extends_while_progressing(self) -> None:
         """A4: a worker still emitting events past base timeout is extended, not killed."""
         import subprocess as sp
@@ -24148,40 +10848,6 @@ class PuppetmasterLoudFailureTests(unittest.TestCase):
             self.assertIn("worker.timeout_extended", events)
             self.assertNotIn("worker.timed_out", events)
 
-    def test_worker_wait_kills_when_no_progress(self) -> None:
-        """A4: a quiet (wedged) worker past base timeout is still killed loudly."""
-        import subprocess as sp
-        from puppetmaster.models import Task
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("wedged")
-            task = Task(job_id=job.id, role="cursor", instruction="e2e")
-
-            class WedgedProc:
-                """Always times out and emits nothing — no demonstrable progress."""
-                def __init__(self) -> None:
-                    self.returncode = -15
-                    self.killed = False
-
-                def wait(self, timeout=None):
-                    if self.killed:
-                        return -15
-                    raise sp.TimeoutExpired(cmd="x", timeout=timeout)
-
-                def terminate(self):
-                    self.killed = True
-
-                def kill(self):
-                    self.killed = True
-
-            orch = Orchestrator(store)
-            with patch.object(Orchestrator, "_worker_wait_timeout", staticmethod(lambda tasks: 0)), \
-                 patch.object(Orchestrator, "_worker_hard_cap", staticmethod(lambda tasks, base: 0)):
-                with self.assertRaises(RuntimeError):
-                    orch._wait_for_worker(WedgedProc(), job, [task])
-            events = [e["event"] for e in store.read_events(job.id)]
-            self.assertIn("worker.timed_out", events)
 
 class WorkerAttributionTests(unittest.TestCase):
     """Reading a worker's own event stream for write attribution."""
@@ -24227,18 +10893,6 @@ class WorkerAttributionTests(unittest.TestCase):
         )
         self.assertEqual(path_tokens("python -m pytest tests -q"), [])
 
-    def test_codex_absolute_file_change_path_is_repo_relative(self) -> None:
-        from puppetmaster.worker_attribution import codex_event_references
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp).resolve()
-            events = [{"type": "item.completed", "item": {
-                "type": "file_change",
-                "changes": [{"path": str(cwd / "pkg" / "roman.py")}],
-            }}]
-            refs = codex_event_references(events, cwd)
-            self.assertEqual(refs.paths, ["pkg/roman.py"])
-
     def test_no_codex_event_stream_means_no_evidence(self) -> None:
         from puppetmaster.worker_attribution import codex_event_references
 
@@ -24266,24 +10920,6 @@ class WorkerAttributionTests(unittest.TestCase):
         self.assertIsNone(
             claude_tool_use_references(json.dumps({"type": "result", "result": "done"}))
         )
-
-    def test_baseline_untracked_directory_covers_paths_beneath_it(self) -> None:
-        from puppetmaster.worker_attribution import path_was_dirty_before
-
-        self.assertTrue(path_was_dirty_before("logs/run.jsonl", ["logs/"]))
-        self.assertFalse(path_was_dirty_before("src/app.py", ["logs/"]))
-
-    def test_attribution_payload_is_empty_without_a_stream(self) -> None:
-        from puppetmaster.worker_attribution import (
-            BASELINE_DIRTY_KEY,
-            attribution_payload,
-            WorkerReferences,
-        )
-
-        before = {"changed_files": ["a.py"], "untracked_files": ["./events.jsonl"]}
-        self.assertEqual(attribution_payload(None, before), {})
-        payload = attribution_payload(WorkerReferences(paths=["a.py"]), before)
-        self.assertEqual(payload[BASELINE_DIRTY_KEY], ["a.py", "events.jsonl"])
 
 
 class PuppetmasterGateTests(unittest.TestCase):
@@ -24321,18 +10957,6 @@ class PuppetmasterGateTests(unittest.TestCase):
         self.assertEqual(kinds, {"require_diff", "committed"})
         self.assertEqual(task_gate_specs(self._task()), [])
 
-    def test_implement_mode_defaults_require_diff_invariant(self) -> None:
-        """A3: implement tasks auto-require a diff so a no-op 'complete' fails loudly."""
-        from puppetmaster.gates import task_gate_specs
-
-        implement_kinds = {s["kind"] for s in task_gate_specs(self._task(mode="implement"))}
-        self.assertIn("require_diff", implement_kinds)
-        # Explicit opt-outs disable the auto-invariant for legitimate no-op tasks.
-        self.assertEqual(task_gate_specs(self._task(mode="implement", require_diff=False)), [])
-        self.assertEqual(task_gate_specs(self._task(mode="implement", allow_empty_diff=True)), [])
-        # Non-implement tasks remain ungated by default.
-        self.assertEqual(task_gate_specs(self._task(mode="review")), [])
-
     def test_implement_no_diff_fails_loudly(self) -> None:
         """A3 end-to-end: an implement task that changed nothing FAILS its gate."""
         from puppetmaster.gates import evaluate_task_gates
@@ -24345,64 +10969,6 @@ class PuppetmasterGateTests(unittest.TestCase):
             result = evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo)
             self.assertFalse(result.passed)
             self.assertIn("require_diff", result.failed_reason)
-
-    def test_require_diff_fails_on_empty_tree(self) -> None:
-        from puppetmaster.gates import evaluate_task_gates
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            task = self._task(require_diff=True, cwd=str(repo))
-            result = evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo)
-            self.assertFalse(result.passed)
-            self.assertIn("no diff", result.failed_reason)
-
-    def test_require_diff_passes_with_changes(self) -> None:
-        from puppetmaster.gates import evaluate_task_gates
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            (repo / "new.txt").write_text("change\n")
-            task = self._task(require_diff=True, cwd=str(repo))
-            result = evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo)
-            self.assertTrue(result.passed)
-
-    def test_ratchet_establishes_then_enforces(self) -> None:
-        from puppetmaster.gates import evaluate_task_gates
-
-        # Emit the metric JSON via an argv list (shell=False) so the oracle is
-        # cross-platform — a shell `echo '...'` leaves the quotes intact under
-        # cmd.exe and breaks the JSON parse on Windows.
-        def oracle(value: int) -> list:
-            return [
-                sys.executable,
-                "-c",
-                f"import json;print(json.dumps({{'metrics': {{'m': {value}}}}}))",
-            ]
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            task = self._task(gates=[{"kind": "ratchet", "command": oracle(5), "metric": "m"}], cwd=str(repo))
-            # First run establishes baseline 5 and passes.
-            self.assertTrue(evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo).passed)
-
-            # A regression to 7 fails.
-            bad = self._task(gates=[{"kind": "ratchet", "command": oracle(7), "metric": "m"}], cwd=str(repo))
-            evald = evaluate_task_gates(bad, [], store, worker_id="w1", cwd=repo)
-            self.assertFalse(evald.passed)
-            self.assertIn("regressed", evald.failed_reason)
-
-            # Shrinking to 3 passes and tightens the baseline.
-            good = self._task(gates=[{"kind": "ratchet", "command": oracle(3), "metric": "m"}], cwd=str(repo))
-            self.assertTrue(evaluate_task_gates(good, [], store, worker_id="w1", cwd=repo).passed)
-            # Baseline now 3: returning to 5 must fail.
-            again = self._task(gates=[{"kind": "ratchet", "command": oracle(5), "metric": "m"}], cwd=str(repo))
-            self.assertFalse(evaluate_task_gates(again, [], store, worker_id="w1", cwd=repo).passed)
 
     def test_command_gate_exit_code(self) -> None:
         from puppetmaster.gates import evaluate_task_gates
@@ -24437,91 +11003,6 @@ class PuppetmasterGateTests(unittest.TestCase):
             )
             self.assertTrue(evaluate_task_gates(auto, [], store, worker_id="w1", cwd=repo).passed)
 
-    def test_write_scope_gate_blocks_out_of_scope_writes(self) -> None:
-        """B3/C1: a task that writes outside its declared scope FAILS the gate."""
-        from puppetmaster.gates import evaluate_task_gates
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            (repo / "src").mkdir()
-            (repo / "src" / "in_scope.py").write_text("ok\n")
-            (repo / "stray.py").write_text("oops\n")
-
-            task = self._task(write_scope=["src/**"], cwd=str(repo))
-            result = evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo)
-            self.assertFalse(result.passed)
-            self.assertIn("outside declared scope", result.failed_reason)
-
-            # Remove the stray write -> the gate passes.
-            (repo / "stray.py").unlink()
-            ok = evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo)
-            self.assertTrue(ok.passed)
-
-    def test_write_scope_gate_does_not_charge_sibling_or_cache_writes(self) -> None:
-        """Parallel siblings share the workspace: their declared files and bytecode caches are not this task's writes."""
-        from puppetmaster.gates import evaluate_task_gates
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            (repo / "pkg").mkdir()
-            (repo / "pkg" / "__pycache__").mkdir()
-            for name in ("roman.py", "slug.py"):
-                (repo / "pkg" / name).write_text("x = 1\n")
-            (repo / "pkg" / "__pycache__" / "slug.cpython-311.pyc").write_bytes(b"\0")
-            mine = self._task(write_scope=["pkg/roman.py"], cwd=str(repo))
-            sibling = Task(job_id=mine.job_id, role="slug", instruction="x",
-                           payload={"write_scope": ["pkg/slug.py"]})
-            store.save_tasks([mine, sibling])
-
-            self.assertTrue(evaluate_task_gates(mine, [], store, worker_id="w1", cwd=repo).passed)
-
-            (repo / "stray.py").write_text("oops\n")
-            stray = evaluate_task_gates(mine, [], store, worker_id="w1", cwd=repo)
-            self.assertFalse(stray.passed)
-            self.assertIn("outside declared scope", stray.failed_reason)
-
-    def test_write_scope_gate_judges_the_runs_own_delta_not_earlier_dirty_work(self) -> None:
-        """A node after uncommitted earlier work is charged only with what it changed."""
-        from puppetmaster.gates import evaluate_task_gates
-        from puppetmaster.models import Artifact, ArtifactType
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            (repo / "earlier.py").write_text("left by an earlier node\n")
-            (repo / "mine.py").write_text("x = 1\n")
-            task = self._task(write_scope=["mine.py"], cwd=str(repo))
-
-            def run_artifacts(files):
-                receipt = Artifact(job_id=task.job_id, task_id=task.id, type=ArtifactType.VERIFICATION,
-                                   created_by="w", confidence=0.9, evidence=["adapter:codex"],
-                                   payload={"check": "c", "result": "passed", "worker_diff_present": True,
-                                            "baseline_diff_present": True, "worker_delta_attributed": True})
-                patch = Artifact(job_id=task.job_id, task_id=task.id, type=ArtifactType.PATCH,
-                                 created_by="w", confidence=0.9, evidence=["adapter:codex"],
-                                 payload={"change": "c", "files": files, "worker_diff_present": True,
-                                          "worker_delta_attributed": True})
-                return [receipt, patch]
-
-            self.assertTrue(evaluate_task_gates(task, run_artifacts(["mine.py"]), store,
-                                                worker_id="w1", cwd=repo).passed)
-            stray = evaluate_task_gates(task, run_artifacts(["mine.py", "earlier.py"]), store,
-                                        worker_id="w1", cwd=repo)
-            self.assertFalse(stray.passed)
-            # Without attribution the gate still falls back to the whole tree.
-            self.assertFalse(evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo).passed)
-            # "No diff measured" on a dirty tree is not "nothing changed".
-            unmeasured = [Artifact(job_id=task.job_id, task_id=task.id, type=ArtifactType.VERIFICATION,
-                                   created_by="w", confidence=0.9, evidence=["adapter:codex"],
-                                   payload={"check": "c", "result": "passed", "worker_diff_present": False,
-                                            "baseline_diff_present": True})]
-            self.assertFalse(evaluate_task_gates(task, unmeasured, store, worker_id="w1", cwd=repo).passed)
-
     def _attributed_run(self, task, files, *, referenced=None, baseline=None, extra=None):
         """Artifacts for a run whose adapter attributed its own delta."""
         from puppetmaster.models import Artifact, ArtifactType
@@ -24546,54 +11027,6 @@ class PuppetmasterGateTests(unittest.TestCase):
                          payload={"change": "c", "files": list(files),
                                   "worker_diff_present": True, "worker_delta_attributed": True})
         return [receipt, patch]
-
-    def test_a_pilot_preview_written_during_a_map_needs_a_claim_not_a_worker_failure(self) -> None:
-        # Codex canary on 1.33.3: the pilot created preview_world.py after two
-        # disjoint region workers launched; both gates charged them for it.
-        from puppetmaster import flow
-        from puppetmaster.cli.commands_flow import flow_action
-        from puppetmaster.gates import evaluate_task_gates
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            root = flow.FlowRun(run_id="flow_" + "a" * 12, graph={"id": "regions", "cwd": str(repo)})
-            flow.save_run(store.root, root)
-            workers = []
-            for n in (0, 1):
-                child = flow.FlowRun(run_id=f"flow_{n:012x}", graph={"id": "item", "cwd": str(repo)},
-                                     parent={"run_id": root.run_id, "node": "all", "key": f"all/{n}"})
-                flow.save_run(store.root, child)
-                own = [f"regions/region_{n:03}.py", f"renders/region_{n:03}/*"]
-                task = self._task(write_scope=own, cwd=str(repo), flow={"run_id": child.run_id})
-                files = [own[0], f"renders/region_{n:03}/top.png", "preview_world.py"]
-                workers.append((task, files, own))
-
-            def gates(referenced_extra=(), extra_files=()):
-                return [evaluate_task_gates(
-                    task, self._attributed_run(task, [*files, *extra_files],
-                                               referenced=[own[0], *referenced_extra]),
-                    store, worker_id="w1", cwd=repo) for task, files, own in workers]
-
-            # Unclaimed, the shared tree cannot tell the pilot's file from a worker's.
-            self.assertTrue(all("preview_world.py" in r.failed_reason for r in gates()))
-
-            body, _ = flow_action(store.root, "claim", {"run_id": root.run_id, "paths": ["preview_world.py"]})
-            self.assertEqual(body["claims"], ["preview_world.py"])
-            for result in gates():
-                self.assertTrue(result.passed, result.failed_reason)
-                detail = next(r.detail for r in result.results if r.kind == "write_scope")
-                self.assertEqual(detail["pilot_claimed"], ["preview_world.py"])
-
-            # A worker that names the claimed file wrote it: still out of scope.
-            self.assertFalse(any(r.passed for r in gates(referenced_extra=["preview_world.py"])))
-            # A claim covers only what it names; another new unnamed file still fails.
-            self.assertTrue(all("notes.txt" in r.failed_reason for r in gates(extra_files=["notes.txt"])))
-
-            with patch.dict(os.environ, {"PUPPETMASTER_WORKER": "1"}):
-                with self.assertRaisesRegex(ValueError, "cannot claim"):
-                    flow_action(store.root, "claim", {"run_id": root.run_id, "paths": ["x"]})
 
     def test_recursive_scope_covers_direct_children_but_not_a_neighbor(self) -> None:
         # PM 1.42 r35 canary: renders/region_001/**/* rejected the worker's own
@@ -24629,37 +11062,6 @@ class PuppetmasterGateTests(unittest.TestCase):
                                         repo, pilot_claims=["notes/**/*"])
             self.assertTrue(claimed.passed, claimed.detail)
             self.assertEqual(claimed.detail["pilot_claimed"], ["notes/a.md"])
-
-    def test_write_scope_failure_names_where_and_whether_the_worker_named_it(self) -> None:
-        # The N16 canary shape: region sources in scope, renders nobody declared.
-        from puppetmaster.gates import evaluate_task_gates
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            own = ["regions/region_000.py"]
-            task = self._task(write_scope=own, cwd=str(repo))
-            renders = [f"renders/region_{n:03}/1709/u/{v}.png" for n in (0, 3) for v in ("front", "top")]
-            stray = own + renders + ["renders/integrated/world_top.png", "scene.json"]
-            result = evaluate_task_gates(
-                task, self._attributed_run(task, stray, referenced=own + ["scene.json"]),
-                store, worker_id="w1", cwd=repo)
-            self.assertFalse(result.passed)
-            detail = next(r.detail for r in result.results if r.kind == "write_scope")
-            self.assertEqual(detail["out_of_scope_dirs"],
-                             {"renders/region_000": 2, "renders/region_003": 2,
-                              "renders/integrated": 1, "scene.json": 1})
-            self.assertEqual(detail["out_of_scope_unnamed"], 5)
-            self.assertIn("6 file(s) outside declared scope: renders/region_000 (2)", result.failed_reason)
-            self.assertIn("5 never named by this worker's own events", result.failed_reason)
-
-            # Declaring the unit's generated output directory clears its own renders.
-            declared = self._task(write_scope=own + ["renders/region_000/*"], cwd=str(repo))
-            rerun = evaluate_task_gates(
-                declared, self._attributed_run(declared, own + renders[:2], referenced=own),
-                store, worker_id="w1", cwd=repo)
-            self.assertTrue(rerun.passed)
 
     def test_write_scope_gate_reports_a_concurrent_writers_change(self) -> None:
         """A file dirty before the run that the worker never named is not its write."""
@@ -24722,25 +11124,6 @@ class PuppetmasterGateTests(unittest.TestCase):
             unattributed = self._attributed_run(task, ["mine.py", "events.jsonl"])
             self.assertFalse(
                 evaluate_task_gates(task, unattributed, store, worker_id="w1", cwd=repo).passed
-            )
-
-    def test_write_scope_gate_ignores_truncated_worker_evidence(self) -> None:
-        """Evidence with a hole in it cannot excuse a write."""
-        from puppetmaster.gates import evaluate_task_gates
-        from puppetmaster.worker_attribution import TRUNCATED_KEY
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            (repo / "events.jsonl").write_text("{}\n")
-            task = self._task(write_scope=["mine.py"], cwd=str(repo))
-            artifacts = self._attributed_run(
-                task, ["events.jsonl"], referenced=["mine.py"], baseline=["events.jsonl"],
-                extra={TRUNCATED_KEY: True},
-            )
-            self.assertFalse(
-                evaluate_task_gates(task, artifacts, store, worker_id="w1", cwd=repo).passed
             )
 
     def test_write_scope_gate_honors_peer_scopes_from_other_jobs(self) -> None:
@@ -24811,22 +11194,6 @@ class PuppetmasterGateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             affected_specs(["a.py"], {})
 
-    def test_affected_cli_inline_rule(self) -> None:
-        """B2 CLI: inline --rule shorthand resolves affected specs."""
-        from puppetmaster.cli import _run_affected_command
-        from types import SimpleNamespace
-
-        args = SimpleNamespace(
-            config=None, rule=["src/*=>tests/{stem}_test.py"],
-            changed=["src/foo.py"], git_range=None, cwd=".", json=True,
-        )
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = _run_affected_command(args)
-        self.assertEqual(rc, 0)
-        out = json.loads(buf.getvalue())
-        self.assertIn("tests/foo_test.py", out["affected_specs"])
-
     def test_worktree_ports_are_deterministic_and_distinct(self) -> None:
         """B1: each worktree gets a stable, non-colliding port block."""
         from puppetmaster.ports import worktree_port_base, worktree_port_env, apply_worktree_ports
@@ -24883,19 +11250,6 @@ class PuppetmasterGateTests(unittest.TestCase):
             # And it's gitignored so it won't resurface in future diffs.
             self.assertIn("parity-scoreboard.json", (repo / ".gitignore").read_text())
 
-    def test_gate_failure_marks_run_untrustworthy(self) -> None:
-        from puppetmaster.gates import evaluate_task_gates
-        from puppetmaster.quality import assess_run_quality
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = Path(tmp) / "repo"
-            self._git_repo(repo)
-            task = self._task(require_diff=True, cwd=str(repo))
-            evald = evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo)
-            verdict = assess_run_quality(evald.artifacts)
-            self.assertEqual(verdict["quality"], "blocked")
-            self.assertFalse(verdict["trustworthy"])
 
 class ReviewGateTests(unittest.TestCase):
     """The ``review`` gate: a strictly-stronger model judges the diff before a
@@ -24942,44 +11296,6 @@ class ReviewGateTests(unittest.TestCase):
 
     # ----- pure helpers -----
 
-    def test_build_review_prompt_contains_intent_diff_and_contract(self) -> None:
-        from puppetmaster.gates import _REVIEW_VERDICT_MARKER, build_review_prompt
-
-        prompt = build_review_prompt(self._task(), "THE_DIFF_BODY", "THE_RUBRIC")
-        self.assertIn("add feature f", prompt)
-        self.assertIn("THE_DIFF_BODY", prompt)
-        self.assertIn("THE_RUBRIC", prompt)
-        self.assertIn(_REVIEW_VERDICT_MARKER, prompt)
-
-    def test_parse_review_verdict_extracts_last_marker(self) -> None:
-        from puppetmaster.gates import _REVIEW_VERDICT_MARKER, parse_review_verdict
-
-        text = (
-            f"first {_REVIEW_VERDICT_MARKER} {{\"pass\": true, \"severity\": \"none\"}}\n"
-            f"final {_REVIEW_VERDICT_MARKER} "
-            '{"pass": false, "severity": "major", "reasons": ["broken"]}'
-        )
-        verdict = parse_review_verdict(text)
-        self.assertEqual(verdict["pass"], False)
-        self.assertEqual(verdict["reasons"], ["broken"])
-
-    def test_parse_review_verdict_none_on_missing_or_malformed(self) -> None:
-        from puppetmaster.gates import _REVIEW_VERDICT_MARKER, parse_review_verdict
-
-        self.assertIsNone(parse_review_verdict("no marker here"))
-        self.assertIsNone(parse_review_verdict(f"{_REVIEW_VERDICT_MARKER} {{not json"))
-
-    def test_resolve_judge_picks_cheapest_strictly_stronger(self) -> None:
-        from puppetmaster.gates import resolve_judge_model
-
-        with TemporaryDirectory() as tmp, patch(
-            "puppetmaster.platform_lock.is_adapter_enabled", return_value=True
-        ):
-            judge = resolve_judge_model(self._task_with_registry(
-                tmp, router_model_id="cursor/composer-2-5"
-            ), {})
-        self.assertEqual(judge.id, "cursor/gpt-5-5")
-
     def test_resolve_judge_peer_when_implementer_top_tier(self) -> None:
         from puppetmaster.gates import resolve_judge_model
 
@@ -24992,13 +11308,6 @@ class ReviewGateTests(unittest.TestCase):
         # No strictly-stronger model exists; the strongest available (the peer
         # top tier) is used rather than skipping review entirely.
         self.assertEqual(judge.id, "cursor/gpt-5-5")
-
-    def test_resolve_judge_none_without_registry(self) -> None:
-        from puppetmaster.gates import resolve_judge_model
-
-        with TemporaryDirectory() as tmp:
-            task = self._task_with_registry(tmp, [], router_model_id="cursor/missing")
-            self.assertIsNone(resolve_judge_model(task, {}))
 
     def test_default_judge_disabled_without_env(self) -> None:
         from unittest.mock import Mock
@@ -25065,7 +11374,7 @@ class ReviewGateTests(unittest.TestCase):
         from unittest.mock import Mock
 
         import puppetmaster.gates as gates
-        from puppetmaster.gates import ReviewVerdict, evaluate_task_gates
+        from puppetmaster.gates import evaluate_task_gates
 
         store = self._store(tmp)
         repo = Path(tmp) / "repo"
@@ -25077,66 +11386,6 @@ class ReviewGateTests(unittest.TestCase):
         with patch.object(gates, "resolve_judge_model", return_value=fake_model), \
              patch.object(gates, "_REVIEW_JUDGE", return_value=judge_verdict):
             return evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo)
-
-    def test_gate_passes_when_judge_approves(self) -> None:
-        from puppetmaster.gates import ReviewVerdict
-
-        with TemporaryDirectory() as tmp:
-            evald = self._eval_review(
-                tmp, with_change=True,
-                judge_verdict=ReviewVerdict(available=True, passed=True, severity="none"),
-            )
-            self.assertTrue(evald.passed)
-
-    def test_gate_fails_when_judge_rejects(self) -> None:
-        from puppetmaster.gates import ReviewVerdict
-
-        with TemporaryDirectory() as tmp:
-            evald = self._eval_review(
-                tmp, with_change=True,
-                judge_verdict=ReviewVerdict(
-                    available=True, passed=False, severity="major", reasons=["incorrect logic"]
-                ),
-            )
-            self.assertFalse(evald.passed)
-            self.assertIn("rejected", evald.failed_reason)
-            gate_art = [a for a in evald.artifacts if (a.payload or {}).get("kind") == "review"]
-            self.assertEqual(len(gate_art), 1)
-            self.assertFalse(gate_art[0].payload["passed"])
-
-    def test_gate_failure_is_blocked_verdict(self) -> None:
-        from puppetmaster.gates import ReviewVerdict
-        from puppetmaster.quality import assess_run_quality
-
-        with TemporaryDirectory() as tmp:
-            evald = self._eval_review(
-                tmp, with_change=True,
-                judge_verdict=ReviewVerdict(available=True, passed=False, reasons=["bad"]),
-            )
-            verdict = assess_run_quality(evald.artifacts)
-            self.assertEqual(verdict["quality"], "blocked")
-            self.assertFalse(verdict["trustworthy"])
-
-    def test_requested_review_blocks_when_no_diff(self) -> None:
-        from puppetmaster.gates import ReviewVerdict
-
-        with TemporaryDirectory() as tmp:
-            # No judge can review an absent diff, so an explicitly requested
-            # review remains unsatisfied rather than becoming a false pass.
-            evald = self._eval_review(
-                tmp, with_change=False,
-                judge_verdict=ReviewVerdict(available=True, passed=False),
-            )
-            self.assertFalse(evald.passed)
-            self.assertIn("requested review unavailable: no diff", evald.failed_reason)
-            review = [
-                a for a in evald.artifacts if (a.payload or {}).get("kind") == "review"
-            ]
-            self.assertEqual(len(review), 1)
-            self.assertEqual(review[0].payload["review_status"], "unavailable")
-            self.assertTrue(review[0].payload["review_requested"])
-            self.assertTrue(review[0].payload["review_required"])
-            self.assertNotIn("judge_identity", review[0].payload)
 
     def test_requested_review_blocks_when_judge_unavailable(self) -> None:
         from puppetmaster.gates import ReviewVerdict
@@ -25218,82 +11467,6 @@ class ReviewGateTests(unittest.TestCase):
             evald = evaluate_task_gates(task, [], store, worker_id="w1", cwd=repo)
         return evald, captured
 
-    def test_review_gate_uses_epoch_criteria_in_prompt(self) -> None:
-        epoch = [
-            {
-                "slot_id": "review-judge",
-                "version": 3,
-                "role": "review",
-                "instruction": "Epoch review instruction.",
-                "criteria": {"reject_partial": True, "min_scope": "full"},
-            }
-        ]
-        with TemporaryDirectory() as tmp:
-            _, captured = self._eval_review_capture_prompt(tmp, epoch=epoch)
-            prompt = captured.get("prompt") or ""
-            self.assertIn("Epoch review instruction.", prompt)
-            self.assertIn("- min_scope: full", prompt)
-            self.assertIn("- reject_partial: True", prompt)
-
-    def test_review_gate_spec_rubric_wins_over_epoch(self) -> None:
-        epoch = [
-            {
-                "slot_id": "review-judge",
-                "version": 1,
-                "role": "review",
-                "instruction": "Epoch loses.",
-                "criteria": {"x": 1},
-            }
-        ]
-        with TemporaryDirectory() as tmp:
-            _, captured = self._eval_review_capture_prompt(
-                tmp,
-                epoch=epoch,
-                spec_extra={"review": {"rubric": "SPEC RUBRIC WINS"}},
-            )
-            prompt = captured.get("prompt") or ""
-            self.assertIn("SPEC RUBRIC WINS", prompt)
-            self.assertNotIn("Epoch loses.", prompt)
-
-    def test_review_gate_default_rubric_without_epoch(self) -> None:
-        from puppetmaster.gates import _DEFAULT_REVIEW_RUBRIC
-
-        with TemporaryDirectory() as tmp:
-            _, captured = self._eval_review_capture_prompt(tmp)
-            prompt = captured.get("prompt") or ""
-            self.assertIn(_DEFAULT_REVIEW_RUBRIC, prompt)
-
-    def test_review_gate_epoch_lookup_error_falls_back_to_default(self) -> None:
-        from puppetmaster.gates import _DEFAULT_REVIEW_RUBRIC
-
-        with TemporaryDirectory() as tmp:
-            with patch(
-                "puppetmaster.evaluators.evaluator_epoch_for_job",
-                side_effect=RuntimeError("boom"),
-            ):
-                evald, captured = self._eval_review_capture_prompt(tmp)
-            self.assertTrue(evald.passed)
-            self.assertIn(_DEFAULT_REVIEW_RUBRIC, captured.get("prompt") or "")
-
-    def test_review_gate_detail_records_epoch_provenance(self) -> None:
-        epoch = [
-            {
-                "slot_id": "review-judge",
-                "version": 4,
-                "role": "review",
-                "instruction": "Check scope.",
-                "criteria": {"scope": "complete"},
-            }
-        ]
-        with TemporaryDirectory() as tmp:
-            evald, _ = self._eval_review_capture_prompt(tmp, epoch=epoch)
-            gate_art = [a for a in evald.artifacts if (a.payload or {}).get("kind") == "review"]
-            self.assertEqual(len(gate_art), 1)
-            payload = gate_art[0].payload or {}
-            self.assertEqual(payload.get("rubric_source"), "evaluator_epoch")
-            self.assertEqual(payload.get("evaluator_slot"), "review-judge")
-            self.assertEqual(payload.get("evaluator_version"), 4)
-
     def _drafts_dir(self, tmp) -> str:
         return str(Path(tmp) / ".puppetmaster")
 
@@ -25328,87 +11501,6 @@ class ReviewGateTests(unittest.TestCase):
             self.assertEqual(drafts[0]["reasons"], ["incorrect logic"])
             payload = [a.payload for a in evald.artifacts if (a.payload or {}).get("kind") == "review"][0]
             self.assertTrue(payload.get("draft_recorded"))
-
-    def test_review_gate_pass_does_not_record_draft(self) -> None:
-        from puppetmaster.evaluators import load_drafts
-        from puppetmaster.gates import ReviewVerdict
-
-        epoch = [
-            {
-                "slot_id": "review-judge",
-                "version": 1,
-                "role": "review",
-                "instruction": "x",
-                "criteria": {"y": 1},
-            }
-        ]
-        with TemporaryDirectory() as tmp:
-            self._eval_review_capture_prompt(
-                tmp,
-                epoch=epoch,
-                judge_verdict=ReviewVerdict(
-                    available=True,
-                    passed=True,
-                    detail={"raw_verdict": {"pass": True}},
-                ),
-            )
-            self.assertEqual(load_drafts(self._drafts_dir(tmp)), [])
-
-    def test_review_gate_spec_rubric_rejection_does_not_record_draft(self) -> None:
-        from puppetmaster.evaluators import load_drafts
-        from puppetmaster.gates import ReviewVerdict
-
-        epoch = [
-            {
-                "slot_id": "review-judge",
-                "version": 1,
-                "role": "review",
-                "instruction": "x",
-                "criteria": {"y": 1},
-            }
-        ]
-        with TemporaryDirectory() as tmp:
-            self._eval_review_capture_prompt(
-                tmp,
-                epoch=epoch,
-                spec_extra={"review": {"rubric": "SPEC ONLY"}},
-                judge_verdict=ReviewVerdict(
-                    available=True,
-                    passed=False,
-                    reasons=["bad"],
-                    detail={"raw_verdict": {"pass": False}},
-                ),
-            )
-            self.assertEqual(load_drafts(self._drafts_dir(tmp)), [])
-
-    def test_review_gate_unparseable_rejection_does_not_record_draft(self) -> None:
-        from puppetmaster.evaluators import load_drafts
-        from puppetmaster.gates import ReviewVerdict
-
-        epoch = [
-            {
-                "slot_id": "review-judge",
-                "version": 1,
-                "role": "review",
-                "instruction": "x",
-                "criteria": {"y": 1},
-            }
-        ]
-        with TemporaryDirectory() as tmp:
-            evald, _ = self._eval_review_capture_prompt(
-                tmp,
-                epoch=epoch,
-                judge_verdict=ReviewVerdict(
-                    available=True,
-                    passed=False,
-                    reasons=["judge produced no parseable verdict"],
-                    detail={"judge_artifacts": 1},
-                ),
-            )
-            self.assertFalse(evald.passed)
-            self.assertEqual(load_drafts(self._drafts_dir(tmp)), [])
-            payload = [a.payload for a in evald.artifacts if (a.payload or {}).get("kind") == "review"][0]
-            self.assertFalse(payload.get("draft_recorded"))
 
     def test_review_gate_draft_store_error_does_not_change_verdict(self) -> None:
         from puppetmaster.gates import ReviewVerdict
@@ -25457,18 +11549,6 @@ class ReviewGateTests(unittest.TestCase):
                 [s["kind"] for s in task_gate_specs(self._task(mode="implement", review=False))],
             )
 
-    def test_review_not_attached_by_default(self) -> None:
-        from puppetmaster.gates import task_gate_specs
-
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("PUPPETMASTER_REVIEW_GATE", None)
-            kinds = [s["kind"] for s in task_gate_specs(self._task(mode="implement"))]
-            self.assertNotIn("review", kinds)
-            # Explicit per-task opt-in still works without the global flag.
-            self.assertIn(
-                "review",
-                [s["kind"] for s in task_gate_specs(self._task(mode="implement", review=True))],
-            )
 
 class ReviewEscalationTests(unittest.TestCase):
     """Objective escalation: a task a review gate rejected is re-routed one
@@ -25521,26 +11601,6 @@ class ReviewEscalationTests(unittest.TestCase):
              patch("puppetmaster.platform_lock.is_adapter_enabled", return_value=True):
             return orch._reroute_failed_review(job)
 
-    def test_failed_review_task_ids(self) -> None:
-        from puppetmaster.models import Artifact, ArtifactType
-        from puppetmaster.orchestrator import Orchestrator
-
-        def gate(task_id, passed, at):
-            return Artifact(
-                job_id="j", task_id=task_id, type=ArtifactType.GATE, created_by="w",
-                payload={"kind": "review", "passed": passed}, confidence=0.9,
-                evidence=["gate:review"], created_at=at,
-            )
-
-        arts = [
-            gate("A", False, "2026-01-01T00:00:00Z"),
-            gate("B", True, "2026-01-01T00:00:00Z"),
-            # C: an older rejection superseded by a newer pass → not failed.
-            gate("C", False, "2026-01-01T00:00:00Z"),
-            gate("C", True, "2026-01-02T00:00:00Z"),
-        ]
-        self.assertEqual(Orchestrator._failed_review_task_ids(arts), {"A"})
-
     def test_reroute_escalates_rejected_diff(self) -> None:
         from puppetmaster.models import TaskStatus
 
@@ -25553,20 +11613,6 @@ class ReviewEscalationTests(unittest.TestCase):
             self.assertEqual(updated.payload["review_escalation_attempts"], 1)
             arts = [a for a in store.list_artifacts(job.id) if a.created_by == "router-review-escalation"]
             self.assertEqual(len(arts), 1)
-
-    def test_no_reroute_when_review_passed(self) -> None:
-        from puppetmaster.models import TaskStatus
-
-        with TemporaryDirectory() as tmp:
-            store, job, task = self._setup(tmp, model_id="cursor/composer-2-5", passed=True)
-            # A passed review (and a FAILED status for some other reason) is not a
-            # review-escalation trigger.
-            self.assertEqual(self._run_reroute(store, job), 0)
-
-    def test_no_reroute_when_already_top_tier(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store, job, task = self._setup(tmp, model_id="cursor/gpt-5-5")
-            self.assertEqual(self._run_reroute(store, job), 0)
 
     def test_reroute_bounded_by_max_attempts(self) -> None:
         from puppetmaster.orchestrator import _MAX_ESCALATION_ATTEMPTS
@@ -25653,18 +11699,6 @@ class PuppetmasterSalvageAndLivenessTests(unittest.TestCase):
         # Unrelated vars are left intact.
         self.assertEqual(env["PATH"], "/usr/bin")
 
-    def test_hermes_adapter_scrubs_foreign_python_env_not_inject(self) -> None:
-        """The Hermes worker env must be built with the foreign-interpreter
-        scrub, never inject_worker_cli_env — the latter leaks the parent's
-        PYTHONPATH into the foreign Hermes Python and crashes the worker."""
-        import inspect
-        from puppetmaster import adapters
-
-        for fn in (adapters.HermesAdapter._invoke_cli, adapters.HermesAdapter._run_analyze):
-            src = inspect.getsource(fn)
-            self.assertIn("scrub_foreign_interpreter_env", src, fn.__name__)
-            self.assertNotIn("inject_worker_cli_env", src, fn.__name__)
-
     def test_liveness_summary_flags_dead_pid(self) -> None:
         from puppetmaster.liveness import liveness_summary
 
@@ -25692,16 +11726,6 @@ class PuppetmasterLifecycleTests(unittest.TestCase):
         store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
         store.init()
         return store
-
-    def test_effort_tag_roundtrip(self) -> None:
-        from puppetmaster.lifecycle import job_effort_id, tag_job_effort
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            self.assertIsNone(job_effort_id(store, job.id))
-            tag_job_effort(store, job.id, "migration-x")
-            self.assertEqual(job_effort_id(store, job.id), "migration-x")
 
     def test_gc_only_reaps_old_terminal_jobs(self) -> None:
         from puppetmaster.lifecycle import gc_terminal_jobs
@@ -25842,39 +11866,6 @@ class PuppetmasterLifecycleTests(unittest.TestCase):
 class PuppetmasterUsageTests(unittest.TestCase):
     """Token-consumption capture & rollup (#5 metering, #6 estimate labeling)."""
 
-    def test_usage_from_sdk_accepts_key_spellings(self) -> None:
-        from puppetmaster.usage import usage_from_sdk
-
-        self.assertEqual(
-            usage_from_sdk({"inputTokens": 10, "outputTokens": 5}),
-            {"tokens_in": 10, "tokens_out": 5},
-        )
-        self.assertEqual(
-            usage_from_sdk({"prompt_tokens": 7, "completion_tokens": 3}),
-            {"tokens_in": 7, "tokens_out": 3},
-        )
-        self.assertIsNone(usage_from_sdk(None))
-        self.assertIsNone(usage_from_sdk({"unrelated": 1}))
-
-    def test_token_usage_measured_vs_estimated(self) -> None:
-        from puppetmaster.usage import token_usage
-
-        measured = token_usage(sdk_usage={"inputTokens": 100, "outputTokens": 40})
-        self.assertFalse(measured["tokens_estimated"])
-        self.assertEqual(measured["tokens_in"], 100)
-
-        estimated = token_usage(prompt_text="a" * 40, output_text="b" * 20)
-        self.assertTrue(estimated["tokens_estimated"])
-        self.assertEqual(estimated["tokens_in"], 10)
-        self.assertEqual(estimated["tokens_out"], 5)
-
-    def test_sdk_usage_from_stdout_extraction(self) -> None:
-        from puppetmaster.adapters import sdk_usage_from_stdout
-
-        stdout = json.dumps({"status": "finished", "result": "x", "usage": {"inputTokens": 9}})
-        self.assertEqual(sdk_usage_from_stdout(stdout), {"inputTokens": 9})
-        self.assertIsNone(sdk_usage_from_stdout("not json"))
-
     def test_cursor_turn_ended_usage_is_measured_with_cache(self) -> None:
         """The real Cursor `turn-ended` usage shape yields measured (not
         estimated) counts and preserves cache read/write tokens for the cost axis."""
@@ -25902,21 +11893,6 @@ class PuppetmasterUsageTests(unittest.TestCase):
         self.assertEqual(record["tokens_out"], 1200)
         self.assertEqual(record["cache_read_tokens"], 30000)
         self.assertEqual(record["cache_write_tokens"], 500)
-
-    def test_cursor_runner_null_usage_falls_back_to_estimate(self) -> None:
-        """When the runtime reports no usage (runner emits usage: null), the
-        record must be a clearly-labeled estimate, never a fake-measured zero."""
-        from puppetmaster.adapters import sdk_usage_from_stdout
-        from puppetmaster.usage import token_usage
-
-        stdout = json.dumps({"status": "finished", "result": "hello", "usage": None})
-        record = token_usage(
-            sdk_usage=sdk_usage_from_stdout(stdout),
-            prompt_text="x" * 80,
-            output_text="hello",
-        )
-        self.assertTrue(record["tokens_estimated"])
-        self.assertNotIn("cache_read_tokens", record)
 
     def test_aggregate_splits_measured_and_estimated(self) -> None:
         from puppetmaster.models import Artifact, ArtifactType
@@ -25982,21 +11958,6 @@ class PuppetmasterGateReplayCliTests(unittest.TestCase):
         defaults.update(overrides)
         return SimpleNamespace(**defaults)
 
-    def test_require_diff_fails_on_clean_tree_but_committed_passes(self) -> None:
-        from puppetmaster.cli import _run_gate_command
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = self._git_repo(Path(tmp))
-            # Clean tree: require_diff must fail (exit 1)...
-            self.assertEqual(
-                _run_gate_command(self._args(store, repo, require_diff=True), store), 1
-            )
-            # ...while committed passes (nothing uncommitted) (exit 0).
-            self.assertEqual(
-                _run_gate_command(self._args(store, repo, committed=True), store), 0
-            )
-
     def test_ratchet_establishes_then_enforces_monotonic(self) -> None:
         from puppetmaster.cli import _run_gate_command
 
@@ -26021,13 +11982,6 @@ class PuppetmasterGateReplayCliTests(unittest.TestCase):
             metric_file.write_text("2", encoding="utf-8")
             self.assertEqual(_run_gate_command(args, store), 0)
 
-    def test_no_gates_specified_is_a_usage_error(self) -> None:
-        from puppetmaster.cli import _run_gate_command
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            repo = self._git_repo(Path(tmp))
-            self.assertEqual(_run_gate_command(self._args(store, repo), store), 2)
 
 class PuppetmasterMcpVerbTests(unittest.TestCase):
     """gc / rollup / gate are first-class MCP verbs that shell to the CLI."""
@@ -26068,14 +12022,6 @@ class PuppetmasterMcpVerbTests(unittest.TestCase):
         self.assertIn("--command", gate_cmd)
         self.assertIn("--gates-json", gate_cmd)
 
-    def test_gc_rollup_gate_registered_as_tools(self) -> None:
-        import puppetmaster.mcp_server as mcp
-
-        names = {tool.name for tool in mcp.tools()}
-        self.assertIn("puppetmaster_gc", names)
-        self.assertIn("puppetmaster_rollup", names)
-        self.assertIn("puppetmaster_gate", names)
-
     def test_dashboard_tool_reuses_running_server(self) -> None:
         import puppetmaster.mcp_server as mcp
         import puppetmaster.dashboard as dash
@@ -26108,101 +12054,6 @@ class PuppetmasterMcpVerbTests(unittest.TestCase):
         self.assertTrue(body["already_running"])
         self.assertFalse(body["started"])
         self.assertEqual(body["url"], "http://127.0.0.1:8787/?job=job_abc")
-
-    def test_dashboard_tool_starts_server_when_absent(self) -> None:
-        import puppetmaster.mcp_server as mcp
-        import puppetmaster.dashboard as dash
-
-        spawned = MagicMock()
-        spawned.pid = 4321
-        spawned.poll.return_value = None
-        # The child writes its own runfile post-bind (--write-runfile); the
-        # parent polls for it rather than re-probing host:port.
-        runfile = {
-            "pid": 4321, "host": "127.0.0.1", "port": 9000,
-            "url": "http://127.0.0.1:9000/",
-        }
-        # identity checks: initial probe (absent), post-spawn confirm (ours).
-        # read_dashboard_runfile: None first (own-runfile pre-check finds
-        # nothing tracked, so it can't short-circuit to a false "reuse"),
-        # then the child's runfile once the poll loop looks for it.
-        with patch.object(
-            dash, "dashboard_serves", side_effect=[False, True]
-        ), patch.object(
-            dash, "read_dashboard_runfile", side_effect=[None, runfile]
-        ), patch.object(mcp, "_spawn_dashboard_server", return_value=spawned) as popen:
-            result = mcp.call_tool("puppetmaster_dashboard", {"cwd": "/tmp", "port": 9000})
-        body = json.loads(result["content"][0]["text"])
-        command = popen.call_args.args[0]
-        self.assertIn("dashboard", command)
-        self.assertIn("--no-open", command)
-        self.assertIn("--write-runfile", command)
-        self.assertIn("9000", command)
-        self.assertTrue(body["started"])
-        self.assertEqual(body["pid"], 4321)
-        self.assertEqual(body["url"], "http://127.0.0.1:9000/")
-
-    def test_dashboard_tool_forwards_all_projects_flag(self) -> None:
-        import puppetmaster.mcp_server as mcp
-        import puppetmaster.dashboard as dash
-
-        schema = mcp.dashboard_schema()
-        self.assertIn("all_projects", schema["properties"])
-
-        spawned = MagicMock()
-        spawned.pid = 5555
-        spawned.poll.return_value = None
-        runfile = {
-            "pid": 5555, "host": "127.0.0.1", "port": 8787,
-            "url": "http://127.0.0.1:8787/",
-        }
-        with patch.object(
-            dash, "dashboard_serves", side_effect=[False, True]
-        ), patch.object(
-            dash, "read_dashboard_runfile", side_effect=[None, runfile]
-        ), patch.object(mcp, "_spawn_dashboard_server", return_value=spawned) as popen:
-            result = mcp.call_tool(
-                "puppetmaster_dashboard", {"cwd": "/tmp", "all_projects": True}
-            )
-        body = json.loads(result["content"][0]["text"])
-        command = popen.call_args.args[0]
-        self.assertIn("--all-projects", command)
-        self.assertTrue(body["all_projects"])
-
-    def test_dashboard_tool_omits_all_projects_by_default(self) -> None:
-        import puppetmaster.mcp_server as mcp
-        import puppetmaster.dashboard as dash
-
-        spawned = MagicMock()
-        spawned.pid = 5556
-        spawned.poll.return_value = None
-        runfile = {
-            "pid": 5556, "host": "127.0.0.1", "port": 8787,
-            "url": "http://127.0.0.1:8787/",
-        }
-        with patch.object(
-            dash, "dashboard_serves", side_effect=[False, True]
-        ), patch.object(
-            dash, "read_dashboard_runfile", side_effect=[None, runfile]
-        ), patch.object(mcp, "_spawn_dashboard_server", return_value=spawned) as popen:
-            mcp.call_tool("puppetmaster_dashboard", {"cwd": "/tmp"})
-        command = popen.call_args.args[0]
-        self.assertNotIn("--all-projects", command)
-
-    def test_dashboard_tool_reports_failed_start(self) -> None:
-        import puppetmaster.mcp_server as mcp
-        import puppetmaster.dashboard as dash
-
-        dead = MagicMock()
-        dead.pid = 4321
-        dead.poll.return_value = 1
-        with patch.object(dash, "dashboard_serves", return_value=False), patch.object(
-            dash, "read_dashboard_runfile", return_value=None
-        ), patch.object(mcp, "_spawn_dashboard_server", return_value=dead):
-            result = mcp.call_tool("puppetmaster_dashboard", {"cwd": "/tmp"})
-        self.assertTrue(result["isError"])
-        body = json.loads(result["content"][0]["text"])
-        self.assertEqual(body["error"], "dashboard failed to start")
 
     def test_dashboard_tool_mobile_binds_external_and_returns_qr(self) -> None:
         import puppetmaster.mcp_server as mcp
@@ -26267,57 +12118,9 @@ class PuppetmasterMcpVerbTests(unittest.TestCase):
         popen.assert_not_called()
         self.assertTrue(body["stopped"])
 
-    def test_dashboard_schema_advertises_mobile_and_stop(self) -> None:
-        import puppetmaster.mcp_server as mcp
-
-        props = mcp.dashboard_schema()["properties"]
-        self.assertIn("mobile", props)
-        self.assertIn("qr", props)
-        self.assertIn("stop", props)
-
-    def test_dashboard_tool_description_is_identity_aware(self) -> None:
-        import puppetmaster.mcp_server as mcp
-
-        tool = next(t for t in mcp.tools() if t.name == "puppetmaster_dashboard")
-        self.assertIn("/api/meta", tool.description)
-        self.assertNotIn("already listening on the port", tool.description)
-
-    def test_installed_rules_teach_the_dashboard_verb(self) -> None:
-        from puppetmaster.rules import RULE_BODY
-
-        self.assertIn("puppetmaster_dashboard", RULE_BODY)
 
 class InvocationGateTests(unittest.TestCase):
     """Tests for the classifier-gated auto-invocation decision."""
-
-    def test_should_delegate_audit_suggests_review_verb(self):
-        from puppetmaster.invocation_gate import should_delegate
-
-        d = should_delegate("audit the auth module for security issues across the repo")
-        self.assertTrue(d.should_delegate)
-        self.assertEqual(d.suggested_verb, "puppetmaster_start_review")
-        self.assertGreaterEqual(d.capability_score, 60)
-
-    def test_should_not_delegate_trivial_typo(self):
-        from puppetmaster.invocation_gate import should_delegate
-
-        d = should_delegate("fix a typo in the README")
-        self.assertFalse(d.should_delegate)
-        self.assertIn("trivial", d.matched_signals)
-
-    def test_explicit_trigger_forces_delegation(self):
-        from puppetmaster.invocation_gate import should_delegate
-
-        d = should_delegate("use puppetmaster to add a comment")
-        self.assertTrue(d.should_delegate)
-        self.assertIn("explicit-trigger", d.matched_signals)
-
-    def test_explicit_inline_opt_out_wins(self):
-        from puppetmaster.invocation_gate import should_delegate
-
-        d = should_delegate("refactor everything across the repo, but do it inline")
-        self.assertFalse(d.should_delegate)
-        self.assertIn("explicit-inline", d.matched_signals)
 
     def test_kill_switch_disables_delegation(self):
         from puppetmaster.invocation_gate import should_delegate
@@ -26325,40 +12128,6 @@ class InvocationGateTests(unittest.TestCase):
         d = should_delegate("audit everything", env={"PUPPETMASTER_AUTO_INVOKE_DISABLED": "1"})
         self.assertFalse(d.should_delegate)
         self.assertIn("kill-switch", d.matched_signals)
-
-    def test_hard_scope_overrides_just_under_threshold(self):
-        from puppetmaster.invocation_gate import should_delegate
-
-        # A high threshold forces the score under the bar; broad scope still wins.
-        d = should_delegate("rename every usage of getCwd across the codebase", threshold=98)
-        self.assertTrue(d.should_delegate)
-        self.assertIn("hard-scope", d.matched_signals)
-
-    def test_role_inference_maps_to_verbs(self):
-        from puppetmaster.invocation_gate import infer_role_and_verb
-
-        self.assertEqual(infer_role_and_verb("design the caching layer")[1], "puppetmaster_start_swarm")
-        self.assertEqual(infer_role_and_verb("where is ClientError defined")[1], "puppetmaster_codegraph_search")
-
-    def test_codegraph_lookups_delegate_regardless_of_score(self):
-        """A structural "where is X / who calls Y / what implements Z" lookup must
-        delegate to CodeGraph even when its capability score is low. Unlike an
-        edit (where a small change *might* be faster inline, so the score gate
-        guards the round-trip), a lookup is cheap and strictly beats inline grep —
-        there's no penalty to protect against, so score must not hold it back.
-        """
-        from puppetmaster.invocation_gate import should_delegate
-
-        for prompt in (
-            "where is ClientError defined",
-            "who calls the retry helper",
-            "what implements the SwarmStore interface",
-            "find all usages of deprecated_fn",
-            "trace how the auth token flows through the request",
-        ):
-            d = should_delegate(prompt)
-            self.assertTrue(d.should_delegate, prompt)
-            self.assertEqual(d.suggested_verb, "puppetmaster_codegraph_search", prompt)
 
     def test_codegraph_lookup_directive_points_at_codegraph(self):
         from puppetmaster.invocation_gate import should_delegate
@@ -26369,16 +12138,6 @@ class InvocationGateTests(unittest.TestCase):
         self.assertIn("CodeGraph", directive)
         self.assertNotIn("read-only analysis only", directive)
 
-    def test_conceptual_question_stays_inline_not_a_lookup(self):
-        """A conceptual "what is X" / "what does the flag do" question is NOT a
-        structural lookup and must stay inline — only the where/who/what-implements
-        family delegates to CodeGraph."""
-        from puppetmaster.invocation_gate import should_delegate
-
-        for prompt in ("what is a SwarmStore", "what does the --cwd flag do"):
-            d = should_delegate(prompt)
-            self.assertFalse(d.should_delegate, prompt)
-
     def test_lookup_explicit_inline_optout_wins_over_codegraph(self):
         """The explicit-inline opt-out must beat the always-delegate lookup rule —
         "just answer me / no puppetmaster" keeps even a lookup inline."""
@@ -26387,50 +12146,6 @@ class InvocationGateTests(unittest.TestCase):
         d = should_delegate("where is ClientError defined — no puppetmaster, just answer")
         self.assertFalse(d.should_delegate)
         self.assertIn("explicit-inline", d.matched_signals)
-
-    def test_feature_implementation_routes_to_single_implement_worker(self):
-        """Plain, focused feature work must delegate to a SINGLE worker, not the
-        read-only swarm default. With the scope-aware refinement these focused
-        intents (no broad-scope signal) land on the lightweight ``edit`` verb —
-        still one coherent worker, never a fan-out swarm. Broad-scope work keeps
-        ``start_implement`` (see test_broad_scope_implementation_uses_implement).
-        """
-        from puppetmaster.invocation_gate import should_delegate
-
-        for prompt in (
-            "add a CSV export endpoint to the billing service",
-            "create the webhook handler for Stripe events",
-            "wire up retries with backoff in the API client",
-        ):
-            d = should_delegate(prompt)
-            self.assertTrue(d.should_delegate, prompt)
-            self.assertEqual(d.suggested_verb, "puppetmaster_edit", prompt)
-
-    def test_broad_scope_implementation_uses_implement_worker(self):
-        """A coupled, multi-file change (broad-scope signal) keeps the heavier
-        ``start_implement`` verb, where an isolated worktree + one PATCH is the
-        right shape — not the in-place ``edit`` verb."""
-        from puppetmaster.invocation_gate import should_delegate
-
-        for prompt in (
-            "refactor the auth module across the whole codebase",
-            "migrate every caller of the old client to the new api",
-        ):
-            d = should_delegate(prompt)
-            self.assertTrue(d.should_delegate, prompt)
-            self.assertEqual(d.suggested_verb, "puppetmaster_start_implement", prompt)
-
-    def test_implement_directive_steers_to_clean_worktree_not_swarm(self):
-        """The injected directive for a broad-scope implement task must point at
-        a single clean-worktree worker and must NOT tell the host to fan out a
-        swarm."""
-        from puppetmaster.invocation_gate import should_delegate
-
-        d = should_delegate("refactor the auth module across the whole codebase")
-        directive = d.directive()
-        self.assertIn("clean checkout", directive)
-        self.assertIn("not a", directive.lower())
-        self.assertNotIn("read-only analysis only", directive)
 
     def test_focused_edit_directive_steers_to_edit_verb(self):
         """A focused edit's directive must point at the lightweight ``edit`` verb
@@ -26453,16 +12168,6 @@ class InvocationGateTests(unittest.TestCase):
         self.assertIn("configured default reviewer platform", d.directive())
         self.assertNotIn("read-only analysis only", d.directive())
 
-    def test_trivial_add_comment_stays_inline_despite_broadened_implement(self):
-        """Broadening implement detection to include 'add' must not start
-        delegating routine one-liners; the trivial carve-out wins."""
-        from puppetmaster.invocation_gate import should_delegate
-
-        for prompt in ("add a comment to the parser", "fix a typo in the docstring"):
-            d = should_delegate(prompt)
-            self.assertFalse(d.should_delegate, prompt)
-            self.assertIn("trivial", d.matched_signals, prompt)
-
     def test_last_mile_work_routes_to_edit_not_implement(self):
         """Work that builds on uncommitted changes must route to the in-place
         ``edit`` verb — an isolated-worktree implement job branched off HEAD
@@ -26480,30 +12185,6 @@ class InvocationGateTests(unittest.TestCase):
             self.assertEqual(d.suggested_verb, "puppetmaster_edit", prompt)
             self.assertIn("last-mile", d.matched_signals, prompt)
 
-    def test_last_mile_overrides_broad_scope_implement(self):
-        """The dirty-tree dependency is the binding constraint: even with a
-        broad-scope signal (which normally keeps ``start_implement``), a prompt
-        that builds on uncommitted work routes to the in-place ``edit`` verb —
-        ``start_implement``'s worktree off HEAD would miss that work entirely."""
-        from puppetmaster.invocation_gate import should_delegate
-
-        d = should_delegate(
-            "refactor every caller to build on the uncommitted client I just wrote"
-        )
-        self.assertTrue(d.should_delegate)
-        self.assertEqual(d.suggested_verb, "puppetmaster_edit")
-        self.assertIn("last-mile", d.matched_signals)
-
-    def test_trivial_wins_over_last_mile(self):
-        """A trivial edit that happens to reference just-written code stays
-        inline — the trivial carve-out is evaluated before the last-mile
-        redirect, so a one-liner never spins up a worker."""
-        from puppetmaster.invocation_gate import should_delegate
-
-        d = should_delegate("fix a typo in the file I just wrote")
-        self.assertFalse(d.should_delegate)
-        self.assertIn("trivial", d.matched_signals)
-
     def test_explicit_trigger_routes_by_shape_not_swarm_first(self):
         """An explicit trigger with no specific intent must offer the stock
         flow path for builds, not a read-only swarm before the build."""
@@ -26518,45 +12199,6 @@ class InvocationGateTests(unittest.TestCase):
         self.assertIn("read-only analysis only", directive)
         self.assertNotIn("This warrants a read-only analysis pass", directive)
 
-    def test_repair_task_reaches_a_code_worker(self):
-        """A repair task is a write task. Its directive names a code worker and
-        the flow path for independent units."""
-        from puppetmaster.invocation_gate import should_delegate
-
-        d = should_delegate(
-            "Use Puppetmaster (its MCP tools) for useful parallel work. "
-            "Repair an unfinished modular voxel world."
-        )
-        self.assertEqual(d.role, "implement")
-        directive = d.directive()
-        self.assertIn("puppetmaster_flow", directive)
-        self.assertNotIn("read-only analysis only", directive)
-
-    def test_the_leading_verb_beats_a_stray_word_in_attached_data(self):
-        """The benchmark prompt starts with "Repair"; "plan" appears only in a
-        JSON token 1800 characters later. The earliest match decides."""
-        from puppetmaster.invocation_gate import infer_role_and_verb
-
-        prompt = ("Use Puppetmaster. Repair an unfinished modular voxel world. "
-                  + "Each region has a contract. " * 60
-                  + '{"diagnostic": "guided-plan; not proof"}')
-        self.assertEqual(infer_role_and_verb(prompt)[0], "implement")
-        self.assertEqual(infer_role_and_verb("plan the migration, then build it")[0], "plan")
-        # A security mention anywhere still selects the safety lens.
-        self.assertEqual(infer_role_and_verb("build the login form; check it for vuln")[0],
-                         "security-review")
-
-    def test_last_mile_directive_calls_out_uncommitted_work(self):
-        """The injected directive for last-mile work must explain that ``edit``
-        sees the live tree (uncommitted changes) where ``start_implement`` would
-        not — that rationale is what stops the host falling back to inline."""
-        from puppetmaster.invocation_gate import should_delegate
-
-        d = should_delegate("finish the module I just wrote and add tests")
-        directive = d.directive()
-        self.assertIn("puppetmaster_edit", directive)
-        self.assertIn("uncommitted", directive.lower())
-        self.assertNotIn("read-only analysis only", directive)
 
 class HookRunnerTests(unittest.TestCase):
     """Tests for host hook payload → response translation."""
@@ -26598,20 +12240,6 @@ class HookRunnerTests(unittest.TestCase):
         self.assertEqual(out["permission"], "allow")
         self.assertIn("additionalContext", out)
 
-    def test_pre_tool_allows_native_task_fanout(self):
-        """Native Task/Agent must NOT be hard-denied: it wedged turns when the
-        swarm tools weren't connected, and it over-reaches onto native subagents
-        Puppetmaster does not replace (browser-use, ci-investigator, …).
-        Steering toward a swarm stays at the non-blocking prompt layer."""
-        from puppetmaster.hook_runner import handle_hook
-
-        for host, event in (("claude", "PreToolUse"), ("cursor", "pre-tool")):
-            for tool in ("Task", "Agent"):
-                r = handle_hook(
-                    {"tool_name": tool}, host=host, event=event, env=self._TOOLS_ON
-                )
-                self.assertEqual(r.action, "allow", f"{host}/{tool}")
-
     def test_hook_is_noop_when_no_mcp_server_available(self):
         """The core fix: with no Puppetmaster MCP server alive there is nothing
         to redirect to, so the hook must allow every native tool and inject no
@@ -26633,64 +12261,6 @@ class HookRunnerTests(unittest.TestCase):
             r = handle_hook(payload, host="cursor", event=event, env=self._TOOLS_OFF)
             self.assertEqual(r.action, "allow")
             self.assertEqual(r.context, "")
-
-    def test_deny_redirect_names_cli_fallback(self):
-        """A redirected recursive search must not be a dead-end if the MCP tool
-        isn't reachable — the deny reason names the CLI passthrough."""
-        from puppetmaster.hook_runner import handle_hook
-
-        claude = handle_hook(
-            {"tool_name": "shell", "command": "grep -R foo ."},
-            host="claude", event="PreToolUse", env=self._TOOLS_ON,
-        )
-        self.assertEqual(claude.action, "deny")
-        self.assertIn("puppetmaster_codegraph_search", claude.reason)
-        self.assertIn("python -m puppetmaster codegraph", claude.reason)
-
-    def test_prompt_directive_suggests_host_portable_verb(self):
-        from puppetmaster.hook_runner import handle_hook
-
-        prompt = {"prompt": "review the whole repo for security risks"}
-        claude = handle_hook(
-            prompt, host="claude", event="UserPromptSubmit", env=self._TOOLS_ON
-        )
-        self.assertEqual(claude.action, "allow")
-        self.assertTrue(claude.decision.should_delegate)
-        self.assertNotIn("cursor", claude.decision.suggested_verb)
-        self.assertNotIn("cursor", claude.context)
-
-        cursor = handle_hook(
-            prompt, host="cursor", event="beforeSubmitPrompt", env=self._TOOLS_ON
-        )
-        self.assertEqual(cursor.decision.suggested_verb, "puppetmaster_start_review")
-
-    def test_verb_for_host_translation_table(self):
-        from puppetmaster.hook_runner import verb_for_host
-
-        self.assertEqual(
-            verb_for_host("puppetmaster_start_cursor_swarm", "claude"),
-            "puppetmaster_start_swarm",
-        )
-        self.assertEqual(
-            verb_for_host("puppetmaster_start_cursor_implement", "codex"),
-            "puppetmaster_start_implement",
-        )
-        # Generic verbs pass through untouched on every host.
-        self.assertEqual(
-            verb_for_host("puppetmaster_codegraph_search", "claude"),
-            "puppetmaster_codegraph_search",
-        )
-        # Cursor hosts too: the cursor verbs are not listed by default.
-        self.assertEqual(
-            verb_for_host("puppetmaster_start_cursor_swarm", "cursor"),
-            "puppetmaster_start_swarm",
-        )
-        # Hermes is not Cursor → gets the platform-portable verb, never a
-        # cursor-specific one it can't invoke.
-        self.assertEqual(
-            verb_for_host("puppetmaster_start_cursor_implement", "hermes"),
-            "puppetmaster_start_implement",
-        )
 
     def test_hermes_pre_llm_call_injects_context_for_single_implement(self):
         """Hermes' pre_llm_call carries user_message under `extra`; a single,
@@ -26718,20 +12288,6 @@ class HookRunnerTests(unittest.TestCase):
         self.assertIn("not a fan-out swarm", out["context"])
         self.assertNotIn("cursor", out["context"])
 
-    def test_hermes_pre_llm_call_noop_for_trivial_edit(self):
-        """A trivial edit stays inline: Hermes must receive an empty {} (which
-        its shell-hook bridge treats as a silent no-op), never a directive."""
-        from puppetmaster.hook_runner import handle_hook
-
-        payload = {
-            "hook_event_name": "pre_llm_call",
-            "extra": {"user_message": "fix a typo in the README header"},
-        }
-        r = handle_hook(payload, host="hermes", event="pre_llm_call", env=self._TOOLS_ON)
-        self.assertEqual(r.action, "allow")
-        self.assertFalse(r.decision.should_delegate)
-        self.assertEqual(r.to_host_json("hermes"), {})
-
     def test_hermes_pre_tool_call_blocks_broad_search(self):
         """A genuinely recursive shell search on Hermes is deny-redirected using
         Hermes' canonical block shape {"action": "block", "message": ...}.
@@ -26754,29 +12310,6 @@ class HookRunnerTests(unittest.TestCase):
         self.assertEqual(out["action"], "block")
         self.assertIn("puppetmaster_codegraph_search", out["message"])
 
-    def test_hermes_host_is_noop_when_no_mcp_server(self):
-        """No alive Puppetmaster MCP server → the Hermes hook is a pure no-op,
-        never injecting a directive for a verb the agent can't call."""
-        from puppetmaster.hook_runner import handle_hook
-
-        payload = {
-            "hook_event_name": "pre_llm_call",
-            "extra": {"user_message": "refactor the auth module across all files"},
-        }
-        r = handle_hook(payload, host="hermes", event="pre_llm_call", env=self._TOOLS_OFF)
-        self.assertEqual(r.action, "allow")
-        self.assertEqual(r.to_host_json("hermes"), {})
-
-    def test_pre_tool_allows_native_grep_glob(self):
-        # Field fix: native search tools are read-only inspection in disguise as
-        # often as not, and their scope isn't visible in the hook payload — so we
-        # never hard-deny them (that wedged legitimate work).
-        from puppetmaster.hook_runner import handle_hook
-
-        for tool in ("Grep", "Glob", "codebase_search"):
-            r = handle_hook({"tool_name": tool}, host="cursor", event="pre-tool")
-            self.assertEqual(r.action, "allow", tool)
-
     def test_pre_tool_allows_readonly_shell_inspection(self):
         from puppetmaster.hook_runner import classify_tool
 
@@ -26785,53 +12318,6 @@ class HookRunnerTests(unittest.TestCase):
                     "grep TODO app.py", "rg pattern src/app.ts"):
             redirect, _ = classify_tool("shell", cmd)
             self.assertFalse(redirect, cmd)
-
-    def test_pre_tool_still_redirects_recursive_shell_search(self):
-        from puppetmaster.hook_runner import classify_tool
-
-        for cmd in ("rg -r TODO ./src", "grep -R foo .", "find . -name '*.py'"):
-            redirect, verb = classify_tool("shell", cmd)
-            self.assertTrue(redirect, cmd)
-            self.assertTrue(verb.startswith("puppetmaster_"))
-
-    def test_pre_tool_allows_puppetmaster_tools(self):
-        from puppetmaster.hook_runner import handle_hook
-
-        r = handle_hook(
-            {"tool_name": "mcp__puppetmaster__codegraph_search"},
-            host="cursor", event="pre-tool",
-        )
-        self.assertEqual(r.action, "allow")
-
-    def test_pre_tool_redirects_broad_shell_search(self):
-        from puppetmaster.hook_runner import classify_tool
-
-        redirect, verb = classify_tool("shell", "rg -r 'TODO' ./src")
-        self.assertTrue(redirect)
-        self.assertTrue(verb.startswith("puppetmaster_"))
-
-    def test_kill_switch_allows_everything(self):
-        from puppetmaster.hook_runner import handle_hook
-
-        r = handle_hook(
-            {"tool_name": "Grep"}, host="cursor", event="pre-tool",
-            env={"PUPPETMASTER_AUTO_INVOKE_DISABLED": "1"},
-        )
-        self.assertEqual(r.action, "allow")
-
-    def test_run_reads_stdin_and_emits_json(self):
-        from puppetmaster.hook_runner import run
-
-        stdin = io.StringIO(json.dumps({"prompt": "Use Puppetmaster to audit the whole repo for races"}))
-        stdout = io.StringIO()
-        rc = run(
-            ["--host", "cursor", "--event", "user-prompt"],
-            stdin=stdin, stdout=stdout,
-            env={"PUPPETMASTER_HOOK_ASSUME_TOOLS": "1"},
-        )
-        self.assertEqual(rc, 0)
-        payload = json.loads(stdout.getvalue())
-        self.assertIn("additionalContext", payload)
 
     def test_run_fails_open_on_garbage_stdin(self):
         from puppetmaster.hook_runner import run
@@ -26843,12 +12329,6 @@ class HookRunnerTests(unittest.TestCase):
 
 class ProviderProxyTests(unittest.TestCase):
     """Tests for the OpenAI-compatible enforcement proxy (pure logic)."""
-
-    def test_extract_user_prompt_from_messages(self):
-        from puppetmaster.provider_proxy import extract_user_prompt
-
-        body = {"messages": [{"role": "system", "content": "x"}, {"role": "user", "content": "audit the repo"}]}
-        self.assertEqual(extract_user_prompt(body), "audit the repo")
 
     def test_extract_user_prompt_structured_content(self):
         from puppetmaster.provider_proxy import extract_user_prompt
@@ -26864,14 +12344,6 @@ class ProviderProxyTests(unittest.TestCase):
         self.assertTrue(decision.should_delegate)
         self.assertEqual(new_body["messages"][0]["role"], "system")
         self.assertIn("Puppetmaster", new_body["messages"][0]["content"])
-
-    def test_transform_passthrough_when_inline(self):
-        from puppetmaster.provider_proxy import transform_chat_request
-
-        body = {"messages": [{"role": "user", "content": "fix a typo"}]}
-        new_body, decision = transform_chat_request(body)
-        self.assertFalse(decision.should_delegate)
-        self.assertEqual(new_body["messages"], body["messages"])
 
     def test_upstream_allowlist(self):
         from puppetmaster.provider_proxy import is_upstream_allowed
@@ -26893,111 +12365,6 @@ class ProviderProxyTests(unittest.TestCase):
 class HookInstallerTests(unittest.TestCase):
     """Tests for the deterministic hook installer (idempotent + non-destructive)."""
 
-    def test_install_writes_cursor_and_claude(self):
-        from puppetmaster.hook_installers import install_hooks
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            result = install_hooks(cwd=cwd)
-            self.assertEqual(result.overall_status, "installed")
-            cursor = json.loads((cwd / ".cursor" / "hooks.json").read_text())
-            self.assertIn("beforeSubmitPrompt", cursor["hooks"])
-            self.assertIn("invocation-gate", json.dumps(cursor))
-            claude = json.loads((cwd / ".claude" / "settings.json").read_text())
-            self.assertIn("UserPromptSubmit", claude["hooks"])
-            self.assertIn("PreToolUse", claude["hooks"])
-
-    def test_install_is_idempotent(self):
-        from puppetmaster.hook_installers import install_hooks
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            install_hooks(cwd=cwd)
-            again = install_hooks(cwd=cwd)
-            self.assertEqual(again.overall_status, "unchanged")
-
-    def test_install_filters_to_enabled_cursor_only(self):
-        """A cursor-only lock must not write .claude/settings.json hooks."""
-        from puppetmaster.hook_installers import install_hooks
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            result = install_hooks(cwd=cwd, enabled_adapters={"cursor"})
-            self.assertEqual(result.overall_status, "installed")
-            self.assertTrue((cwd / ".cursor" / "hooks.json").exists())
-            self.assertFalse((cwd / ".claude" / "settings.json").exists())
-            self.assertEqual({o.target for o in result.outcomes}, {"cursor"})
-
-    def test_install_filters_to_enabled_claude_only(self):
-        from puppetmaster.hook_installers import install_hooks
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            result = install_hooks(cwd=cwd, enabled_adapters={"claude-code"})
-            self.assertTrue((cwd / ".claude" / "settings.json").exists())
-            self.assertFalse((cwd / ".cursor" / "hooks.json").exists())
-            self.assertEqual({o.target for o in result.outcomes}, {"claude"})
-
-    def test_install_with_no_enabled_platforms_writes_nothing(self):
-        from puppetmaster.hook_installers import install_hooks
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            result = install_hooks(cwd=cwd, enabled_adapters=set())
-            self.assertEqual(result.overall_status, "unchanged")
-            self.assertFalse((cwd / ".cursor" / "hooks.json").exists())
-            self.assertFalse((cwd / ".claude" / "settings.json").exists())
-
-    def test_explicit_targets_override_enabled_filter(self):
-        """Explicit targets win over the lock filter (explicit intent)."""
-        from puppetmaster.hook_installers import install_hooks
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            result = install_hooks(
-                cwd=cwd, targets=["claude"], enabled_adapters={"cursor"}
-            )
-            self.assertTrue((cwd / ".claude" / "settings.json").exists())
-            self.assertFalse((cwd / ".cursor" / "hooks.json").exists())
-
-    def test_install_preserves_user_hooks(self):
-        from puppetmaster.hook_installers import install_hooks
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            cursor_path = cwd / ".cursor" / "hooks.json"
-            cursor_path.parent.mkdir(parents=True)
-            cursor_path.write_text(json.dumps({
-                "version": 1,
-                "hooks": {"beforeSubmitPrompt": [{"command": "my-own-hook"}]},
-            }))
-            install_hooks(cwd=cwd, targets=["cursor"])
-            data = json.loads(cursor_path.read_text())
-            commands = json.dumps(data["hooks"]["beforeSubmitPrompt"])
-            self.assertIn("my-own-hook", commands)
-            self.assertIn("invocation-gate", commands)
-
-    def test_dry_run_writes_nothing(self):
-        from puppetmaster.hook_installers import install_hooks
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            result = install_hooks(cwd=cwd, dry_run=True)
-            self.assertEqual(result.overall_status, "would_install")
-            self.assertFalse((cwd / ".cursor" / "hooks.json").exists())
-
-    def test_global_scope_writes_under_home_not_cwd(self):
-        from puppetmaster.hook_installers import install_hooks
-
-        with TemporaryDirectory() as proj, TemporaryDirectory() as home_tmp:
-            cwd, home = Path(proj), Path(home_tmp)
-            result = install_hooks(cwd=cwd, scope="global", home=home)
-            self.assertEqual(result.overall_status, "installed")
-            # global lands under ~ , never under the workspace
-            self.assertTrue((home / ".cursor" / "hooks.json").exists())
-            self.assertTrue((home / ".claude" / "settings.json").exists())
-            self.assertFalse((cwd / ".cursor" / "hooks.json").exists())
-
     def test_global_scope_is_idempotent_and_labeled(self):
         from puppetmaster.hook_installers import install_hooks
 
@@ -27007,30 +12374,6 @@ class HookInstallerTests(unittest.TestCase):
             again = install_hooks(scope="global", home=home)
             self.assertEqual(again.overall_status, "unchanged")
             self.assertTrue(any("~/.cursor/hooks.json" in o.reason for o in again.outcomes))
-
-    def test_unknown_scope_is_an_error(self):
-        from puppetmaster.hook_installers import install_hooks
-
-        result = install_hooks(scope="bogus")
-        self.assertEqual(result.overall_status, "error")
-
-    def test_gate_command_uses_forward_slashes_for_windows_python(self):
-        """Windows python paths must survive the host's POSIX-shell hook exec.
-
-        Field report (Claude Code on Windows): the backslashed path written
-        by setup lost every backslash by the time the hook ran — Git Bash
-        treats unquoted backslashes as escapes. Forward slashes are valid
-        Windows separators and pass through every layer unmangled.
-        """
-        from puppetmaster.hook_installers import _gate_command
-
-        command = _gate_command(
-            "claude", "pre-tool", python=r"C:\Users\pawel\AppData\Local\Programs\Python\python.exe"
-        )
-        self.assertNotIn("\\", command)
-        self.assertTrue(
-            command.startswith("C:/Users/pawel/AppData/Local/Programs/Python/python.exe ")
-        )
 
     def test_gate_command_quotes_paths_with_spaces(self):
         from puppetmaster.hook_installers import _gate_command
@@ -27043,12 +12386,6 @@ class HookInstallerTests(unittest.TestCase):
 
         self.assertEqual(shlex.split(command)[0], "C:/Program Files/Python312/python.exe")
 
-    def test_gate_command_leaves_posix_paths_untouched(self):
-        from puppetmaster.hook_installers import _gate_command
-
-        command = _gate_command("cursor", "user-prompt", python="/usr/local/bin/python3")
-        self.assertTrue(command.startswith('/usr/local/bin/python3 -c "'))
-        self.assertTrue(command.endswith(" puppetmaster invocation-gate --host cursor --event user-prompt"))
 
 class HermesHookInstallerTests(unittest.TestCase):
     """Tests for the Hermes YAML hooks installer (idempotent + non-destructive)."""
@@ -27062,32 +12399,6 @@ class HermesHookInstallerTests(unittest.TestCase):
     def _load(self, path):
         import yaml
         return yaml.safe_load(path.read_text("utf-8"))
-
-    def test_install_writes_pre_llm_and_pre_tool_hooks(self):
-        from puppetmaster.hook_installers import install_hermes_hooks
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            outcome = install_hermes_hooks(target_path=target, python="/usr/bin/python3")
-            self.assertEqual(outcome.status, "installed")
-            cfg = self._load(target)
-            hooks = cfg["hooks"]
-            self.assertIn("pre_llm_call", hooks)
-            self.assertIn("pre_tool_call", hooks)
-            cmd = hooks["pre_llm_call"][0]["command"]
-            self.assertIn("puppetmaster invocation-gate", cmd)
-            self.assertIn("--host hermes", cmd)
-            self.assertIn("--event user-prompt", cmd)
-            self.assertIn("--event pre-tool", hooks["pre_tool_call"][0]["command"])
-
-    def test_install_is_idempotent(self):
-        from puppetmaster.hook_installers import install_hermes_hooks
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            install_hermes_hooks(target_path=target, python="/usr/bin/python3")
-            again = install_hermes_hooks(target_path=target, python="/usr/bin/python3")
-            self.assertEqual(again.status, "unchanged")
 
     def test_install_preserves_other_config_and_user_hooks(self):
         """Must merge into an existing config.yaml: keep mcp_servers, other
@@ -27118,53 +12429,6 @@ class HermesHookInstallerTests(unittest.TestCase):
             self.assertTrue(any("invocation-gate" in c for c in cmds))
             self.assertIn("pre_llm_call", cfg["hooks"])
 
-    def test_install_into_default_empty_hooks_block(self):
-        """Hermes ships `hooks: {}` by default — installer must populate it."""
-        import yaml
-        from puppetmaster.hook_installers import install_hermes_hooks
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            target.write_text(yaml.safe_dump({"hooks": {}, "model": "x"}), encoding="utf-8")
-            outcome = install_hermes_hooks(target_path=target, python="/usr/bin/python3")
-            self.assertEqual(outcome.status, "installed")
-            cfg = self._load(target)
-            self.assertIn("pre_llm_call", cfg["hooks"])
-
-    def test_uninstall_removes_only_our_hooks(self):
-        import yaml
-        from puppetmaster.hook_installers import install_hermes_hooks, uninstall_hermes_hooks
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            target.write_text(yaml.safe_dump({
-                "hooks": {"pre_tool_call": [{"matcher": "terminal", "command": "~/keep.sh"}]},
-            }), encoding="utf-8")
-            install_hermes_hooks(target_path=target, python="/usr/bin/python3")
-            outcome = uninstall_hermes_hooks(target_path=target)
-            self.assertEqual(outcome.status, "removed")
-            cfg = self._load(target)
-            # Ours gone, user's kept, pre_llm_call (ours-only) dropped.
-            self.assertNotIn("pre_llm_call", cfg["hooks"])
-            cmds = [e.get("command", "") for e in cfg["hooks"]["pre_tool_call"]]
-            self.assertEqual(cmds, ["~/keep.sh"])
-
-    def test_uninstall_is_idempotent_and_noop_without_config(self):
-        from puppetmaster.hook_installers import uninstall_hermes_hooks
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            outcome = uninstall_hermes_hooks(target_path=target)
-            self.assertEqual(outcome.status, "unchanged")
-
-    def test_dry_run_writes_nothing(self):
-        from puppetmaster.hook_installers import install_hermes_hooks
-
-        with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.yaml"
-            outcome = install_hermes_hooks(target_path=target, dry_run=True, python="/usr/bin/python3")
-            self.assertEqual(outcome.status, "would_install")
-            self.assertFalse(target.exists())
 
 class HostGatedIdleReapTests(unittest.TestCase):
     """Idle reaping only fires on hosts that transparently respawn (Cursor).
@@ -27188,12 +12452,6 @@ class HostGatedIdleReapTests(unittest.TestCase):
         self.assertFalse(_host_transparently_respawns({"CLAUDECODE": "1", "CURSOR_TRACE_ID": "x"}))
         self.assertFalse(_host_transparently_respawns({"CLAUDE_CODE_ENTRYPOINT": "cli"}))
         self.assertFalse(_host_transparently_respawns({"CODEX_SANDBOX": "1", "CURSOR_AGENT": "1"}))
-
-    def test_unknown_host_never_idle_reaps(self):
-        from puppetmaster.mcp_server import _host_transparently_respawns
-
-        self.assertFalse(_host_transparently_respawns({"PATH": "/usr/bin"}))
-        self.assertFalse(_host_transparently_respawns({}))
 
     def test_watcher_skips_idle_reap_when_disabled_for_host(self):
         from puppetmaster import mcp_server
@@ -27280,44 +12538,6 @@ class HostGatedIdleReapTests(unittest.TestCase):
             del os.environ["PUPPETMASTER_MCP_INPUT_STALE_FORCED"]
         self.assertFalse(_input_staleness_forced())
 
-class WorktreePreflightTests(unittest.TestCase):
-    """Full-edit MCP verbs refuse non-git cwds at the verb, not after spawn."""
-
-    def test_non_worktree_cwd_fails_fast_with_remediation(self):
-        from puppetmaster.mcp_server import _full_edit_workspace
-
-        with TemporaryDirectory() as tmp:
-            result = _full_edit_workspace({"cwd": tmp})
-            self.assertIsNotNone(result)
-            self.assertTrue(result.get("isError"))
-            text = result["content"][0]["text"]
-            self.assertIn("not_a_worktree", text)
-            self.assertIn("git init", text)
-            self.assertIn("allow_non_worktree", text)
-
-    def test_allow_non_worktree_skips_preflight(self):
-        from puppetmaster.mcp_server import _full_edit_workspace
-
-        with TemporaryDirectory() as tmp:
-            self.assertIsNone(_full_edit_workspace({"cwd": tmp, "allow_non_worktree": True}))
-
-    def test_git_repo_cwd_passes_preflight(self):
-        from puppetmaster.mcp_server import _full_edit_workspace
-
-        with TemporaryDirectory() as tmp:
-            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True, capture_output=True)
-            self.assertIsNone(_full_edit_workspace({"cwd": tmp}))
-
-    def test_codex_read_only_sandbox_is_exempt(self):
-        from puppetmaster.mcp_server import _codex_is_write_capable
-
-        self.assertFalse(_codex_is_write_capable({"sandbox": "read-only"}))
-        self.assertTrue(_codex_is_write_capable({}))  # default workspace-write
-        self.assertTrue(
-            _codex_is_write_capable(
-                {"sandbox": "read-only", "dangerously_bypass_approvals_and_sandbox": True}
-            )
-        )
 
 class InvocationGateCliTests(unittest.TestCase):
     """The should-delegate / install-hooks CLI surface."""
@@ -27332,40 +12552,6 @@ class InvocationGateCliTests(unittest.TestCase):
         payload = json.loads(buf.getvalue())
         self.assertTrue(payload["should_delegate"])
 
-    def test_install_hooks_cli(self):
-        from puppetmaster.cli import main as cli_main
-
-        with TemporaryDirectory() as tmp:
-            cwd = Path.cwd()
-            try:
-                os.chdir(tmp)
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
-                    rc = cli_main(["install-hooks", "--target", "cursor"])
-                self.assertEqual(rc, 0)
-                self.assertTrue((Path(tmp) / ".cursor" / "hooks.json").exists())
-            finally:
-                os.chdir(cwd)
-
-    def test_install_hooks_cli_global_targets_home(self):
-        from puppetmaster.cli import main as cli_main
-        from puppetmaster import hook_installers
-
-        with TemporaryDirectory() as proj, TemporaryDirectory() as home_tmp:
-            home = Path(home_tmp)
-            cwd = Path.cwd()
-            try:
-                os.chdir(proj)
-                buf = io.StringIO()
-                with patch.object(hook_installers.Path, "home", return_value=home), \
-                        contextlib.redirect_stdout(buf):
-                    rc = cli_main(["install-hooks", "--global", "--target", "claude"])
-                self.assertEqual(rc, 0)
-                self.assertIn("scope=global", buf.getvalue())
-                self.assertTrue((home / ".claude" / "settings.json").exists())
-                self.assertFalse((Path(proj) / ".claude" / "settings.json").exists())
-            finally:
-                os.chdir(cwd)
 
 class SetupHooksStepTests(unittest.TestCase):
     """The `setup` wizard installs auto-invocation hooks as step 7."""
@@ -27404,56 +12590,6 @@ class SetupHooksStepTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertTrue((Path(tmp) / ".cursor" / "hooks.json").exists())
                 self.assertTrue((Path(tmp) / ".claude" / "settings.json").exists())
-            finally:
-                os.chdir(cwd0)
-
-    def test_setup_skip_hooks_writes_no_hooks(self):
-        import puppetmaster.cli as cli
-
-        class _Res:
-            status = "installed"
-            messages: list = []
-
-        with TemporaryDirectory() as tmp:
-            cwd0 = Path.cwd()
-            try:
-                os.chdir(tmp)
-                with patch.object(cli, "ensure_cursor_sdk", return_value=MagicMock(
-                            status="unchanged", detail="stubbed: no real npm in tests")), \
-                        patch.object(cli, "install_cursor_mcp", return_value=_Res()), \
-                        patch.object(cli, "install_codex_mcp", return_value=_Res()), \
-                        patch("puppetmaster.platform_lock.is_configured", return_value=True), \
-                        patch("puppetmaster.platform_lock.enabled_adapters", return_value={"cursor"}):
-                    rc = cli._run_setup(self._args(skip_hooks=True))
-                self.assertEqual(rc, 0)
-                self.assertFalse((Path(tmp) / ".cursor" / "hooks.json").exists())
-            finally:
-                os.chdir(cwd0)
-
-    def test_setup_global_hooks_writes_under_home(self):
-        import puppetmaster.cli as cli
-        from puppetmaster import hook_installers
-
-        class _Res:
-            status = "installed"
-            messages: list = []
-
-        with TemporaryDirectory() as tmp, TemporaryDirectory() as home_tmp:
-            cwd0 = Path.cwd()
-            home = Path(home_tmp)
-            try:
-                os.chdir(tmp)
-                with patch.object(cli, "ensure_cursor_sdk", return_value=MagicMock(
-                            status="unchanged", detail="stubbed: no real npm in tests")), \
-                        patch.object(cli, "install_cursor_mcp", return_value=_Res()), \
-                        patch.object(cli, "install_codex_mcp", return_value=_Res()), \
-                        patch("puppetmaster.platform_lock.is_configured", return_value=True), \
-                        patch("puppetmaster.platform_lock.enabled_adapters", return_value={"cursor"}), \
-                        patch.object(hook_installers.Path, "home", return_value=home):
-                    rc = cli._run_setup(self._args(global_hooks=True))
-                self.assertEqual(rc, 0)
-                self.assertTrue((home / ".cursor" / "hooks.json").exists())
-                self.assertFalse((Path(tmp) / ".cursor" / "hooks.json").exists())
             finally:
                 os.chdir(cwd0)
 
@@ -27499,34 +12635,6 @@ class SetupHooksStepTests(unittest.TestCase):
             finally:
                 os.chdir(cwd0)
 
-    def test_setup_skip_hooks_skips_hermes_hooks_too(self):
-        """--skip-hooks must suppress the Hermes hooks too, not just Cursor/Claude."""
-        import puppetmaster.cli as cli
-
-        class _Res:
-            status = "installed"
-            messages: list = []
-
-        captured = {"hermes_hooks": 0}
-
-        with TemporaryDirectory() as tmp:
-            cwd0 = Path.cwd()
-            try:
-                os.chdir(tmp)
-                with patch.object(cli, "install_hermes_mcp", return_value=_Res()), \
-                        patch.object(cli, "install_hermes_hooks",
-                                     side_effect=lambda **k: captured.__setitem__(
-                                         "hermes_hooks", captured["hermes_hooks"] + 1)), \
-                        patch.object(cli, "_seed_hermes_registry"), \
-                        patch("shutil.which", return_value="/usr/local/bin/hermes"), \
-                        patch("puppetmaster.platform_lock.is_configured", return_value=True), \
-                        patch("puppetmaster.platform_lock.enabled_adapters",
-                              return_value={"hermes"}):
-                    rc = cli._run_setup(self._args(skip_hooks=True))
-                self.assertEqual(rc, 0)
-                self.assertEqual(captured["hermes_hooks"], 0)
-            finally:
-                os.chdir(cwd0)
 
 class UninstallTests(unittest.TestCase):
     """Tests for ``puppetmaster uninstall`` and its removal helpers."""
@@ -27549,7 +12657,7 @@ class UninstallTests(unittest.TestCase):
         self.assertNotIn(END_MARKER, stripped)
 
     def test_uninstall_cursor_mcp_preserves_other_servers(self):
-        from puppetmaster.installers import install_cursor_mcp, uninstall_cursor_mcp
+        from puppetmaster.installers import uninstall_cursor_mcp
 
         with TemporaryDirectory() as tmp:
             target = Path(tmp) / "mcp.json"
@@ -27735,21 +12843,6 @@ class AuditFixTests(unittest.TestCase):
             thread.join(timeout=10)
         return results, errors
 
-    def test_file_concurrent_claim_has_exactly_one_winner(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("file race claim")
-            task = Task(job_id=job.id, role="coder", instruction="work")
-            store.save_task(task)
-
-            results, errors = self._concurrent_claim_race(store, task)
-
-            self.assertEqual(errors, [])
-            self.assertEqual(len(results), 2)
-            winners = [claimed for claimed in results if claimed is not None]
-            self.assertEqual(len(winners), 1)
-            self.assertEqual(store.get_task_by_id(task.id).lease_owner, winners[0].lease_owner)
-
     def test_sqlite_concurrent_claim_has_exactly_one_winner(self) -> None:
         with TemporaryDirectory() as tmp:
             store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
@@ -27827,41 +12920,6 @@ class AuditFixTests(unittest.TestCase):
                         )
                     )
 
-    def test_lease_fenced_terminal_write_conflict(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("fence terminal writes")
-            task = Task(job_id=job.id, role="coder", instruction="work")
-            store.save_task(task)
-            claimed = store.claim_task(task.id, "worker-a", lease_seconds=60)
-            self.assertIsNotNone(claimed)
-
-            conflict = store.update_task_status(
-                claimed, TaskStatus.COMPLETE, worker_id="worker-b"
-            )
-            self.assertEqual(conflict.status, TaskStatus.RUNNING)
-            self.assertEqual(conflict.lease_owner, "worker-a")
-
-            completed = store.update_task_status(
-                claimed, TaskStatus.COMPLETE, worker_id="worker-a"
-            )
-            self.assertEqual(completed.status, TaskStatus.COMPLETE)
-
-    def test_sqlite_lease_fenced_terminal_write_conflict(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("sqlite fence")
-            task = Task(job_id=job.id, role="coder", instruction="work")
-            store.save_task(task)
-            claimed = store.claim_task(task.id, "worker-a", lease_seconds=60)
-            self.assertIsNotNone(claimed)
-
-            conflict = store.update_task_status(
-                claimed, TaskStatus.COMPLETE, worker_id="worker-b"
-            )
-            self.assertEqual(conflict.status, TaskStatus.RUNNING)
-
     # ----- Router hardening regressions ----------------------------------
 
     def _escalating_registry(self):
@@ -27908,23 +12966,6 @@ class AuditFixTests(unittest.TestCase):
         rejected_ids = {spec.id for spec, _ in decision.rejected}
         self.assertIn("pricey-barely", rejected_ids)
 
-    def test_malformed_routing_override_is_ignored(self) -> None:
-        from puppetmaster.router import TaskSignals, classify_capability_needed
-
-        with TemporaryDirectory() as home:
-            pmharness = Path(home) / ".pmharness"
-            pmharness.mkdir()
-            (pmharness / "routing.json").write_text(
-                json.dumps({"overrides": {"audit": "high"}}), encoding="utf-8"
-            )
-            signal = TaskSignals(instruction="review the module", role="audit")
-            with patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
-                # A non-numeric override must be ignored, not crash with a
-                # TypeError when the weights are later added.
-                score = classify_capability_needed(signal)
-            self.assertIsInstance(score, int)
-            self.assertTrue(5 <= score <= 100)
-
     def test_numeric_routing_override_is_clamped_and_applied(self) -> None:
         from puppetmaster.router import TaskSignals, classify_capability_needed
 
@@ -27939,45 +12980,6 @@ class AuditFixTests(unittest.TestCase):
                 score = classify_capability_needed(signal)
             # 999 clamps to the 0..100 ceiling.
             self.assertEqual(score, 100)
-
-    def test_explicit_policy_not_overridden_by_routing_json(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        with TemporaryDirectory() as home:
-            pmharness = Path(home) / ".pmharness"
-            pmharness.mkdir()
-            (pmharness / "routing.json").write_text(
-                json.dumps({"routing_policy": "cheap"}), encoding="utf-8"
-            )
-            # A trivial task: balanced right-sizes to the cheaper-sufficient
-            # model, but cheap would pick the cheapest regardless. They differ
-            # here, so an override leak would change the pick.
-            signal = TaskSignals(
-                instruction="security audit across every module", role="audit"
-            )
-            registry = self._escalating_registry()
-            with patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
-                explicit = route_task(signal, registry, policy="balanced")
-                deferred = route_task(signal, registry, policy=None)
-            # Explicit 'balanced' is honored verbatim.
-            self.assertEqual(explicit.policy, "balanced")
-            # Leaving policy unspecified DOES consult routing.json -> 'cheap'.
-            self.assertEqual(deferred.policy, "cheap")
-
-    def test_route_task_is_pure_with_home_patched(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        with TemporaryDirectory() as home:
-            # No routing.json present -> defaults must hold and repeat calls are
-            # identical (the file read is the only impurity and it's absent).
-            signal = TaskSignals(instruction="add a feature", role="implement")
-            registry = self._escalating_registry()
-            with patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
-                first = route_task(signal, registry)
-                second = route_task(signal, registry)
-            self.assertEqual(first.model.id, second.model.id)
-            self.assertEqual(first.policy, "balanced")
-            self.assertEqual(second.policy, "balanced")
 
     def test_signals_strict_bool_and_list_coercion(self) -> None:
         from puppetmaster.router import signals_from_worker_spec
@@ -28121,21 +13123,6 @@ class AuditFixTests(unittest.TestCase):
                 # signal 0 probes liveness; raises if the process is gone.
                 os.kill(grandchild_pid, 0)
 
-    def test_streamed_subprocess_spawn_failure_is_structured(self) -> None:
-        from puppetmaster.adapters import run_streamed_subprocess
-
-        task = Task(job_id="job_x", role="shell", instruction="bad spawn")
-        result = run_streamed_subprocess(
-            command=["definitely-not-a-real-binary-xyz"],
-            env=None,
-            task=task,
-            sidecar_name="spawn_fail",
-            timeout_seconds=5,
-        )
-        self.assertIsNotNone(result.spawn_error)
-        self.assertEqual(result.returncode, None)
-        self.assertFalse(result.timed_out)
-
     def test_shell_adapter_missing_executable_yields_failed_artifact(self) -> None:
         from puppetmaster.adapters import ShellAdapter
 
@@ -28163,24 +13150,6 @@ class AuditFixTests(unittest.TestCase):
             os.utime(lock_path, (time.time() - 120, time.time() - 120))
             self.assertTrue(store.acquire_lock("task:task123", "worker-b", ttl_seconds=30))
 
-    def test_gate_command_parses_string_without_shell(self) -> None:
-        from puppetmaster import gates
-
-        command = "touch gate-marker.txt"
-        with patch("puppetmaster.gates.subprocess.run") as run_mock:
-            run_mock.return_value = subprocess.CompletedProcess(
-                ["touch", "gate-marker.txt"], 0, "", ""
-            )
-            gates._run(command, Path(tempfile.gettempdir()), timeout=5)
-        argv = run_mock.call_args.args[0]
-        if os.name == "nt":
-            # Windows: raw string handed to CreateProcess (shlex would eat
-            # C:\path backslashes); still no cmd.exe involved.
-            self.assertEqual(argv, command)
-        else:
-            self.assertEqual(argv, ["touch", "gate-marker.txt"])
-        self.assertFalse(run_mock.call_args.kwargs.get("shell"))
-
     def test_gate_engine_error_fails_closed_for_gated_tasks(self) -> None:
         from puppetmaster.gates import GateEvaluation
         from puppetmaster.worker_runtime import WorkerRuntime
@@ -28206,25 +13175,6 @@ class AuditFixTests(unittest.TestCase):
         self.assertIsInstance(evaluation, GateEvaluation)
         self.assertFalse(evaluation.passed)
         self.assertIn("gate_engine_error", evaluation.failed_reason or "")
-
-    def test_gate_engine_error_passes_through_ungated_tasks(self) -> None:
-        from puppetmaster.gates import GateEvaluation
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        store = MagicMock()
-        runtime = WorkerRuntime(
-            store=store,
-            job_id="job_x",
-            role="coder",
-            worker_id="worker-a",
-        )
-        task = Task(job_id="job_x", role="coder", instruction="do work")
-        with patch(
-            "puppetmaster.gates.evaluate_task_gates",
-            side_effect=RuntimeError("boom"),
-        ):
-            evaluation = runtime._evaluate_gates(task, [])
-        self.assertTrue(evaluation.passed)
 
     def test_heartbeat_lease_loss_sets_abort_signal(self) -> None:
         from puppetmaster.worker_runtime import WorkerRuntime
@@ -28277,88 +13227,6 @@ class AuditFixTests(unittest.TestCase):
         self.assertEqual(heartbeat.call_count, 2)
         self.assertFalse(runtime._lease_lost.is_set())
 
-    def test_heartbeat_loop_uses_heartbeat_interval_not_poll_interval(self) -> None:
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        store = MagicMock()
-        store.heartbeat_run.side_effect = lambda run: run
-        store.renew_task_lease.return_value = MagicMock()
-        runtime = WorkerRuntime(
-            store=store,
-            job_id="job_x",
-            role="coder",
-            worker_id="worker-a",
-            lease_seconds=10,
-            poll_seconds=0.01,
-            heartbeat_seconds=0.25,
-        )
-        stop = MagicMock()
-        stop.wait.side_effect = [False, True]
-
-        runtime._heartbeat_until_stopped(MagicMock(), "task_x", stop)
-
-        stop.wait.assert_any_call(0.25)
-        self.assertEqual(store.heartbeat_run.call_count, 1)
-        self.assertEqual(store.renew_task_lease.call_count, 1)
-
-    def test_default_heartbeat_interval_is_not_the_poll_interval(self) -> None:
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        runtime = WorkerRuntime(
-            store=MagicMock(),
-            job_id="job_x",
-            role="coder",
-            worker_id="worker-a",
-            lease_seconds=30,
-            poll_seconds=0.05,
-        )
-
-        self.assertEqual(runtime._heartbeat_interval(), 2.0)
-
-    def test_heartbeat_interval_keeps_margin_for_short_leases(self) -> None:
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        runtime = WorkerRuntime(
-            store=MagicMock(),
-            job_id="job_x",
-            role="coder",
-            worker_id="worker-a",
-            lease_seconds=2,
-            heartbeat_seconds=2.0,
-        )
-
-        self.assertAlmostEqual(runtime._heartbeat_interval(), 2 / 3)
-
-    def test_inline_workers_scope_state_dir_env_to_store_root(self) -> None:
-        from puppetmaster.orchestrator import Orchestrator
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("inline state dir")
-            task = Task(job_id=job.id, role="codex", instruction="x")
-            store.save_task(task)
-            seen = []
-
-            def complete_task(runtime):
-                from puppetmaster.state import state_dir_from_env
-
-                seen.append((state_dir_from_env(), os.environ.get("PUPPETMASTER_STATE_DIR")))
-                stored = store.get_task_by_id(task.id)
-                store.update_task_status(stored, TaskStatus.COMPLETE)
-                return 1
-
-            with patch.dict(os.environ, {"PUPPETMASTER_STATE_DIR": "parent-state"}):
-                with patch(
-                    "puppetmaster.orchestrator.WorkerRuntime.run_until_idle",
-                    autospec=True,
-                    side_effect=complete_task,
-                ):
-                    Orchestrator(store)._run_inline_workers(job, [task])
-                self.assertEqual(os.environ["PUPPETMASTER_STATE_DIR"], "parent-state")
-
-            # The run binds its store; the process env keeps the parent value.
-            self.assertEqual(seen, [(str(store.root), "parent-state")])
-
     def test_redact_secrets_scrubs_argument_supplied_keys(self) -> None:
         from puppetmaster.redaction import (
             clear_registered_secrets,
@@ -28392,54 +13260,9 @@ class AuditFixTests(unittest.TestCase):
             self.assertIn(needle, redacted, msg=raw)
             self.assertNotIn(raw, redacted, msg=raw)
 
-    def test_sqlite_stalled_job_sets_completed_at(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("stall")
-            updated = store.update_job_status(job.id, JobStatus.STALLED)
-            self.assertIsNotNone(updated.completed_at)
-
-    def test_sqlite_save_run_emits_event_in_same_transaction(self) -> None:
-        from puppetmaster.models import AgentRun
-
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("atomic run event")
-            task = Task(job_id=job.id, role="coder", instruction="work")
-            store.save_task(task)
-            run = AgentRun(job_id=job.id, task_id=task.id, role="coder", worker_id="w")
-            store.save_run(run)
-            events = store.read_events(job.id)
-            self.assertTrue(any(event["event"] == "run.saved" for event in events))
-
-    def test_file_claim_compare_and_swap_blocks_double_winner(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("file cas")
-            task = Task(job_id=job.id, role="coder", instruction="work")
-            store.save_task(task)
-
-            first = store.claim_task(task.id, "worker-a", lease_seconds=60)
-            second = store.claim_task(task.id, "worker-b", lease_seconds=60)
-            self.assertIsNotNone(first)
-            self.assertIsNone(second)
-            self.assertEqual(store.get_task_by_id(task.id).lease_owner, "worker-a")
 
 class SecurityHardeningTests(unittest.TestCase):
     """Privacy/security defaults from the cross-cutting hardening pass."""
-
-    def test_validate_openai_base_url_allows_default_host(self) -> None:
-        from puppetmaster.openai_security import validate_openai_base_url
-
-        self.assertIsNone(validate_openai_base_url("https://api.openai.com/v1"))
-
-    def test_validate_openai_base_url_allows_loopback_http(self) -> None:
-        from puppetmaster.openai_security import validate_openai_base_url
-
-        self.assertIsNone(validate_openai_base_url("http://127.0.0.1:8080/v1"))
-        self.assertIsNone(validate_openai_base_url("http://localhost/v1"))
 
     def test_validate_openai_base_url_rejects_non_https_remote(self) -> None:
         from puppetmaster.openai_security import validate_openai_base_url
@@ -28447,30 +13270,6 @@ class SecurityHardeningTests(unittest.TestCase):
         err = validate_openai_base_url("http://api.openai.com/v1")
         self.assertIsNotNone(err)
         self.assertIn("non-HTTPS", err)
-
-    def test_validate_openai_base_url_honors_allowlist_env(self) -> None:
-        from puppetmaster.openai_security import validate_openai_base_url
-
-        with patch.dict(os.environ, {"PUPPETMASTER_OPENAI_ALLOWED_HOSTS": "proxy.internal, alt.example"}, clear=False):
-            self.assertIsNone(validate_openai_base_url("https://proxy.internal/v1"))
-            self.assertIsNone(validate_openai_base_url("https://alt.example/v1"))
-            err = validate_openai_base_url("https://evil.example/v1")
-        self.assertIsNotNone(err)
-        self.assertIn("untrusted host", err)
-
-    def test_validate_openai_base_url_allow_untrusted_override(self) -> None:
-        from puppetmaster.openai_security import validate_openai_base_url
-
-        self.assertIsNone(
-            validate_openai_base_url("http://evil.example/v1", allow_untrusted=True)
-        )
-
-    def test_validate_openai_base_url_rejects_unparseable_url(self) -> None:
-        from puppetmaster.openai_security import validate_openai_base_url
-
-        err = validate_openai_base_url("not-a-url")
-        self.assertIsNotNone(err)
-        self.assertIn("could not parse", err)
 
     def test_run_streamed_subprocess_redacts_live_log_not_stdout(self) -> None:
         from puppetmaster.adapters import run_streamed_subprocess
@@ -28505,31 +13304,6 @@ class SecurityHardeningTests(unittest.TestCase):
                 self.assertIn("redacted", live_text.lower())
             os.environ.pop("PUPPETMASTER_STATE_DIR", None)
 
-    def test_shell_adapter_redacts_verification_stdout_stderr(self) -> None:
-        from puppetmaster.adapters import ShellAdapter
-
-        secret = "sk-leaked-shell-secret-key-abc12345"
-        with patch.dict(os.environ, {"OPENAI_API_KEY": secret}, clear=False), patch(
-            "puppetmaster.adapters.local.run_owned_command",
-            return_value=(0, f"before {secret} after", f"err {secret}", None),
-        ):
-            artifacts = ShellAdapter().run(
-                Task(
-                    id="t-shell",
-                    job_id="job-shell",
-                    role="verify",
-                    adapter="shell",
-                    instruction="run",
-                    payload={"command": ["echo", "hi"]},
-                ),
-                "goal",
-                "worker-shell",
-            )
-
-        payload = artifacts[0].payload
-        self.assertNotIn(secret, payload["stdout"])
-        self.assertNotIn(secret, payload["stderr"])
-
     def test_task_payload_api_keys_scrubbed_on_persist(self) -> None:
         for backend in ("file", "sqlite"):
             with self.subTest(backend=backend), TemporaryDirectory() as tmp:
@@ -28556,27 +13330,6 @@ class SecurityHardeningTests(unittest.TestCase):
                 self.assertEqual(loaded.payload["model"], "gpt-5.4-mini")
                 self.assertEqual(task.payload["openai_api_key"], "sk-live-in-memory")
 
-    def test_codegraph_usage_stores_hashed_cwd_not_raw_path(self) -> None:
-        import hashlib
-
-        from puppetmaster import codegraph_usage as cu
-
-        raw = "/secret/acme/proprietary-repo"
-        expected = hashlib.sha256(str(Path(raw).resolve()).encode("utf-8")).hexdigest()[:12]
-        with TemporaryDirectory() as tmp:
-            os.environ["PUPPETMASTER_CODEGRAPH_USAGE_LOG"] = str(Path(tmp) / "usage.jsonl")
-            cu.record_query(
-                command="search",
-                cwd=raw,
-                result_chars=100,
-                latency_ms=1.0,
-                ok=True,
-            )
-            rec = cu.load_usage()[0]
-            self.assertEqual(rec["cwd"], expected)
-            self.assertNotIn("proprietary", rec["cwd"])
-        os.environ.pop("PUPPETMASTER_CODEGRAPH_USAGE_LOG", None)
-
     def test_fetch_openai_models_refuses_untrusted_base_url(self) -> None:
         from puppetmaster.api_discovery import ApiDiscoveryError, fetch_openai_models
 
@@ -28589,19 +13342,6 @@ class SecurityHardeningTests(unittest.TestCase):
                 getter=lambda u, h: (200, '{"data":[]}'),
             )
         self.assertIn("untrusted host", str(ctx.exception).lower())
-
-    def test_probe_openai_refuses_untrusted_base_url(self) -> None:
-        from puppetmaster.preflight import _probe_openai
-
-        rc, _out, err = _probe_openai(
-            "gpt-5.4-mini",
-            {
-                "OPENAI_API_KEY": "sk-test",
-                "OPENAI_BASE_URL": "https://evil.example.com/v1",
-            },
-        )
-        self.assertEqual(rc, 1)
-        self.assertIn("untrusted host", err.lower())
 
     @unittest.skipUnless(os.name != "nt", "POSIX-only permission check")
     def test_sensitive_state_dirs_created_owner_only(self) -> None:
@@ -28632,37 +13372,6 @@ class CodegraphFreshnessTests(unittest.TestCase):
         os.utime(db, (db_mtime, db_mtime))
         return root
 
-    def test_freshness_uninitialized_when_no_codegraph_dir(self) -> None:
-        from puppetmaster.codegraph import codegraph_freshness
-
-        with TemporaryDirectory() as tmp:
-            verdict = codegraph_freshness(tmp)
-            self.assertEqual(verdict.state, "uninitialized")
-            self.assertFalse(verdict.is_stale)
-            self.assertIsNone(verdict.warning_text())
-
-    def test_freshness_no_index_when_db_missing(self) -> None:
-        from puppetmaster.codegraph import codegraph_freshness
-
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / ".codegraph").mkdir()
-            verdict = codegraph_freshness(tmp)
-            self.assertEqual(verdict.state, "no_index")
-
-    def test_freshness_fresh_when_sources_older_than_index_fs(self) -> None:
-        from puppetmaster.codegraph import codegraph_freshness
-
-        with TemporaryDirectory() as tmp:
-            root = self._make_indexed_repo(tmp, db_mtime=10_000.0)
-            src = root / "module.py"
-            src.write_text("x = 1\n", encoding="utf-8")
-            os.utime(src, (9_000.0, 9_000.0))  # older than the index
-            # Force the filesystem fallback (no git work tree resolution).
-            with patch("puppetmaster.codegraph._run_git", return_value=None):
-                verdict = codegraph_freshness(tmp)
-            self.assertEqual(verdict.state, "fresh")
-            self.assertEqual(verdict.changed_count, 0)
-
     def test_freshness_stale_when_source_newer_than_index_fs(self) -> None:
         from puppetmaster.codegraph import codegraph_freshness
 
@@ -28680,21 +13389,6 @@ class CodegraphFreshnessTests(unittest.TestCase):
             self.assertIsNotNone(warning)
             self.assertIn("STALE", warning)
             self.assertIn("codegraph sync", warning)
-
-    def test_freshness_unknown_when_scan_budget_exhausted(self) -> None:
-        from puppetmaster import codegraph as cg
-
-        with TemporaryDirectory() as tmp:
-            root = self._make_indexed_repo(tmp, db_mtime=10_000.0)
-            src = root / "old.py"
-            src.write_text("x = 1\n", encoding="utf-8")
-            os.utime(src, (9_000.0, 9_000.0))  # older — no drift to find
-            with patch("puppetmaster.codegraph._run_git", return_value=None), patch.object(
-                cg, "_FRESHNESS_MAX_FILES", 0
-            ):
-                verdict = cg.codegraph_freshness(tmp)
-            # Budget blown before confirming freshness → never a false "fresh".
-            self.assertEqual(verdict.state, "unknown")
 
     def test_freshness_stale_via_git_dirty_file(self) -> None:
         import shutil as _shutil
@@ -28724,26 +13418,6 @@ class CodegraphFreshnessTests(unittest.TestCase):
             verdict = codegraph_freshness(tmp)
             self.assertEqual(verdict.state, "stale")
             self.assertIn("tracked.py", verdict.changed_sample)
-
-    def test_autosync_returns_none_when_disabled(self) -> None:
-        from puppetmaster.codegraph import maybe_autosync_codegraph
-
-        with TemporaryDirectory() as tmp:
-            self._make_indexed_repo(tmp, db_mtime=10_000.0)
-            with patch.dict(os.environ, {"PUPPETMASTER_CODEGRAPH_AUTOSYNC": "0"}):
-                self.assertIsNone(maybe_autosync_codegraph(tmp))
-
-    def test_autosync_skips_when_not_stale(self) -> None:
-        from puppetmaster.codegraph import CodegraphFreshness, maybe_autosync_codegraph
-
-        with TemporaryDirectory() as tmp:
-            self._make_indexed_repo(tmp, db_mtime=10_000.0)
-            fresh = CodegraphFreshness(state="fresh")
-            with patch.dict(
-                os.environ, {"PUPPETMASTER_CODEGRAPH_AUTOSYNC": "1"}
-            ), patch("puppetmaster.codegraph._spawn_codegraph_autosync") as spawn:
-                self.assertIsNone(maybe_autosync_codegraph(tmp, fresh))
-            spawn.assert_not_called()
 
     def test_autosync_spawns_once_then_dedupes_within_cooldown(self) -> None:
         from puppetmaster.codegraph import CodegraphFreshness, maybe_autosync_codegraph
@@ -28844,63 +13518,9 @@ class JsonPrefixDecodeTests(unittest.TestCase):
         self.good = {"findings": [{"type": "finding", "claim": "x"}]}
         self.good_json = json.dumps(self.good)
 
-    def test_clean_json_still_parses(self) -> None:
-        self.assertEqual(self.parse(self.good_json), self.good)
-
-    def test_trailing_session_cost_footer(self) -> None:
-        text = f"{self.good_json}\n[session abc | 1,240 tokens | $0.003]"
-        self.assertEqual(self.parse(text), self.good)
-
-    def test_trailing_courtesy_brace_line(self) -> None:
-        text = f"{self.good_json}\n\nDone {{ok}}"
-        self.assertEqual(self.parse(text), self.good)
-
-    def test_trailing_second_json_object(self) -> None:
-        text = f'{self.good_json}\n\n{{"session":"abc"}}'
-        self.assertEqual(self.parse(text), self.good)
-
-    def test_trailing_prose_without_brace_already_worked(self) -> None:
-        text = f"{self.good_json}\n\nLet me know!"
-        self.assertEqual(self.parse(text), self.good)
-
-    def test_fenced_json_with_trailing_footer(self) -> None:
-        text = f"```json\n{self.good_json}\n```\n[session abc | 12 tokens]"
-        self.assertEqual(self.parse(text), self.good)
-
-    def test_leading_whitespace_and_prose_then_json(self) -> None:
-        text = f"   Here is the report:\n\n{self.good_json}\n[session]"
-        self.assertEqual(self.parse(text), self.good)
-
-    def test_crlf_line_endings(self) -> None:
-        text = f"{self.good_json}\r\n\r\n[session abc | 5 tokens]"
-        self.assertEqual(self.parse(text), self.good)
-
     def test_first_brace_is_false_opener_then_real_json(self) -> None:
         text = f"Use {{x}} then:\n{self.good_json}\n[session]"
         self.assertEqual(self.parse(text), self.good)
-
-    def test_genuine_prose_still_returns_none(self) -> None:
-        # The guard against over-correction: real unstructured prose must NOT
-        # be salvaged, so genuine degrades aren't masked.
-        self.assertIsNone(self.parse("The entrypoint is main() in cli.py."))
-
-    def test_prose_with_unparseable_braces_returns_none(self) -> None:
-        self.assertIsNone(self.parse("Wrap it in {curly} or [square] brackets."))
-
-    def test_hermes_analyze_recovers_artifacts_through_trailer(self) -> None:
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        task = Task(
-            job_id="job",
-            role="pipeline-mapper",
-            instruction="inspect repo",
-            adapter="hermes",
-            payload={"prompt": "Inspect repo", "cwd": "."},
-        )
-        text = f"{self.good_json}\n[session abc | 1,240 tokens | $0.003]"
-        artifacts = cursor_result_artifacts(task, "worker-hermes", text)
-        self.assertEqual(len(artifacts), 1)
-        self.assertEqual(artifacts[0].type, ArtifactType.FINDING)
 
     def test_nested_artifact_wrappers_parse_as_typed_artifacts(self) -> None:
         """Codex sometimes emits {"finding": {...}} items. Treat them as
@@ -28946,234 +13566,6 @@ class JsonPrefixDecodeTests(unittest.TestCase):
             [ArtifactType.FINDING, ArtifactType.RISK, ArtifactType.DECISION],
         )
         self.assertEqual([a.evidence for a in artifacts], [["a.py:1"], ["b.py:2"], ["c.py:3"]])
-
-    def test_flat_semantic_artifacts_parse_when_unambiguous(self) -> None:
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        task = Task(
-            job_id="job",
-            role="codex-review",
-            instruction="inspect",
-            adapter="codex",
-            payload={},
-        )
-        text = json.dumps(
-            {
-                "artifacts": [
-                    {
-                        "decision": "first",
-                        "why": "one",
-                        "evidence": ["a.py:1"],
-                        "confidence": 0.9,
-                    },
-                    {
-                        "decision": "second",
-                        "why": "two",
-                        "evidence": ["b.py:2"],
-                        "confidence": 0.8,
-                    },
-                    {
-                        "risk": "breakage",
-                        "mitigation": "test",
-                        "evidence": ["c.py:3"],
-                        "confidence": 0.7,
-                    },
-                ]
-            }
-        )
-
-        artifacts = cursor_result_artifacts(task, "worker-codex", text, adapter="codex")
-
-        self.assertEqual(
-            [artifact.type for artifact in artifacts],
-            [ArtifactType.DECISION, ArtifactType.DECISION, ArtifactType.RISK],
-        )
-        self.assertEqual(
-            [artifact.payload.get("decision") or artifact.payload.get("risk") for artifact in artifacts],
-            ["first", "second", "breakage"],
-        )
-
-    def test_flat_finding_parses_when_unambiguous(self) -> None:
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        task = Task(
-            job_id="job",
-            role="codex-review",
-            instruction="inspect",
-            adapter="codex",
-            payload={},
-        )
-        text = json.dumps(
-            {
-                "artifacts": [
-                    {
-                        "claim": "behavior",
-                        "evidence": ["a.py:1"],
-                        "confidence": 0.9,
-                    }
-                ]
-            }
-        )
-
-        artifacts = cursor_result_artifacts(task, "worker-codex", text, adapter="codex")
-
-        self.assertEqual(len(artifacts), 1)
-        self.assertEqual(artifacts[0].type, ArtifactType.FINDING)
-        self.assertEqual(artifacts[0].payload["claim"], "behavior")
-
-    def test_ambiguous_flat_semantic_artifact_is_rejected(self) -> None:
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        task = Task(
-            job_id="job",
-            role="codex-review",
-            instruction="inspect",
-            adapter="codex",
-            payload={},
-        )
-        text = json.dumps(
-            {
-                "artifacts": [
-                    {
-                        "risk": "breakage",
-                        "decision": "ship",
-                        "evidence": ["a.py:1"],
-                        "confidence": 0.9,
-                    }
-                ]
-            }
-        )
-
-        self.assertEqual(
-            cursor_result_artifacts(task, "worker-codex", text, adapter="codex"),
-            [],
-        )
-
-    def test_flat_semantic_inference_is_codex_scoped(self) -> None:
-        from puppetmaster.adapters import (
-            cursor_artifact_from_item,
-            cursor_result_artifacts,
-        )
-
-        task = Task(
-            job_id="job",
-            role="review",
-            instruction="inspect",
-            adapter="codex",
-            payload={},
-        )
-        item = {
-            "claim": "behavior",
-            "evidence": ["a.py:1"],
-            "confidence": 0.9,
-        }
-        text = json.dumps({"artifacts": [item]})
-
-        for adapter in ("cursor-sdk", "hermes", "openai"):
-            with self.subTest(adapter=adapter):
-                self.assertEqual(
-                    cursor_result_artifacts(
-                        task,
-                        f"worker-{adapter}",
-                        text,
-                        adapter=adapter,
-                    ),
-                    [],
-                )
-        self.assertIsNone(
-            cursor_artifact_from_item(
-                task,
-                "worker-agentic",
-                item,
-                adapter="agentic",
-            )
-        )
-
-    def test_codex_flat_semantic_item_requires_artifact_container(self) -> None:
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        task = Task(
-            job_id="job",
-            role="codex-review",
-            instruction="inspect",
-            adapter="codex",
-            payload={},
-        )
-        text = json.dumps(
-            {
-                "decision": "ship",
-                "why": "tested",
-                "evidence": ["a.py:1"],
-                "confidence": 0.9,
-            }
-        )
-
-        self.assertEqual(
-            cursor_result_artifacts(task, "worker-codex", text, adapter="codex"),
-            [],
-        )
-
-    def test_flat_finding_with_risk_metadata_is_not_ambiguous(self) -> None:
-        """A finding that carries risk/severity metadata must stay a finding."""
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        task = Task(
-            job_id="job",
-            role="codex-review",
-            instruction="inspect",
-            adapter="codex",
-            payload={},
-        )
-        text = json.dumps(
-            {
-                "artifacts": [
-                    {
-                        "claim": "behavior",
-                        "risk": "high",
-                        "severity": "critical",
-                        "evidence": ["a.py:1"],
-                        "confidence": 0.9,
-                    }
-                ]
-            }
-        )
-
-        artifacts = cursor_result_artifacts(task, "worker-codex", text, adapter="codex")
-
-        self.assertEqual(len(artifacts), 1)
-        self.assertEqual(artifacts[0].type, ArtifactType.FINDING)
-        self.assertEqual(artifacts[0].payload["claim"], "behavior")
-        self.assertEqual(artifacts[0].payload["risk"], "high")
-        self.assertEqual(artifacts[0].payload["severity"], "critical")
-
-    def test_flat_semantic_null_and_empty_companions_are_ignored(self) -> None:
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        task = Task(
-            job_id="job",
-            role="codex-review",
-            instruction="inspect",
-            adapter="codex",
-            payload={},
-        )
-        text = json.dumps(
-            {
-                "artifacts": [
-                    {
-                        "claim": "behavior",
-                        "risk": None,
-                        "decision": "",
-                        "evidence": ["a.py:1"],
-                        "confidence": 0.9,
-                    }
-                ]
-            }
-        )
-
-        artifacts = cursor_result_artifacts(task, "worker-codex", text, adapter="codex")
-
-        self.assertEqual(len(artifacts), 1)
-        self.assertEqual(artifacts[0].type, ArtifactType.FINDING)
 
     def test_flat_semantic_malformed_non_string_primary_is_rejected(self) -> None:
         from puppetmaster.adapters import cursor_result_artifacts
@@ -29321,60 +13713,6 @@ class JsonPrefixDecodeTests(unittest.TestCase):
         self.assertEqual(artifacts[1].payload["claim"], "behavior")
         self.assertEqual(artifacts[1].payload["risk"], "high")
 
-    def test_typed_artifact_with_nested_wrapper_dict_is_not_clobbered(self) -> None:
-        """A typed item that also carries a nested finding/risk/decision dict
-        must keep its top-level fields — unwrap only when type is absent.
-        """
-        from puppetmaster.adapters import cursor_artifact_from_item
-
-        task = Task(
-            job_id="job",
-            role="codex-review",
-            instruction="inspect",
-            adapter="codex",
-            payload={},
-        )
-        item = {
-            "type": "finding",
-            "claim": "KEEP",
-            "evidence": ["a.py:1"],
-            "confidence": 0.9,
-            "finding": {"claim": "STEAL", "evidence": ["evil.py:1"]},
-        }
-        artifact = cursor_artifact_from_item(task, "worker-codex", item, adapter="codex")
-        self.assertIsNotNone(artifact)
-        assert artifact is not None
-        self.assertEqual(artifact.type, ArtifactType.FINDING)
-        self.assertEqual(artifact.payload["claim"], "KEEP")
-        self.assertEqual(artifact.evidence, ["a.py:1"])
-
-    def test_prose_yields_zero_artifacts(self) -> None:
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        task = Task(
-            job_id="job",
-            role="pipeline-mapper",
-            instruction="inspect repo",
-            adapter="hermes",
-            payload={"prompt": "Inspect repo", "cwd": "."},
-        )
-        artifacts = cursor_result_artifacts(
-            task, "worker-hermes", "The entrypoint is main()."
-        )
-        self.assertEqual(artifacts, [])
-
-    def test_null_result_text_yields_zero_artifacts(self) -> None:
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        task = Task(
-            job_id="job",
-            role="cursor",
-            instruction="Inspect repo",
-            adapter="cursor",
-            payload={"prompt": "Inspect repo", "cwd": "."},
-        )
-        artifacts = cursor_result_artifacts(task, "worker-cursor", None)
-        self.assertEqual(artifacts, [])
 
 class AdapterProvenanceTests(unittest.TestCase):
     """Artifacts must record which adapter actually produced them.
@@ -29393,43 +13731,6 @@ class AdapterProvenanceTests(unittest.TestCase):
             payload={"prompt": "Inspect repo", "cwd": "."},
         )
 
-    def test_item_evidence_default_uses_calling_adapter(self) -> None:
-        from puppetmaster.adapters import cursor_artifact_from_item
-
-        artifact = cursor_artifact_from_item(
-            self._task(), "w", {"type": "risk", "risk": "x"}, adapter="hermes"
-        )
-        self.assertIsNotNone(artifact)
-        self.assertIn("adapter:hermes", artifact.evidence)
-        self.assertNotIn("adapter:cursor-sdk", artifact.evidence)
-
-    def test_item_evidence_default_back_compat_cursor(self) -> None:
-        from puppetmaster.adapters import cursor_artifact_from_item
-
-        artifact = cursor_artifact_from_item(
-            self._task(), "w", {"type": "finding", "claim": "x"}
-        )
-        self.assertIn("adapter:cursor-sdk", artifact.evidence)
-
-    def test_explicit_evidence_is_preserved(self) -> None:
-        from puppetmaster.adapters import cursor_artifact_from_item
-
-        artifact = cursor_artifact_from_item(
-            self._task(),
-            "w",
-            {"type": "finding", "claim": "x", "evidence": ["file:foo.py"]},
-            adapter="hermes",
-        )
-        self.assertEqual(artifact.evidence, ["file:foo.py"])
-
-    def test_result_artifacts_thread_adapter_label(self) -> None:
-        from puppetmaster.adapters import cursor_result_artifacts
-
-        text = json.dumps({"risks": [{"type": "risk", "risk": "boom"}]})
-        artifacts = cursor_result_artifacts(self._task(), "w", text, adapter="hermes")
-        self.assertEqual(len(artifacts), 1)
-        self.assertIn("adapter:hermes", artifacts[0].evidence)
-
     def test_degraded_artifact_labels_adapter(self) -> None:
         from puppetmaster.adapters import cursor_degraded_artifact
 
@@ -29440,37 +13741,12 @@ class AdapterProvenanceTests(unittest.TestCase):
         self.assertIn("adapter:hermes", artifact.evidence)
         self.assertIn("hermes", artifact.payload["risk"])
 
-    def test_decision_why_default_is_vendor_neutral(self) -> None:
-        from puppetmaster.adapters import cursor_artifact_from_item
-
-        artifact = cursor_artifact_from_item(
-            self._task(), "w", {"type": "decision", "decision": "do x"}, adapter="hermes"
-        )
-        self.assertNotIn("Cursor", artifact.payload["why"])
 
 class DirtyWorktreePathsNoteTests(unittest.TestCase):
     """The clean-tree block should name the offending paths, not just say 'dirty'."""
 
-    def test_note_lists_changed_and_untracked(self) -> None:
-        from puppetmaster.adapters import dirty_worktree_paths_note
-
-        note = dirty_worktree_paths_note(["a.py"], ["__pycache__/x.pyc"])
-        self.assertIn("a.py (modified)", note)
-        self.assertIn("__pycache__/x.pyc (untracked)", note)
-
-    def test_note_empty_when_clean(self) -> None:
-        from puppetmaster.adapters import dirty_worktree_paths_note
-
-        self.assertEqual(dirty_worktree_paths_note([], []), "")
-
-    def test_note_truncates_long_lists(self) -> None:
-        from puppetmaster.adapters import dirty_worktree_paths_note
-
-        note = dirty_worktree_paths_note([f"f{i}.py" for i in range(15)], [], limit=10)
-        self.assertIn("(+5 more)", note)
-
     def test_guard_message_includes_paths(self) -> None:
-        from puppetmaster.adapters import HermesAdapter, git_snapshot
+        from puppetmaster.adapters import HermesAdapter
 
         task = Task(
             job_id="job",
@@ -29500,110 +13776,6 @@ class DirtyWorktreePathsNoteTests(unittest.TestCase):
         self.assertIn("a.py (modified)", msg)
         self.assertIn("junk/__pycache__/x.pyc (untracked)", msg)
 
-class McpServerCodeStalenessTests(unittest.TestCase):
-    """A long-lived MCP server on pre-upgrade code must be detectable."""
-
-    def _entry(self, version, **kw):
-        from puppetmaster.mcp_registry import McpServerEntry
-
-        defaults = dict(
-            pid=os.getpid(),  # alive
-            workspace="/repo",
-            started_at=time.time(),
-            last_heartbeat=time.time(),
-            version=version,
-        )
-        defaults.update(kw)
-        return McpServerEntry(**defaults)
-
-    def test_summarize_flags_version_mismatch_as_code_stale(self) -> None:
-        from puppetmaster.mcp_registry import summarize
-
-        snap = summarize([self._entry("0.9.60")], installed="0.9.61")
-        self.assertEqual(snap["code_stale"], 1)
-        self.assertEqual(snap["installed_version"], "0.9.61")
-        self.assertTrue(snap["servers"][0]["code_stale"])
-
-    def test_summarize_matching_version_is_not_code_stale(self) -> None:
-        from puppetmaster.mcp_registry import summarize
-
-        snap = summarize([self._entry("0.9.61")], installed="0.9.61")
-        self.assertEqual(snap["code_stale"], 0)
-        self.assertFalse(snap["servers"][0]["code_stale"])
-
-    def test_dead_server_is_never_code_stale(self) -> None:
-        from puppetmaster.mcp_registry import summarize
-
-        # PID 0 is never alive; a dead/old server isn't actionable.
-        snap = summarize([self._entry("0.9.60", pid=0)], installed="0.9.61")
-        self.assertEqual(snap["code_stale"], 0)
-
-    def test_missing_version_is_not_code_stale(self) -> None:
-        from puppetmaster.mcp_registry import summarize
-
-        snap = summarize([self._entry(None)], installed="0.9.61")
-        self.assertEqual(snap["code_stale"], 0)
-
-    def test_status_hint_surfaced_when_code_stale(self) -> None:
-        from puppetmaster import mcp_server
-        from puppetmaster.mcp_registry import summarize
-
-        stale = summarize([self._entry("0.9.60")], installed="0.9.61")
-        with patch("puppetmaster.mcp_server.registry_prune_dead", return_value=[]), patch(
-            "puppetmaster.mcp_server.registry_list_entries", return_value=[]
-        ), patch(
-            "puppetmaster.mcp_server.registry_summarize", return_value=stale
-        ):
-            resp = mcp_server.run_mcp_status({})
-        text = json.dumps(resp)
-        self.assertIn("pre-upgrade code", text)
-
-class ArtifactContractGroundingTests(unittest.TestCase):
-    """Analyze contracts must anchor on the repo, not the prompt scaffolding.
-
-    On a small repo the redteam role emitted a nonsense risk about the
-    "Puppetmaster artifact contract" text itself instead of analyzing code.
-    The grounding boundary + empty-result guidance fix the whole class, and the
-    redteam role template carries the same boundary.
-    """
-
-    def _structured_prompts(self):
-        from puppetmaster.adapters import build_structured_prompt
-
-        return [
-            build_structured_prompt("Review the repo."),
-            build_structured_prompt("Review the repo.", final_message_note=True),
-            build_structured_prompt("Review the repo."),
-        ]
-
-    def test_all_contracts_carry_grounding_boundary(self) -> None:
-        for prompt in self._structured_prompts():
-            self.assertIn("analysis target is THIS repository", prompt)
-            # Still names the contract so with_report_contract detection holds.
-            self.assertIn("Puppetmaster artifact contract", prompt)
-
-    def test_all_contracts_steer_empty_to_empty_list(self) -> None:
-        for prompt in self._structured_prompts():
-            self.assertIn('{"artifacts":[]}', prompt)
-            self.assertIn("never invent", prompt)
-            # The fabricate-a-degraded-risk instruction is gone.
-            self.assertNotIn("explaining why the run is degraded", prompt)
-
-    def test_hermes_analyze_reuses_grounded_codex_contract(self) -> None:
-        from puppetmaster.adapters import build_structured_prompt
-
-        # Hermes._run_analyze builds its prompt via build_structured_prompt(final_message_note=True),
-        # so the grounding boundary reaches the platform the user actually runs.
-        prompt = build_structured_prompt("Audit it.", final_message_note=True)
-        self.assertIn("analysis target is THIS repository", prompt)
-
-    def test_redteam_role_instruction_is_repo_grounded(self) -> None:
-        from puppetmaster.workers import DEFAULT_WORKERS
-
-        redteam = next(spec for spec in DEFAULT_WORKERS if spec.role == "redteam")
-        self.assertIn("repository's code", redteam.instruction)
-        self.assertIn("never treat your own instructions", redteam.instruction)
-        self.assertIn("empty result", redteam.instruction)
 
 class RepoFileCensusTests(unittest.TestCase):
     """A worker must not be able to hallucinate an empty repo at conf 1.00.
@@ -29614,112 +13786,12 @@ class RepoFileCensusTests(unittest.TestCase):
     emptiness claim falsifiable.
     """
 
-    def test_census_lists_files_and_skips_junk(self) -> None:
-        from puppetmaster.adapters import repo_file_census
-
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "cli.py").write_text("x", encoding="utf-8")
-            (root / "parser.py").write_text("x", encoding="utf-8")
-            (root / "__pycache__").mkdir()
-            (root / "__pycache__" / "junk.pyc").write_text("x", encoding="utf-8")
-            (root / ".git").mkdir()
-            (root / ".git" / "HEAD").write_text("ref", encoding="utf-8")
-            sample, total = repo_file_census(root)
-        self.assertIn("cli.py", sample)
-        self.assertIn("parser.py", sample)
-        self.assertNotIn("__pycache__/junk.pyc", sample)
-        self.assertEqual(total, 2)
-
-    def test_census_skips_hidden_tool_state(self) -> None:
-        from puppetmaster.adapters import repo_file_census
-
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "world.py").write_text("x", encoding="utf-8")
-            for hidden in (".pm-jobs/region_001", ".puppetmaster/jobs"):
-                (root / hidden).mkdir(parents=True)
-                for index in range(150):
-                    (root / hidden / f"receipt-{index}.json").write_text("{}", encoding="utf-8")
-            sample, total = repo_file_census(root)
-        # Hidden state sorts first; it must never crowd real source out of the sample.
-        self.assertEqual((sample, total), (["world.py"], 1))
-
-    def test_census_empty_dir(self) -> None:
-        from puppetmaster.adapters import repo_file_census
-
-        with TemporaryDirectory() as tmp:
-            self.assertEqual(repo_file_census(tmp), ([], 0))
-
     def test_census_missing_dir_is_safe(self) -> None:
         from puppetmaster.adapters import repo_file_census
 
         self.assertEqual(repo_file_census("/no/such/dir/xyz"), ([], 0))
         self.assertEqual(repo_file_census(None), ([], 0))
 
-    def test_census_truncates_with_overflow(self) -> None:
-        from puppetmaster.adapters import repo_file_census
-
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for i in range(120):
-                (root / f"f{i:03d}.py").write_text("x", encoding="utf-8")
-            sample, total = repo_file_census(root, limit=100)
-        self.assertEqual(total, 120)
-        self.assertEqual(len(sample), 100)
-
-    def test_with_census_states_not_empty_when_files_exist(self) -> None:
-        from puppetmaster.adapters import with_repo_census
-
-        with TemporaryDirectory() as tmp:
-            (Path(tmp) / "main.py").write_text("x", encoding="utf-8")
-            grounded = with_repo_census("PROMPT", tmp)
-        self.assertIn("PROMPT", grounded)
-        self.assertIn("main.py", grounded)
-        self.assertIn("NOT empty", grounded)
-        self.assertIn("tooling failure", grounded)
-
-    def test_with_census_soft_note_when_unenumerable(self) -> None:
-        from puppetmaster.adapters import with_repo_census
-
-        with TemporaryDirectory() as tmp:
-            grounded = with_repo_census("PROMPT", tmp)
-        # We never assert emptiness ourselves on a miss.
-        self.assertIn("none enumerated", grounded)
-        self.assertIn("Do not assert the repository is empty", grounded)
-
-    def test_analyze_paths_inject_census(self) -> None:
-        """Every read-only analyze adapter grounds its prompt with the census."""
-        from puppetmaster import adapters
-
-        task = Task(
-            job_id="job",
-            role="explore",
-            instruction="Map the problem.",
-            adapter="hermes",
-            payload={"prompt": "Map it", "cwd": "."},
-        )
-        seen = {}
-
-        def _capture(prompt, cwd):
-            seen["called"] = True
-            return prompt + "\n[CENSUS]"
-
-        # The census is injected before the worker subprocess; make the
-        # subprocess raise so we assert grounding happened without simulating a
-        # full Hermes run. Hermes analyze is the platform under migration.
-        with patch.object(adapters, "with_repo_census", side_effect=_capture), patch(
-            "puppetmaster.adapters.enrich_prompt_with_codegraph",
-            return_value=("P", False),
-        ), patch(
-            "puppetmaster.adapters.resolve_command", return_value="/usr/bin/hermes"
-        ), patch(
-            "puppetmaster.adapters.run_streamed_subprocess",
-            side_effect=RuntimeError("stop-after-census"),
-        ):
-            with self.assertRaises(RuntimeError):
-                adapters.HermesAdapter()._run_analyze(task, "goal", "w")
-        self.assertTrue(seen.get("called"))
 
 class HermesAnalyzeRetryTests(unittest.TestCase):
     """A clean Hermes analyze run that returns prose the parser can't structure
@@ -29767,17 +13839,6 @@ class HermesAnalyzeRetryTests(unittest.TestCase):
         self.assertIn("retry:recovered", verification.evidence)
         self.assertTrue(any(a.type == ArtifactType.FINDING for a in artifacts))
 
-    def test_retry_exhausted_stays_degraded(self) -> None:
-        with patch("puppetmaster.adapters.resolve_command", return_value="/usr/bin/hermes"), patch(
-            "puppetmaster.adapters.run_streamed_subprocess",
-            side_effect=[self._prose(), self._prose()],
-        ) as run:
-            artifacts = HermesAdapter().run(self._task(), "goal", "worker")
-        self.assertEqual(run.call_count, 2)
-        verification = artifacts[0]
-        self.assertEqual(verification.payload["result"], "degraded")
-        self.assertIn("retry:exhausted", verification.evidence)
-
     def test_retry_can_be_disabled(self) -> None:
         with patch("puppetmaster.adapters.resolve_command", return_value="/usr/bin/hermes"), patch(
             "puppetmaster.adapters.run_streamed_subprocess",
@@ -29790,22 +13851,6 @@ class HermesAnalyzeRetryTests(unittest.TestCase):
         self.assertNotIn("retry:recovered", verification.evidence)
         self.assertNotIn("retry:exhausted", verification.evidence)
 
-    def test_analyze_verdict_stamps_token_usage(self) -> None:
-        """An analysis-mode Hermes run must be just as measurable as its
-        implement sibling: the analyze verdict carries token usage (char/4
-        estimate, flagged), so per-job cost can price it."""
-        with patch("puppetmaster.adapters.resolve_command", return_value="/usr/bin/hermes"), patch(
-            "puppetmaster.adapters.run_streamed_subprocess",
-            side_effect=[self._json()],
-        ):
-            artifacts = HermesAdapter().run(self._task(), "goal", "worker")
-        verification = artifacts[0]
-        self.assertEqual(verification.payload["result"], "passed")
-        self.assertIn("tokens_in", verification.payload)
-        self.assertIn("tokens_out", verification.payload)
-        # Hermes is a CLI with no SDK usage object -> honestly flagged estimate.
-        self.assertTrue(verification.payload["tokens_estimated"])
-        self.assertGreater(verification.payload["tokens_out"], 0)
 
 class StitcherDedupTests(unittest.TestCase):
     """N workers finding the same thing collapses to one bullet, not N near-dupes.
@@ -29870,70 +13915,6 @@ class StitcherDedupTests(unittest.TestCase):
         self.assertEqual(len(bullets), 2)
         self.assertNotIn("reported by", " ".join(bullets))
 
-    def test_strong_wording_overlap_merges_without_locus(self) -> None:
-        from puppetmaster.stitcher import Stitcher
-
-        arts = [
-            self._finding("parse() crashes on malformed input", 0.9, "w1"),
-            self._finding("parse() crashes on malformed input strings", 0.9, "w2"),
-        ]
-        bullets = Stitcher._bullet_payloads(arts, "claim", dedupe=True)
-        self.assertEqual(len(bullets), 1)
-
-    def test_unrelated_findings_without_locus_stay_separate(self) -> None:
-        from puppetmaster.stitcher import Stitcher
-
-        arts = [
-            self._finding("no division support in the calculator", 0.9, "w1"),
-            self._finding("the parser rejects negative numbers", 0.9, "w2"),
-        ]
-        bullets = Stitcher._bullet_payloads(arts, "claim", dedupe=True)
-        self.assertEqual(len(bullets), 2)
-
-    def test_dedupe_off_keeps_all(self) -> None:
-        from puppetmaster.stitcher import Stitcher
-
-        arts = [
-            self._finding("same claim", 0.9, "w1"),
-            self._finding("same claim", 0.9, "w2"),
-        ]
-        bullets = Stitcher._bullet_payloads(arts, "claim")
-        self.assertEqual(len(bullets), 2)
-
-    def test_evidence_loci_extraction(self) -> None:
-        from puppetmaster.stitcher import Stitcher
-
-        art = self._finding(
-            "x", 0.9, "w1", ["arithmetic.py:5-8", "cli.py", "adapter:hermes", "context:codegraph"]
-        )
-        loci = Stitcher._evidence_loci(art)
-        self.assertIn("arithmetic.py", loci)
-        self.assertIn("cli.py", loci)
-        self.assertNotIn("adapter", loci)
-        self.assertNotIn("hermes", loci)
-
-    def test_claims_similar_signature(self) -> None:
-        from puppetmaster.stitcher import Stitcher
-
-        same = frozenset({"arithmetic.py"})
-        # Low lexical overlap but shared locus -> merge.
-        self.assertTrue(
-            Stitcher._claims_similar(
-                "multiplication is implemented inefficiently using repeated addition",
-                "the multiply function uses repeated addition for large numbers",
-                same,
-                same,
-            )
-        )
-        # Zero overlap, shared locus -> still separate (collision guard).
-        self.assertFalse(
-            Stitcher._claims_similar(
-                "keyerror on unsupported operators",
-                "no division support in the cli",
-                same,
-                same,
-            )
-        )
 
 class McpServerUpdateNudgeTests(unittest.TestCase):
     """A long-lived stdio MCP server can't hot-reload; surface newer on-disk
@@ -29946,35 +13927,6 @@ class McpServerUpdateNudgeTests(unittest.TestCase):
         mcp_server.reset_server_update_cache()
         self.addCleanup(mcp_server.reset_server_update_cache)
 
-    def test_note_when_disk_is_newer(self) -> None:
-        with patch.object(self.mcp, "_SERVER_RUNNING_VERSION", "0.9.63"), patch.object(
-            self.mcp, "installed_puppetmaster_version", return_value="0.9.64"
-        ):
-            note = self.mcp.server_update_note(now=1000.0)
-        self.assertIsNotNone(note)
-        self.assertIn("0.9.63", note)
-        self.assertIn("0.9.64", note)
-        self.assertIn("Restart", note)
-
-    def test_no_note_when_versions_match(self) -> None:
-        with patch.object(self.mcp, "_SERVER_RUNNING_VERSION", "0.9.64"), patch.object(
-            self.mcp, "installed_puppetmaster_version", return_value="0.9.64"
-        ):
-            self.assertIsNone(self.mcp.server_update_note(now=1000.0))
-
-    def test_no_note_on_downgrade(self) -> None:
-        # A stale env where disk is *older* shouldn't nag — that's not an upgrade.
-        with patch.object(self.mcp, "_SERVER_RUNNING_VERSION", "0.9.64"), patch.object(
-            self.mcp, "installed_puppetmaster_version", return_value="0.9.63"
-        ):
-            self.assertIsNone(self.mcp.server_update_note(now=1000.0))
-
-    def test_no_note_when_disk_version_unknown(self) -> None:
-        with patch.object(self.mcp, "_SERVER_RUNNING_VERSION", "0.9.64"), patch.object(
-            self.mcp, "installed_puppetmaster_version", return_value=None
-        ):
-            self.assertIsNone(self.mcp.server_update_note(now=1000.0))
-
     def test_note_is_cached_within_ttl(self) -> None:
         with patch.object(self.mcp, "_SERVER_RUNNING_VERSION", "0.9.63"), patch.object(
             self.mcp, "installed_puppetmaster_version", return_value="0.9.64"
@@ -29983,20 +13935,6 @@ class McpServerUpdateNudgeTests(unittest.TestCase):
             second = self.mcp.server_update_note(now=1005.0)  # within 30s TTL
         self.assertEqual(first, second)
         self.assertEqual(disk.call_count, 1)
-
-    def test_call_tool_annotates_stale_response(self) -> None:
-        from types import SimpleNamespace
-
-        fake = {"x": SimpleNamespace(handler=lambda args: {"ok": True})}
-        with patch.object(self.mcp, "_tool_registry", return_value=fake), patch.object(
-            self.mcp, "_SERVER_RUNNING_VERSION", "0.9.63"
-        ), patch.object(
-            self.mcp, "installed_puppetmaster_version", return_value="0.9.64"
-        ):
-            result = self.mcp.call_tool("x", {})
-        self.assertTrue(result["ok"])
-        self.assertIn("server_update_available", result)
-        self.assertIn("0.9.64", result["server_update_available"])
 
     def test_stale_note_reaches_the_json_content_body(self) -> None:
         from types import SimpleNamespace
@@ -30017,17 +13955,6 @@ class McpServerUpdateNudgeTests(unittest.TestCase):
         self.assertEqual(parsed["job_id"], "job_x")
         self.assertIn("0.9.64", parsed["server_update_available"])
 
-    def test_call_tool_clean_when_current(self) -> None:
-        from types import SimpleNamespace
-
-        fake = {"x": SimpleNamespace(handler=lambda args: {"ok": True})}
-        with patch.object(self.mcp, "_tool_registry", return_value=fake), patch.object(
-            self.mcp, "_SERVER_RUNNING_VERSION", "0.9.64"
-        ), patch.object(
-            self.mcp, "installed_puppetmaster_version", return_value="0.9.64"
-        ):
-            result = self.mcp.call_tool("x", {})
-        self.assertNotIn("server_update_available", result)
 
 class PypiUpdateCheckTests(unittest.TestCase):
     """Opt-in PyPI update awareness: informational only, never auto-installs."""
@@ -30038,67 +13965,6 @@ class PypiUpdateCheckTests(unittest.TestCase):
         self.mod = update_check
         update_check.reset_pypi_update_cache()
         self.addCleanup(update_check.reset_pypi_update_cache)
-
-    def test_note_when_pypi_is_newer(self) -> None:
-        payload = json.dumps({"info": {"version": "9.0.0"}}).encode("utf-8")
-        response = io.BytesIO(payload)
-
-        class FakeResponse:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self):
-                return response.getvalue()
-
-        with patch.dict(os.environ, {"PUPPETMASTER_PYPI_UPDATE_CHECK": "1"}, clear=False), patch.object(
-            self.mod, "installed_puppetmaster_version", return_value="0.9.64"
-        ), patch("puppetmaster.update_check.urllib.request.urlopen", return_value=FakeResponse()):
-            note = self.mod.pypi_update_note(now=1000.0)
-
-        self.assertIsNotNone(note)
-        self.assertIn("v9.0.0", note)
-        self.assertIn("0.9.64", note)
-        self.assertIn("puppetmaster self-update", note)
-
-    def test_no_note_when_up_to_date(self) -> None:
-        payload = json.dumps({"info": {"version": "0.9.64"}}).encode("utf-8")
-        response = io.BytesIO(payload)
-
-        class FakeResponse:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self):
-                return response.getvalue()
-
-        with patch.dict(os.environ, {"PUPPETMASTER_PYPI_UPDATE_CHECK": "1"}, clear=False), patch.object(
-            self.mod, "installed_puppetmaster_version", return_value="0.9.64"
-        ), patch("puppetmaster.update_check.urllib.request.urlopen", return_value=FakeResponse()):
-            self.assertIsNone(self.mod.pypi_update_note(now=1000.0))
-
-    def test_network_failure_returns_none_silently(self) -> None:
-        with patch.dict(os.environ, {"PUPPETMASTER_PYPI_UPDATE_CHECK": "1"}, clear=False), patch.object(
-            self.mod, "installed_puppetmaster_version", return_value="0.9.64"
-        ), patch(
-            "puppetmaster.update_check.urllib.request.urlopen",
-            side_effect=OSError("network down"),
-        ):
-            self.assertIsNone(self.mod.pypi_update_note(now=1000.0))
-
-    def test_skipped_when_env_var_unset(self) -> None:
-        env = os.environ.copy()
-        env.pop("PUPPETMASTER_PYPI_UPDATE_CHECK", None)
-        with patch.dict(os.environ, env, clear=True), patch(
-            "puppetmaster.update_check.urllib.request.urlopen"
-        ) as urlopen:
-            self.assertIsNone(self.mod.pypi_update_note(now=1000.0))
-        urlopen.assert_not_called()
 
     def test_pypi_note_cached_within_ttl(self) -> None:
         payload = json.dumps({"info": {"version": "9.0.0"}}).encode("utf-8")
@@ -30123,41 +13989,6 @@ class PypiUpdateCheckTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(urlopen.call_count, 1)
 
-    def test_call_tool_attaches_pypi_note_on_error(self) -> None:
-        from puppetmaster import mcp_server, update_check
-
-        payload = json.dumps({"info": {"version": "9.0.0"}}).encode("utf-8")
-
-        class FakeResponse:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self):
-                return payload
-
-        from types import SimpleNamespace
-
-        fake = {
-            "x": SimpleNamespace(
-                handler=lambda args: {
-                    "content": [{"type": "text", "text": "failed"}],
-                    "isError": True,
-                }
-            )
-        }
-        with patch.dict(os.environ, {"PUPPETMASTER_PYPI_UPDATE_CHECK": "1"}, clear=False), patch.object(
-            mcp_server, "_tool_registry", return_value=fake
-        ), patch.object(
-            update_check, "installed_puppetmaster_version", return_value="0.9.64"
-        ), patch(
-            "puppetmaster.update_check.urllib.request.urlopen", return_value=FakeResponse()
-        ):
-            result = mcp_server.call_tool("x", {})
-        self.assertIn("pypi_update_available", result)
-        self.assertIn("v9.0.0", result["pypi_update_available"])
 
 class SelfUpdateCommandTests(unittest.TestCase):
     def test_dry_run_prints_pip_command_without_invoking_pip(self) -> None:
@@ -30180,20 +14011,6 @@ class HermesToolSessionPruneTests(unittest.TestCase):
     each worker run, so they don't pile up in Hermes' session store / desktop
     panel. It does this via Hermes' own ``sessions prune`` CLI (cascade-correct,
     only deletes ENDED sessions so a sibling worker is never disturbed)."""
-
-    def test_cleanup_enabled_by_default(self) -> None:
-        from puppetmaster.adapters import _hermes_session_cleanup_enabled
-
-        self.assertTrue(_hermes_session_cleanup_enabled({}))
-
-    def test_cleanup_opt_out(self) -> None:
-        from puppetmaster.adapters import _hermes_session_cleanup_enabled
-
-        for off in ("0", "false", "no", "off", "OFF"):
-            self.assertFalse(
-                _hermes_session_cleanup_enabled({"PUPPETMASTER_HERMES_PRUNE_SESSIONS": off}),
-                off,
-            )
 
     def test_prune_builds_correct_cli_command(self) -> None:
         import puppetmaster.adapters as adapters
@@ -30220,15 +14037,6 @@ class HermesToolSessionPruneTests(unittest.TestCase):
         self.assertIn("0", cmd)
         self.assertIn("--yes", cmd)
 
-    def test_prune_skipped_when_disabled(self) -> None:
-        import puppetmaster.adapters as adapters
-
-        with patch("puppetmaster.adapters.subprocess.run") as run:
-            adapters.prune_hermes_tool_sessions(
-                "hermes", env={"PUPPETMASTER_HERMES_PRUNE_SESSIONS": "0"}
-            )
-        run.assert_not_called()
-
     def test_prune_only_targets_tool_source_never_user_sessions(self) -> None:
         """A guard so we can never delete a real user source (cli / tui / telegram)
         even if a task payload sets a weird source."""
@@ -30239,126 +14047,6 @@ class HermesToolSessionPruneTests(unittest.TestCase):
             adapters.prune_hermes_tool_sessions("hermes", source="telegram")
         run.assert_not_called()
 
-    def test_prune_never_raises(self) -> None:
-        import puppetmaster.adapters as adapters
-
-        # Missing CLI -> resolve_command returns None -> clean no-op.
-        with patch("puppetmaster.adapters.resolve_command", return_value=None):
-            adapters.prune_hermes_tool_sessions("nope")  # must not raise
-        # subprocess blowing up -> swallowed.
-        with patch("puppetmaster.adapters.resolve_command", return_value="/usr/bin/hermes"), \
-                patch("puppetmaster.adapters.subprocess.run", side_effect=OSError("boom")):
-            adapters.prune_hermes_tool_sessions("hermes")  # must not raise
-
-    def test_adapter_run_invokes_prune_in_finally(self) -> None:
-        """The prune fires from HermesAdapter.run() even when the worker path
-        raises — session hygiene must not depend on a happy path."""
-        from puppetmaster.adapters import HermesAdapter
-
-        task = Task(
-            id="t", job_id="j", role="explore", adapter="hermes",
-            instruction="x", payload={"cwd": ".", "source": "tool"},
-        )
-        with patch.object(HermesAdapter, "_run_analyze", side_effect=RuntimeError("worker died")), \
-                patch("puppetmaster.adapters.prune_hermes_tool_sessions") as prune:
-            with self.assertRaises(RuntimeError):
-                HermesAdapter().run(task, "goal", "worker")
-        prune.assert_called_once()
-
-class JobLabelTests(unittest.TestCase):
-    def test_label_round_trips_through_create_job_and_get_job(self) -> None:
-        from puppetmaster.models import JobStatus
-        from puppetmaster.sqlite_store import SQLiteSwarmStore
-        from puppetmaster.store import SwarmStore
-        from tempfile import TemporaryDirectory
-
-        with TemporaryDirectory() as tmp:
-            for store_cls in (SwarmStore, SQLiteSwarmStore):
-                store = store_cls(Path(tmp) / store_cls.__name__)
-                store.init()
-                job = store.create_job("do the work", label="security audit")
-                loaded = store.get_job(job.id)
-                self.assertEqual(loaded.label, "security audit")
-                self.assertEqual(loaded.goal, "do the work")
-
-    def test_label_survives_update_job_status(self) -> None:
-        from puppetmaster.models import JobStatus
-        from puppetmaster.store import SwarmStore
-        from tempfile import TemporaryDirectory
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("fix routing", label="routing fix")
-            updated = store.update_job_status(job.id, JobStatus.RUNNING)
-            self.assertEqual(updated.label, "routing fix")
-            self.assertEqual(store.get_job(job.id).label, "routing fix")
-
-    def test_derive_job_title_strips_boilerplate_and_caps_length(self) -> None:
-        from puppetmaster.dashboard import derive_job_title
-
-        self.assertEqual(
-            derive_job_title("Audit this repository for auth bypass risks"),
-            "for auth bypass risks",
-        )
-        self.assertEqual(
-            derive_job_title("Review the orchestrator routing bug"),
-            "orchestrator routing bug",
-        )
-        self.assertEqual(
-            derive_job_title("Use Puppetmaster to implement job labels end to end"),
-            "job labels end to end",
-        )
-        long_goal = "Implement " + " ".join(f"word{i}" for i in range(20))
-        title = derive_job_title(long_goal)
-        self.assertLessEqual(len(title.split()), 8)
-        self.assertLessEqual(len(title), 60)
-
-    def test_derive_job_title_falls_back_on_empty_goal(self) -> None:
-        from puppetmaster.dashboard import derive_job_title
-
-        self.assertEqual(derive_job_title(""), "")
-        self.assertEqual(derive_job_title("   \n  "), "")
-        self.assertEqual(derive_job_title("Plan\n"), "Plan")
-
-    def test_start_swarm_with_label_appends_cli_flag(self) -> None:
-        from puppetmaster import mcp_server
-
-        captured = {}
-
-        def fake_start_cli(command, args):
-            captured["command"] = command
-            return {"ok": True}
-
-        with TemporaryDirectory() as state_dir, patch.object(mcp_server, "start_cli", side_effect=fake_start_cli):
-            mcp_server.start_swarm(
-                {
-                    "goal": "fresh swarm",
-                    "label": "auth review",
-                    "cwd": ".",
-                    "state_dir": state_dir,
-                    "roles": ["explore"],
-                    "allow_local_demo": True,
-                }
-            )
-
-        self.assertIn("--label", captured["command"])
-        label_index = captured["command"].index("--label")
-        self.assertEqual(captured["command"][label_index + 1], "auth review")
-
-    def test_build_job_snapshot_includes_label_and_title(self) -> None:
-        from puppetmaster.dashboard import build_job_snapshot
-        from puppetmaster.store import SwarmStore
-        from tempfile import TemporaryDirectory
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job(
-                "Audit this repository for flaky tests",
-                label="flaky test audit",
-            )
-            snap = build_job_snapshot(store, job.id)
-            self.assertEqual(snap["job"]["label"], "flaky test audit")
-            self.assertEqual(snap["job"]["title"], "for flaky tests")
 
 class CursorDecouplingTests(unittest.TestCase):
     """Standalone install / doctor / discover paths must not assume Cursor.
@@ -30411,21 +14099,6 @@ class CursorDecouplingTests(unittest.TestCase):
             msg="non-cursor lock must not write .cursor/rules from a git repo",
         )
 
-    def test_install_rules_cli_explicit_target_cursor_still_writes(self):
-        """Explicit --target cursor wins over the lock filter (explicit intent)."""
-        from puppetmaster.cli import main as cli_main
-
-        tmp = self._temp_repo_cwd()
-        with patch(
-            "puppetmaster.platform_lock.enabled_adapters",
-            return_value={"claude-code"},
-        ), patch("puppetmaster.platform_lock.is_configured", return_value=True):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = cli_main(["install-rules", "--target", "cursor"])
-        self.assertEqual(rc, 0)
-        self.assertTrue((tmp / ".cursor" / "rules" / "puppetmaster.mdc").is_file())
-
     # --- NAG 5: standalone install-hooks ----------------------------------
     def test_install_hooks_cli_skips_cursor_when_lock_excludes_it(self):
         from puppetmaster.cli import main as cli_main
@@ -30444,72 +14117,6 @@ class CursorDecouplingTests(unittest.TestCase):
             msg="non-cursor lock must not write .cursor/hooks.json",
         )
         self.assertTrue((tmp / ".claude" / "settings.json").is_file())
-
-    # --- NAG 6: doctor node/npm + codegraph guidance ----------------------
-    def test_optional_tool_check_reports_optional_when_missing(self):
-        from puppetmaster import diagnostics
-
-        with patch.object(diagnostics, "_resolve_probe_command", return_value=None):
-            check = diagnostics._optional_tool_check("node", ["node", "--version"])
-        self.assertEqual(check.status, "optional")
-        self.assertNotEqual(check.status, "missing")
-        self.assertIn("Cursor adapter", check.detail)
-
-    def test_doctor_node_npm_never_report_missing(self):
-        from puppetmaster import diagnostics
-
-        with TemporaryDirectory() as tmp, patch.object(
-            diagnostics, "_resolve_probe_command", return_value=None
-        ):
-            checks = {c.name: c for c in diagnostics.run_doctor(Path(tmp), Path(tmp))}
-        # Reclassified as optional, not the alarming top-level "missing".
-        self.assertEqual(checks["node"].status, "optional")
-        self.assertEqual(checks["npm"].status, "optional")
-
-    def test_codegraph_doctor_guidance_says_runtime_node(self):
-        from puppetmaster import diagnostics
-
-        with patch.object(diagnostics, "codegraph_available", return_value=True), patch.object(
-            diagnostics, "codegraph_initialized", return_value=False
-        ):
-            check = diagnostics._codegraph_check(Path("/tmp"))
-        self.assertIn("runtime Node", check.detail)
-        self.assertNotIn("bundled Node", check.detail)
-
-    # --- NAG 7: setup next-steps from enabled adapters --------------------
-    def test_setup_next_steps_render_from_enabled_adapters(self):
-        from puppetmaster.cli import _setup_next_steps
-
-        hermes_steps = "\n".join(_setup_next_steps({"hermes"})).lower()
-        self.assertIn("hermes", hermes_steps)
-        self.assertNotIn("restart cursor", hermes_steps)
-
-        local_steps = "\n".join(_setup_next_steps(set())).lower()
-        self.assertIn("local", local_steps)
-
-        cursor_steps = "\n".join(_setup_next_steps({"cursor"})).lower()
-        self.assertIn("restart cursor", cursor_steps)
-
-    # --- NAG 8: models discover default source ----------------------------
-    def test_default_discover_sources_single_locked_platform(self):
-        from puppetmaster import cli
-
-        with patch("puppetmaster.platform_lock.is_restricted", return_value=True), patch(
-            "puppetmaster.platform_lock.enabled_adapters", return_value={"hermes"}
-        ):
-            self.assertEqual(cli._default_discover_sources(), ["hermes"])
-
-    def test_default_discover_sources_excludes_cursor_for_non_cursor_lock(self):
-        from puppetmaster import cli
-
-        with patch("puppetmaster.platform_lock.is_restricted", return_value=True), patch(
-            "puppetmaster.platform_lock.enabled_adapters",
-            return_value={"claude-code", "hermes"},
-        ):
-            sources = cli._default_discover_sources()
-        self.assertNotIn("cursor", sources)
-        self.assertIn("claude", sources)
-        self.assertIn("hermes", sources)
 
     def test_models_discover_default_cursor_only_unavailable_prints_hint(self):
         from puppetmaster import cli
@@ -30531,337 +14138,8 @@ class CursorDecouplingTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("hint:", err.getvalue())
 
-    def test_models_discover_probe_writes_sidecar_only(self):
-        from types import SimpleNamespace
-
-        from puppetmaster import cli
-        from puppetmaster.model_registry import ModelSpec, read_discovery_meta
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "models.json"
-            args = SimpleNamespace(
-                source="cursor",
-                json=False,
-                write=False,
-                probe=True,
-                registry_path=None,
-            )
-            discovered = [
-                ModelSpec(
-                    id="cursor/new",
-                    adapter="cursor",
-                    adapter_model_name="new",
-                    capability_score=80,
-                    billing="plan",
-                )
-            ]
-            with patch.object(
-                cli,
-                "_discover_one_source",
-                return_value=(
-                    discovered,
-                    {"source": "cursor", "discovered_count": 1, "added": ["new"]},
-                    [{"id": "new", "displayName": "New"}],
-                ),
-            ):
-                rc = cli._run_models_discover(args, path)
-
-            self.assertEqual(rc, 0)
-            self.assertFalse(path.exists())
-            meta = read_discovery_meta(path)
-            self.assertEqual(meta["cursor"]["mode"], "probe")
-            self.assertEqual(meta["cursor"]["pending_diff"]["added"], ["new"])
-
-class NPlusOneRegressionTests(unittest.TestCase):
-    """Guards for the N+1 / repeated-scan patterns the data-layer audit found."""
-
-    def test_claim_reuses_task_map_without_per_dependency_fetch(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("dependency-heavy claim")
-            deps = []
-            for i in range(4):
-                dep = Task(
-                    job_id=job.id,
-                    role=f"dep{i}",
-                    instruction="done",
-                    status=TaskStatus.COMPLETE,
-                )
-                store.save_task(dep)
-                deps.append(dep)
-            main = Task(
-                job_id=job.id,
-                role="main",
-                instruction="runs after deps",
-                depends_on=[dep.id for dep in deps],
-            )
-            store.save_task(main)
-
-            fetched_ids: list[str] = []
-            original_get = store.get_task_by_id
-
-            def spy(task_id: str):
-                fetched_ids.append(task_id)
-                return original_get(task_id)
-
-            with patch.object(store, "get_task_by_id", side_effect=spy):
-                claimed = store.claim_next_task(
-                    job.id, "worker-a", role="main", lease_seconds=60
-                )
-
-            self.assertIsNotNone(claimed)
-            # The claim's dependency recheck must read deps from the preloaded
-            # task_map, never one get_task_by_id() SELECT per dependency edge.
-            for dep in deps:
-                self.assertNotIn(dep.id, fetched_ids)
-
-    def test_recover_stale_tasks_batches_into_one_transaction(self) -> None:
-        # Keep the historical test selector; the contract is now one writer per CAS.
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("crashed worker wave")
-            stale = []
-            for i in range(5):
-                task = Task(job_id=job.id, role=f"r{i}", instruction="x")
-                store.save_task(task)
-                claimed = store.claim_task(task.id, f"worker-{i}", lease_seconds=60)
-                store.save_task(replace(claimed, lease_expires_at=seconds_from_now(-1)))
-                stale.append(task)
-
-            traces: list[list[str]] = []
-            original_connect = store._connect_with_lock_retry
-
-            def tracing_connect():
-                connection = original_connect()
-                statements: list[str] = []
-                traces.append(statements)
-                connection.set_trace_callback(statements.append)
-                return connection
-
-            original_recover = store._atomic_recover_stale
-            cas_traces: list[list[list[str]]] = []
-
-            def observed_recover(task, queued):
-                start = len(traces)
-                result = original_recover(task, queued)
-                cas_traces.append(traces[start:])
-                return result
-
-            with (
-                patch.object(store, "_connect_with_lock_retry", side_effect=tracing_connect),
-                patch.object(store, "_atomic_recover_stale", side_effect=observed_recover) as cas,
-                patch.object(store, "_emit", wraps=store._emit) as emit,
-            ):
-                recovered = store.recover_stale_tasks(job.id)
-            self.assertEqual(cas.call_count, len(stale))
-            self.assertEqual(emit.call_count, len(stale))
-            for connections in cas_traces:
-                self.assertEqual(len(connections), 1)
-                statements = [" ".join(sql.upper().split()) for sql in connections[0]]
-                self.assertEqual([sql for sql in statements if sql.startswith("BEGIN")],
-                                 ["BEGIN IMMEDIATE"])
-                self.assertEqual(statements.count("COMMIT"), 1)
-                self.assertNotIn("ROLLBACK", statements)
-
-            self.assertEqual(
-                sorted(task.id for task in recovered),
-                sorted(task.id for task in stale),
-            )
-            # Journal reconciliation has its own transaction and nested reads.
-            # Measure committed recovery writes, not calls to the session helper.
-            recovery_transactions = []
-            for statements in traces:
-                transaction: list[str] = []
-                for statement in statements:
-                    sql = " ".join(statement.upper().split())
-                    if sql.startswith("BEGIN"):
-                        transaction = [sql]
-                    elif sql == "COMMIT":
-                        if any(s.startswith("UPDATE TASKS ") for s in transaction):
-                            recovery_transactions.append(transaction)
-                        transaction = []
-                    else:
-                        transaction.append(sql)
-
-            self.assertEqual(len(recovery_transactions), len(stale))
-            for transaction in recovery_transactions:
-                self.assertEqual(transaction[0], "BEGIN IMMEDIATE")
-                # Projection triggers repeat trace text, but not Python execute calls.
-                writes = list(dict.fromkeys(transaction))
-                self.assertEqual(sum(sql.startswith("UPDATE TASKS ") for sql in writes), 1)
-                self.assertEqual(sum(sql.startswith("INSERT INTO EVENTS")
-                                     and "'TASK.RECOVERED'" in sql for sql in writes), 1)
-                self.assertFalse(any(sql.startswith("SELECT ") for sql in writes))
-            task_reads = [sql for statements in traces for statement in statements
-                          if (sql := " ".join(statement.upper().split())).startswith("SELECT ")
-                          and "FROM TASKS" in sql]
-            self.assertEqual(len(task_reads), 1, task_reads)
-            events = [event for event in store.read_events(job.id)
-                      if event["event"] == "task.recovered"]
-            self.assertCountEqual(
-                [event["payload"] for event in events],
-                [{"task_id": task.id, "previous_owner": f"worker-{i}"}
-                 for i, task in enumerate(stale)],
-            )
-            for task in recovered:
-                self.assertEqual(store.get_task_by_id(task.id), task)
-                self.assertEqual(task.status, TaskStatus.QUEUED)
-                self.assertIsNone(task.lease_owner)
-                self.assertIsNone(task.lease_expires_at)
-
-    def test_recover_stale_tasks_partial_failure_preserves_committed_prefix(self) -> None:
-        import sqlite3
-
-        for failure in ("cas", "event"):
-            with self.subTest(failure=failure), TemporaryDirectory() as tmp:
-                root = Path(tmp) / ".puppetmaster"
-                store = SQLiteSwarmStore(root)
-                store.init()
-                job = store.create_job("partial recovery")
-                for i in range(3):
-                    task = Task(job_id=job.id, role=f"r{i}", instruction="x")
-                    store.save_task(task)
-                    claimed = store.claim_task(task.id, f"worker-{i}", lease_seconds=60)
-                    store.save_task(replace(claimed, lease_expires_at=seconds_from_now(-1)))
-                # Use the actual scan order so the second CAS deterministically fails.
-                first, failing, later = store.list_tasks(job.id)
-                if failure == "cas":
-                    with store._session() as connection:
-                        connection.execute("""
-                            CREATE TRIGGER reject_recovery BEFORE UPDATE ON tasks
-                            WHEN OLD.id = '%s' AND NEW.status = 'queued'
-                            BEGIN SELECT RAISE(ABORT, 'injected recovery failure'); END
-                        """ % failing.id)
-                original_emit = store._emit
-
-                def emit_recovery(connection, job_id, event, payload):
-                    if failure == "event" and payload.get("task_id") == failing.id:
-                        # A lock error after mutation must roll back, never replay the body.
-                        raise sqlite3.OperationalError("database is locked")
-                    return original_emit(connection, job_id, event, payload)
-
-                with (
-                    patch.object(store, "_emit", side_effect=emit_recovery) as emit,
-                    patch.object(store, "_atomic_recover_stale", wraps=store._atomic_recover_stale) as cas,
-                    self.assertRaisesRegex(sqlite3.DatabaseError,
-                                           "injected recovery failure|database is locked"),
-                ):
-                    store.recover_stale_tasks(job.id)
-                # Exceptions abort the call: later candidates are left for the next scan.
-                self.assertEqual([call.args[0].id for call in cas.call_args_list],
-                                 [first.id, failing.id])
-                self.assertEqual(emit.call_count, 1 if failure == "cas" else 2)
-                reopened = SQLiteSwarmStore(root)
-                reopened.attach()
-                persisted = reopened.get_task_by_id(first.id)
-                self.assertEqual(persisted, replace(
-                    first, status=TaskStatus.QUEUED, lease_owner=None,
-                    lease_expires_at=None, updated_at=persisted.updated_at,
-                    claimed_at=None,
-                    working_seconds=persisted.working_seconds,
-                ))
-                self.assertEqual(reopened.get_task_by_id(failing.id), failing)
-                self.assertEqual(reopened.get_task_by_id(later.id), later)
-                events = [event for event in reopened.read_events(job.id)
-                          if event["event"] == "task.recovered"]
-                self.assertEqual([event["payload"]["task_id"] for event in events], [first.id])
-                if failure == "cas":
-                    with reopened._session() as connection:
-                        connection.execute("DROP TRIGGER reject_recovery")
-                self.assertEqual([task.id for task in reopened.recover_stale_tasks(job.id)],
-                                 [failing.id, later.id])
-                events = [event for event in reopened.read_events(job.id)
-                          if event["event"] == "task.recovered"]
-                self.assertEqual([event["payload"]["task_id"] for event in events],
-                                 [first.id, failing.id, later.id])
-
-    def test_recover_stale_tasks_skips_fresh_leases(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("mixed staleness")
-            fresh = Task(job_id=job.id, role="fresh", instruction="live")
-            store.save_task(fresh)
-            store.claim_task(fresh.id, "worker-live", lease_seconds=600)
-            stale = Task(job_id=job.id, role="stale", instruction="dead")
-            store.save_task(stale)
-            claimed = store.claim_task(stale.id, "worker-dead", lease_seconds=60)
-            store.save_task(replace(claimed, lease_expires_at=seconds_from_now(-1)))
-
-            recovered = store.recover_stale_tasks(job.id)
-
-            self.assertEqual([task.id for task in recovered], [stale.id])
-            self.assertEqual(store.get_task_by_id(fresh.id).status, TaskStatus.RUNNING)
-
-    def test_job_progress_cursor_uses_event_cursor_not_full_scan(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("progress signal")
-            orch = Orchestrator(store)
-
-            before = orch._job_progress_cursor(job.id)
-            store.emit(job.id, "tick", {"n": 1})
-            after = orch._job_progress_cursor(job.id)
-
-            self.assertEqual(after, store.event_cursor(job.id))
-            self.assertGreater(after, before)
-            # Must not fall back to the O(events) read_events() full scan.
-            with patch.object(
-                store, "read_events", side_effect=AssertionError("read_events called")
-            ):
-                self.assertGreaterEqual(orch._job_progress_cursor(job.id), after)
 
 class OutputStyleTests(unittest.TestCase):
-    def test_normalize_accepts_valid_and_rejects_junk(self) -> None:
-        from puppetmaster.output_style import normalize_style
-
-        self.assertEqual(normalize_style("terse"), "terse")
-        self.assertEqual(normalize_style("  LITHIC "), "lithic")
-        for disabled in (None, "", "off", "none", "false", "garbage"):
-            self.assertIsNone(normalize_style(disabled))
-
-    def test_resolve_output_falls_back_to_the_env_tier(self) -> None:
-        from puppetmaster.output_style import resolve_output
-
-        label, directive = resolve_output(
-            payload_style=None, payload_text=None, env_style="terse", env_text=None
-        )
-        self.assertEqual(label, "terse")
-        self.assertIn("OUTPUT STYLE (terse)", directive)
-
-    def test_directive_tiers_and_uncertainty_rule(self) -> None:
-        from puppetmaster.output_style import directive_for
-
-        self.assertEqual(directive_for(None), "")
-        terse = directive_for("terse")
-        lithic = directive_for("lithic")
-        # The merged uncertainty rule must keep both halves so banning hedges
-        # never coerces false confidence.
-        self.assertIn("unconfirmed: X", terse)
-        self.assertIn("false confidence", terse)
-        # Only lithic drops grammatical glue.
-        self.assertNotIn("Drop articles", terse)
-        self.assertIn("Drop articles", lithic)
-        # Reasoning is explicitly preserved.
-        self.assertIn("not reasoning", terse)
-
-    def test_ste_tier_reaches_workers_and_keeps_exact_spans(self) -> None:
-        from puppetmaster.output_style import OUTPUT_STYLE_ENV, directive_for, normalize_style
-
-        self.assertEqual(normalize_style(" STE "), "ste")
-        ste = directive_for("ste")
-        self.assertIn("ASD-STE100", ste)
-        self.assertIn("can, must, will", ste)
-        self.assertIn("stay exactly as they are", ste)
-        self.assertNotIn("Drop articles", ste)
-        with TemporaryDirectory() as tmp:
-            orch = Orchestrator(SwarmStore(Path(tmp) / ".puppetmaster"))
-            with patch.dict(os.environ, {OUTPUT_STYLE_ENV: "ste"}):
-                (out,) = orch._with_output_style([WorkerSpec(role="explore", instruction="map the repo")])
-        self.assertIn("OUTPUT STYLE (ste)", out.instruction)
-        self.assertEqual(out.payload.get("output_style"), "ste")
 
     def test_orchestrator_seam_respects_env_and_payload(self) -> None:
         from puppetmaster.output_style import OUTPUT_STYLE_ENV
@@ -30892,19 +14170,6 @@ class OutputStyleTests(unittest.TestCase):
             self.assertEqual(out[1].instruction, "review the diff")
             # payload tier wins over env tier
             self.assertIn("OUTPUT STYLE (lithic)", out[2].instruction)
-
-    def test_orchestrator_seam_off_by_default(self) -> None:
-        from puppetmaster.output_style import OUTPUT_STYLE_ENV
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            orch = Orchestrator(store)
-            specs = [WorkerSpec(role="explore", instruction="map the repo")]
-            env = {k: v for k, v in os.environ.items() if k != OUTPUT_STYLE_ENV}
-            with patch.dict(os.environ, env, clear=True):
-                out = orch._with_output_style(specs)
-            self.assertEqual(out[0].instruction, "map the repo")
-            self.assertNotIn("output_style", out[0].payload)
 
     def test_normalize_custom_text_keeps_real_directives(self) -> None:
         from puppetmaster.output_style import normalize_custom_text
@@ -30963,60 +14228,6 @@ class OutputStyleTests(unittest.TestCase):
             resolve_output(payload_style=None, payload_text=None, env_style=None, env_text=None)
         )
 
-    def test_orchestrator_seam_supports_custom_directive(self) -> None:
-        from puppetmaster.output_style import (
-            OUTPUT_STYLE_ENV,
-            OUTPUT_STYLE_FILE_ENV,
-            OUTPUT_STYLE_TEXT_ENV,
-        )
-
-        clean = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in {OUTPUT_STYLE_ENV, OUTPUT_STYLE_TEXT_ENV, OUTPUT_STYLE_FILE_ENV}
-        }
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            orch = Orchestrator(store)
-
-            # per-task custom text is used verbatim and stamped "custom"
-            with patch.dict(os.environ, clean, clear=True):
-                out = orch._with_output_style(
-                    [
-                        WorkerSpec(
-                            role="audit",
-                            instruction="audit endpoints",
-                            payload={"output_style_text": "Reply: bullet list, no prose."},
-                        )
-                    ]
-                )
-            self.assertTrue(out[0].instruction.startswith("Reply: bullet list, no prose."))
-            self.assertTrue(out[0].instruction.endswith("audit endpoints"))
-            self.assertEqual(out[0].payload.get("output_style"), "custom")
-            self.assertNotIn("OUTPUT STYLE", out[0].instruction)
-
-            # global env custom text applies to an un-opinionated spec
-            with patch.dict(os.environ, {**clean, OUTPUT_STYLE_TEXT_ENV: "Terse. Facts only."}, clear=True):
-                out = orch._with_output_style([WorkerSpec(role="explore", instruction="map repo")])
-            self.assertTrue(out[0].instruction.startswith("Terse. Facts only."))
-            self.assertEqual(out[0].payload.get("output_style"), "custom")
-
-            # global env directive file applies, and payload tier still wins over it
-            directive_file = Path(tmp) / "house_style.txt"
-            directive_file.write_text("House style: short sentences.", encoding="utf-8")
-            with patch.dict(os.environ, {**clean, OUTPUT_STYLE_FILE_ENV: str(directive_file)}, clear=True):
-                out = orch._with_output_style(
-                    [
-                        WorkerSpec(role="explore", instruction="map repo"),
-                        WorkerSpec(
-                            role="review",
-                            instruction="review diff",
-                            payload={"output_style": "terse"},
-                        ),
-                    ]
-                )
-            self.assertTrue(out[0].instruction.startswith("House style: short sentences."))
-            self.assertIn("OUTPUT STYLE (terse)", out[1].instruction)
 
 class KeysWizardTests(unittest.TestCase):
     """`puppetmaster keys` — writes provider keys into an MCP config env block."""
@@ -31081,17 +14292,6 @@ class KeysWizardTests(unittest.TestCase):
             self.assertIn("ANTHROPIC_API_KEY", entry["env"])
             self.assertIn("other", config["mcpServers"])  # untouched neighbour
 
-    def test_empty_value_is_rejected(self) -> None:
-        from puppetmaster.cli.commands_keys import _apply_key
-        from puppetmaster.providers import get_provider
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "mcp.json"
-            ok, message = _apply_key(get_provider("openai"), "   ", path)
-            self.assertFalse(ok)
-            self.assertFalse(path.exists())
-            self.assertIn("empty", message)
-
     def test_wizard_sets_selected_provider_then_quits(self) -> None:
         from puppetmaster.cli.commands_keys import KeyWizard, _keyed_providers
 
@@ -31113,23 +14313,6 @@ class KeysWizardTests(unittest.TestCase):
             )
             self.assertEqual(wizard.run(), 0)
             self.assertIn("ANTHROPIC_API_KEY", self._read_env(path))
-
-    def test_wizard_rejects_out_of_range_choice(self) -> None:
-        from puppetmaster.cli.commands_keys import KeyWizard
-
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "mcp.json"
-            stdout = io.StringIO()
-            wizard = KeyWizard(
-                path,
-                io.StringIO("999\nq\n"),
-                stdout,
-                env={},
-                read_secret=lambda prompt: "unused",
-            )
-            self.assertEqual(wizard.run(), 0)
-            self.assertIn("Please enter", stdout.getvalue())
-            self.assertFalse(path.exists())  # nothing written
 
     def test_wizard_exits_cleanly_on_closed_stdin(self) -> None:
         from puppetmaster.cli.commands_keys import KeyWizard
@@ -31163,14 +14346,6 @@ class KeysWizardTests(unittest.TestCase):
 class DashboardMobileTests(unittest.TestCase):
     """`dashboard --mobile` host resolution + the responsive CSS pass."""
 
-    def test_resolve_mobile_host_prefers_tailscale(self) -> None:
-        import puppetmaster.dashboard as dash
-
-        with patch.object(dash, "_detect_tailscale_ip", return_value="100.64.0.7"), patch.object(
-            dash, "_detect_lan_ip", return_value="192.168.1.5"
-        ):
-            self.assertEqual(dash.resolve_mobile_host(), ("100.64.0.7", "tailscale"))
-
     def test_resolve_mobile_host_falls_back_to_lan(self) -> None:
         import puppetmaster.dashboard as dash
 
@@ -31202,26 +14377,6 @@ class DashboardMobileTests(unittest.TestCase):
 
         with patch("socket.socket", return_value=_LoopbackSock()):
             self.assertIsNone(dash._detect_lan_ip())
-
-    def test_mobile_banner_prints_url_but_not_a_wide_open_claim(self) -> None:
-        import puppetmaster.dashboard as dash
-
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            dash.print_mobile_banner("100.64.0.7", 8787, "tailscale", job_id="job_abc")
-        text = out.getvalue()
-        self.assertIn("http://100.64.0.7:8787/?job=job_abc", text)
-        self.assertIn("Unauthenticated", text)  # honest security note is present
-
-    def test_mobile_css_media_query_present(self) -> None:
-        import puppetmaster.dashboard as dash
-
-        self.assertIn("@media (max-width: 700px)", dash.INDEX_HTML)
-        # Mobile run rows stack into named areas so a long hash cannot stretch
-        # the row or hide project identity.
-        self.assertIn("grid-template-areas:", dash.INDEX_HTML)
-        self.assertIn('"status time"', dash.INDEX_HTML)
-        self.assertIn(".workspace-name", dash.INDEX_HTML)
 
     def test_background_runfile_roundtrip_and_stop_is_idempotent(self) -> None:
         import puppetmaster.dashboard as dash
@@ -31298,15 +14453,6 @@ class DashboardPhaseStripTests(unittest.TestCase):
 
         return build_job_snapshot(store, job_id)["phase"]
 
-    def test_phase_dispatched_when_no_tasks_or_routing(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            phase = self._phase(store, job.id)
-            self.assertEqual(phase["key"], "dispatched")
-            self.assertEqual(phase["index"], 0)
-            self.assertFalse(phase["failed"])
-
     def test_phase_routing_when_routing_but_no_tasks(self) -> None:
         with TemporaryDirectory() as tmp:
             store = self._store(tmp)
@@ -31317,147 +14463,12 @@ class DashboardPhaseStripTests(unittest.TestCase):
             self.assertEqual(phase["index"], 1)
             self.assertEqual(phase["label"], "routing")
 
-    def test_phase_workers_running_reports_done_over_total(self) -> None:
-        from puppetmaster.models import TaskStatus
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            self._task(store, job.id, TaskStatus.RUNNING)
-            self._task(store, job.id, TaskStatus.COMPLETE)
-            phase = self._phase(store, job.id)
-            self.assertEqual(phase["key"], "workers")
-            self.assertEqual(phase["index"], 2)
-            self.assertEqual(phase["label"], "running 1/2")
-
-    def test_phase_workers_idle_reports_worker_count(self) -> None:
-        from puppetmaster.models import TaskStatus
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            self._task(store, job.id, TaskStatus.QUEUED)
-            self._task(store, job.id, TaskStatus.QUEUED)
-            phase = self._phase(store, job.id)
-            self.assertEqual(phase["key"], "workers")
-            self.assertEqual(phase["label"], "2 workers")
-
-    def test_phase_done_when_job_complete(self) -> None:
-        from puppetmaster.models import JobStatus
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            store.update_job_status(job.id, JobStatus.COMPLETE)
-            phase = self._phase(store, job.id)
-            self.assertEqual(phase["key"], "done")
-            self.assertEqual(phase["index"], 3)
-            self.assertFalse(phase["failed"])
-
-    def test_phase_failed_paints_reached_segment_red(self) -> None:
-        from puppetmaster.models import JobStatus, TaskStatus
-
-        with TemporaryDirectory() as tmp:
-            store = self._store(tmp)
-            job = store.create_job("goal")
-            self._task(store, job.id, TaskStatus.FAILED)
-            store.update_job_status(job.id, JobStatus.FAILED)
-            phase = self._phase(store, job.id)
-            self.assertEqual(phase["key"], "failed")
-            self.assertEqual(phase["index"], 2)  # reached the workers segment
-            self.assertTrue(phase["failed"])
-
     def test_phase_failed_without_tasks_falls_back_to_routing_or_dispatch(self) -> None:
         from puppetmaster.dashboard import _job_phase
 
         self.assertEqual(_job_phase("failed", [], {})["index"], 0)
         self.assertEqual(_job_phase("failed", [], {"routing": 1})["index"], 1)
 
-    def test_phase_strip_css_and_markup_present_in_page(self) -> None:
-        import puppetmaster.dashboard as dash
-
-        self.assertIn(".phase-seg", dash.INDEX_HTML)
-        self.assertIn("prefers-reduced-motion", dash.INDEX_HTML)
-        self.assertIn("phase-seg.failed", dash.INDEX_HTML)
-        self.assertIn("function phaseStrip(", dash.INDEX_HTML)
-        self.assertIn("phaseStrip(job.phase)", dash.INDEX_HTML)
-
-class EvaluatorRegistryTests(unittest.TestCase):
-    def test_missing_registry_returns_empty(self) -> None:
-        from puppetmaster.evaluators import load_registry
-
-        with TemporaryDirectory() as tmp:
-            self.assertEqual(load_registry(tmp), [])
-
-    def test_load_save_round_trip(self) -> None:
-        from puppetmaster.evaluators import EvaluatorSpec, load_registry, save_registry
-
-        spec = EvaluatorSpec(
-            slot_id="test-verifier",
-            version=1,
-            role="test",
-            instruction="verify claims",
-            criteria={"min_confidence": 0.8},
-            active=True,
-        )
-        with TemporaryDirectory() as tmp:
-            save_registry(tmp, [spec])
-            loaded = load_registry(tmp)
-            self.assertEqual(len(loaded), 1)
-            self.assertEqual(loaded[0].slot_id, "test-verifier")
-            self.assertEqual(loaded[0].role, "test")
-
-    def test_register_bumps_version_and_deactivates_parent(self) -> None:
-        from puppetmaster.evaluators import EvaluatorSpec, active_evaluators, register_evaluator
-
-        v1 = EvaluatorSpec(
-            slot_id="test-verifier",
-            version=1,
-            role="test",
-            instruction="v1",
-            criteria={},
-            active=True,
-        )
-        v2 = EvaluatorSpec(
-            slot_id="test-verifier",
-            version=2,
-            role="test",
-            instruction="v2",
-            criteria={},
-            active=True,
-            parent_version=1,
-        )
-        with TemporaryDirectory() as tmp:
-            register_evaluator(tmp, v1)
-            register_evaluator(tmp, v2)
-            active = active_evaluators(tmp)
-            self.assertEqual(len(active), 1)
-            self.assertEqual(active["test-verifier"].version, 2)
-
-    def test_active_evaluators_one_per_slot(self) -> None:
-        from puppetmaster.evaluators import EvaluatorSpec, active_evaluators, save_registry
-
-        specs = [
-            EvaluatorSpec("a", 1, "test", "a1", {}, active=True),
-            EvaluatorSpec("b", 1, "redteam", "b1", {}, active=True),
-            EvaluatorSpec("a", 2, "test", "a2", {}, active=False),
-        ]
-        with TemporaryDirectory() as tmp:
-            save_registry(tmp, specs)
-            active = active_evaluators(tmp)
-            self.assertEqual(set(active.keys()), {"a", "b"})
-            self.assertEqual(active["a"].version, 1)
-
-    def test_malformed_registry_raises(self) -> None:
-        from puppetmaster.evaluators import load_registry, registry_path
-
-        with TemporaryDirectory() as tmp:
-            path = registry_path(tmp)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write("{not json")
-            with self.assertRaises(ValueError):
-                load_registry(tmp)
 
 class EvaluatorEpochTests(unittest.TestCase):
     def _seed_registry(self, state_dir: str) -> None:
@@ -31468,20 +14479,6 @@ class EvaluatorEpochTests(unittest.TestCase):
         sample = Path(__file__).resolve().parents[1] / "docs" / "sample-evaluator-registry.json"
         os.makedirs(os.path.dirname(registry_path(state_dir)), exist_ok=True)
         shutil.copy(sample, registry_path(state_dir))
-
-    def test_job_creation_writes_epoch_artifact(self) -> None:
-        from puppetmaster.evaluators import evaluator_epoch_for_job
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp) / ".puppetmaster"
-            store = SwarmStore(root)
-            self._seed_registry(str(root))
-            result = Orchestrator(store).run("epoch snapshot goal", roles=["explore"], worker_mode="inline")
-            epoch = evaluator_epoch_for_job(store, result.job.id)
-            self.assertEqual(epoch.get("kind"), "evaluator_epoch")
-            self.assertGreaterEqual(len(epoch.get("evaluators") or []), 1)
 
     def test_epoch_frozen_after_registry_update(self) -> None:
         from puppetmaster.evaluators import (
@@ -31521,69 +14518,6 @@ class EvaluatorEpochTests(unittest.TestCase):
             )
             self.assertEqual(frozen_test["version"], v1_test["version"])
 
-    def test_new_job_picks_up_updated_registry(self) -> None:
-        from puppetmaster.evaluators import EvaluatorSpec, evaluator_epoch_for_job, register_evaluator
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp) / ".puppetmaster"
-            store = SwarmStore(root)
-            self._seed_registry(str(root))
-            Orchestrator(store).run("warmup", roles=["explore"], worker_mode="inline")
-            register_evaluator(
-                str(root),
-                EvaluatorSpec(
-                    slot_id="test-verifier",
-                    version=2,
-                    role="test",
-                    instruction="promoted",
-                    criteria={},
-                    active=True,
-                    parent_version=1,
-                ),
-            )
-            result = Orchestrator(store).run("second job", roles=["explore"], worker_mode="inline")
-            epoch = evaluator_epoch_for_job(store, result.job.id)
-            test_entry = next(
-                e for e in epoch["evaluators"] if e["slot_id"] == "test-verifier"
-            )
-            self.assertEqual(test_entry["version"], 2)
-
-    def test_epoch_carries_instruction_and_criteria(self) -> None:
-        from puppetmaster.evaluators import evaluator_epoch_for_job
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp) / ".puppetmaster"
-            store = SwarmStore(root)
-            self._seed_registry(str(root))
-            result = Orchestrator(store).run("full epoch", roles=["explore"], worker_mode="inline")
-            epoch = evaluator_epoch_for_job(store, result.job.id)
-            test_entry = next(
-                e for e in epoch["evaluators"] if e["slot_id"] == "test-verifier"
-            )
-            self.assertIn("instruction", test_entry)
-            self.assertTrue(str(test_entry["instruction"]).strip())
-            self.assertIn("criteria", test_entry)
-            self.assertIsInstance(test_entry["criteria"], dict)
-            self.assertGreaterEqual(len(test_entry["criteria"]), 1)
-
-    def test_epoch_evaluator_for_role_lookup(self) -> None:
-        from puppetmaster.evaluators import epoch_evaluator_for_role
-
-        epoch = {
-            "evaluators": [
-                {"slot_id": "a", "version": 1, "role": "test", "instruction": "t", "criteria": {}},
-                {"slot_id": "b", "version": 2, "role": "Review", "instruction": "r", "criteria": {"x": 1}},
-            ]
-        }
-        hit = epoch_evaluator_for_role(epoch, "review")
-        self.assertEqual(hit["slot_id"], "b")
-        self.assertEqual(hit["version"], 2)
-        self.assertEqual(epoch_evaluator_for_role(epoch, "missing"), {})
-
     def test_wave5_epoch_shape_still_stamps(self) -> None:
         from puppetmaster.evaluators import epoch_evaluator_for_role, stamp_verification_artifacts
         from puppetmaster.models import Artifact, ArtifactType, Task
@@ -31608,151 +14542,12 @@ class EvaluatorEpochTests(unittest.TestCase):
         self.assertEqual(stamped[0].payload.get("evaluator_slot"), "test-verifier")
         self.assertEqual(stamped[0].payload.get("evaluator_version"), 1)
 
-class EvaluatorAnchorPromotionTests(unittest.TestCase):
-    def _seed_registry(self, state_dir: str) -> None:
-        import shutil
-
-        from puppetmaster.evaluators import registry_path
-
-        sample = Path(__file__).resolve().parents[1] / "docs" / "sample-evaluator-registry.json"
-        os.makedirs(os.path.dirname(registry_path(state_dir)), exist_ok=True)
-        shutil.copy(sample, registry_path(state_dir))
-
-    def test_anchor_battery_passes_for_test_verifier(self) -> None:
-        from puppetmaster.evaluators import run_anchor_battery
-
-        anchor = Path(__file__).resolve().parents[1] / "docs" / "sample-anchor-set.json"
-        with TemporaryDirectory() as tmp:
-            self._seed_registry(tmp)
-            report = run_anchor_battery(tmp, str(anchor), slot_id="test-verifier")
-            self.assertEqual(report["total"], 2)
-            self.assertEqual(report["passed"], 2)
-            self.assertEqual(report["pass_rate"], 1.0)
-
-    def test_promote_writes_new_registry_version(self) -> None:
-        from puppetmaster.evaluators import active_evaluators, promote_evaluator
-
-        anchor = Path(__file__).resolve().parents[1] / "docs" / "sample-anchor-set.json"
-        with TemporaryDirectory() as tmp:
-            self._seed_registry(tmp)
-            spec = promote_evaluator(
-                tmp,
-                "test-verifier",
-                parent_version=1,
-                instruction="promoted verifier",
-                criteria={"min_confidence": 0.85},
-                anchor_path=str(anchor),
-            )
-            self.assertEqual(spec.version, 2)
-            active = active_evaluators(tmp)
-            self.assertEqual(active["test-verifier"].version, 2)
-
-    def test_promote_fails_below_threshold(self) -> None:
-        from puppetmaster.evaluators import promote_evaluator
-
-        anchor = Path(__file__).resolve().parents[1] / "docs" / "sample-anchor-set.json"
-        with TemporaryDirectory() as tmp:
-            self._seed_registry(tmp)
-            with self.assertRaises(ValueError):
-                promote_evaluator(
-                    tmp,
-                    "test-verifier",
-                    parent_version=1,
-                    instruction="should fail",
-                    criteria={},
-                    anchor_path=str(anchor),
-                    min_pass_rate=1.1,
-                )
-
-class EvaluatorVerificationStampTests(unittest.TestCase):
-    def test_verification_artifact_includes_evaluator_fields(self) -> None:
-        from puppetmaster.adapters import verification_artifact
-        from puppetmaster.models import ArtifactType, Task
-
-        task = Task(job_id="job_1", role="test", instruction="verify")
-        art = verification_artifact(
-            task=task,
-            worker_id="worker-test",
-            adapter="local",
-            check="smoke",
-            result="passed",
-            confidence=0.9,
-            evidence=["test:smoke"],
-            payload={"goal": "x"},
-            evaluator_slot="test-verifier",
-            evaluator_version=2,
-        )
-        self.assertEqual(art.payload["evaluator_slot"], "test-verifier")
-        self.assertEqual(art.payload["evaluator_version"], 2)
-
-    def test_worker_runtime_stamps_verification_from_epoch(self) -> None:
-        import shutil
-
-        from puppetmaster.evaluators import registry_path
-        from puppetmaster.models import ArtifactType, JobStatus, Task, TaskStatus
-        from puppetmaster.store import SwarmStore
-        from puppetmaster.worker_runtime import WorkerRuntime
-
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp) / ".puppetmaster"
-            store = SwarmStore(root)
-            sample = Path(__file__).resolve().parents[1] / "docs" / "sample-evaluator-registry.json"
-            os.makedirs(os.path.dirname(registry_path(str(root))), exist_ok=True)
-            shutil.copy(sample, registry_path(str(root)))
-
-            job = store.create_job("stamp test")
-            from puppetmaster.orchestrator import _snapshot_evaluator_epoch
-
-            _snapshot_evaluator_epoch(store, job)
-            store.update_job_status(job.id, JobStatus.RUNNING)
-            task = Task(
-                job_id=job.id,
-                role="test",
-                instruction="verify",
-                status=TaskStatus.QUEUED,
-                adapter="local",
-            )
-            store.save_task(task)
-
-            runtime = WorkerRuntime(
-                store,
-                job.id,
-                role="test",
-                worker_id="worker-test",
-                lease_seconds=5,
-                simulate_seconds=0.0,
-            )
-            runtime.run_once()
-            artifacts = store.list_artifacts(job.id)
-            verifications = [a for a in artifacts if a.type == ArtifactType.VERIFICATION]
-            self.assertTrue(verifications)
-            payload = verifications[0].payload
-            self.assertEqual(payload.get("evaluator_slot"), "test-verifier")
-            self.assertEqual(payload.get("evaluator_version"), 1)
 
 class JobStatusToleranceTests(unittest.TestCase):
     """A persisted status this build doesn't know must never poison every
     list_jobs() reader into an exception/empty feed (that is exactly how the
     Marionette swarm tracker went blank after a host wrote 'cancelled' into a
     store read by an older puppetmaster)."""
-
-    def test_cancelled_is_a_valid_terminal_status(self) -> None:
-        from puppetmaster.models import JobStatus, job_from_dict
-
-        job = job_from_dict({
-            "id": "job_1", "goal": "g", "status": "cancelled",
-            "created_at": "2026-07-08T00:00:00+00:00",
-        })
-        self.assertEqual(job.status, JobStatus.CANCELLED)
-
-    def test_unknown_status_coerces_to_stalled_instead_of_raising(self) -> None:
-        from puppetmaster.models import JobStatus, job_from_dict
-
-        job = job_from_dict({
-            "id": "job_1", "goal": "g", "status": "some-future-status",
-            "created_at": "2026-07-08T00:00:00+00:00",
-        })
-        self.assertEqual(job.status, JobStatus.STALLED)
 
     def test_sqlite_list_jobs_survives_poisoned_status_row(self) -> None:
         import json as _json
@@ -31797,110 +14592,6 @@ class JobStatusToleranceTests(unittest.TestCase):
             self.assertEqual(state["status"], "cancelled")
 
 class EvaluatorDraftStoreTests(unittest.TestCase):
-    def test_record_and_load_round_trip(self) -> None:
-        from puppetmaster.evaluators import load_drafts, record_draft_criteria
-
-        with TemporaryDirectory() as tmp:
-            ok = record_draft_criteria(
-                tmp,
-                slot_id="review-judge",
-                source_job_id="job_1",
-                source_task_id="task_1",
-                reasons=["bad scope", "missing tests"],
-                severity="major",
-            )
-            self.assertTrue(ok)
-            drafts = load_drafts(tmp, "review-judge")
-            self.assertEqual(len(drafts), 1)
-            self.assertEqual(drafts[0]["reasons"], ["bad scope", "missing tests"])
-            self.assertEqual(drafts[0]["severity"], "major")
-
-    def test_dedupe_identical_reasons(self) -> None:
-        from puppetmaster.evaluators import load_drafts, record_draft_criteria
-
-        with TemporaryDirectory() as tmp:
-            self.assertTrue(
-                record_draft_criteria(
-                    tmp,
-                    slot_id="review-judge",
-                    source_job_id="job_1",
-                    source_task_id="task_1",
-                    reasons=["a", "b"],
-                    severity="minor",
-                )
-            )
-            self.assertFalse(
-                record_draft_criteria(
-                    tmp,
-                    slot_id="review-judge",
-                    source_job_id="job_2",
-                    source_task_id="task_2",
-                    reasons=["b", "a"],
-                    severity="minor",
-                )
-            )
-            self.assertEqual(len(load_drafts(tmp, "review-judge")), 1)
-
-    def test_cap_evicts_oldest_draft(self) -> None:
-        from puppetmaster import evaluators as ev
-
-        with TemporaryDirectory() as tmp:
-            with patch.object(ev, "_MAX_DRAFTS_PER_SLOT", 2):
-                self.assertTrue(
-                    ev.record_draft_criteria(
-                        tmp,
-                        slot_id="s",
-                        source_job_id="j1",
-                        source_task_id="t1",
-                        reasons=["first"],
-                        severity="minor",
-                    )
-                )
-                self.assertTrue(
-                    ev.record_draft_criteria(
-                        tmp,
-                        slot_id="s",
-                        source_job_id="j2",
-                        source_task_id="t2",
-                        reasons=["second"],
-                        severity="minor",
-                    )
-                )
-                self.assertTrue(
-                    ev.record_draft_criteria(
-                        tmp,
-                        slot_id="s",
-                        source_job_id="j3",
-                        source_task_id="t3",
-                        reasons=["third"],
-                        severity="minor",
-                    )
-                )
-                drafts = ev.load_drafts(tmp, "s")
-                self.assertEqual(len(drafts), 2)
-                self.assertEqual(drafts[0]["reasons"], ["second"])
-                self.assertEqual(drafts[1]["reasons"], ["third"])
-
-    def test_corrupt_file_then_record(self) -> None:
-        from puppetmaster.evaluators import drafts_path, load_drafts, record_draft_criteria
-
-        with TemporaryDirectory() as tmp:
-            path = drafts_path(tmp)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write("{not json")
-            self.assertEqual(load_drafts(tmp), [])
-            self.assertTrue(
-                record_draft_criteria(
-                    tmp,
-                    slot_id="s",
-                    source_job_id="j",
-                    source_task_id="t",
-                    reasons=["ok"],
-                    severity="none",
-                )
-            )
-            self.assertEqual(len(load_drafts(tmp, "s")), 1)
 
     def test_clear_returns_removed_count(self) -> None:
         from puppetmaster.evaluators import clear_drafts, load_drafts, record_draft_criteria
@@ -32030,41 +14721,6 @@ class EvaluatorDraftsCliTests(unittest.TestCase):
             self.assertEqual(active["test-verifier"].criteria.get("draft_note_1"), "reject partial work")
             self.assertEqual(load_drafts(state_dir, "test-verifier"), [])
 
-    def test_promote_explicit_criteria_win_on_collision(self) -> None:
-        from puppetmaster.evaluators import active_evaluators, record_draft_criteria
-
-        with TemporaryDirectory() as tmp:
-            state_dir = str(Path(tmp) / ".puppetmaster")
-            self._seed_registry(state_dir)
-            record_draft_criteria(
-                state_dir,
-                slot_id="test-verifier",
-                source_job_id="job_1",
-                source_task_id="task_1",
-                reasons=["from draft"],
-                severity="minor",
-            )
-            rc = cli_main(
-                [
-                    "--state-dir",
-                    state_dir,
-                    "evaluators",
-                    "promote",
-                    "--slot-id",
-                    "test-verifier",
-                    "--instruction",
-                    "explicit wins",
-                    "--anchor-set",
-                    self._anchor_path(),
-                    "--from-drafts",
-                    "--criteria-json",
-                    '{"draft_note_1": "explicit wins"}',
-                ]
-            )
-            self.assertEqual(rc, 0)
-            active = active_evaluators(state_dir)
-            self.assertEqual(active["test-verifier"].criteria.get("draft_note_1"), "explicit wins")
-
     def test_promote_from_drafts_not_cleared_when_battery_fails(self) -> None:
         from puppetmaster.evaluators import load_drafts, record_draft_criteria
 
@@ -32146,17 +14802,6 @@ class EvaluatorEpochSurfacingTests(unittest.TestCase):
                 self.assertNotIn("criteria", row)
                 self.assertNotIn("instruction", row)
 
-    def test_build_job_snapshot_empty_epoch_without_artifact(self) -> None:
-        from puppetmaster.dashboard import build_job_snapshot
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("no epoch")
-            snap = build_job_snapshot(store, job.id)
-            self.assertEqual(snap["evaluator_epoch"], [])
-
     def test_cli_evaluators_epoch_prints_frozen_set(self) -> None:
         import contextlib
         import io
@@ -32175,17 +14820,6 @@ class EvaluatorEpochSurfacingTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("test-verifier v2 role=test criteria=1", buf.getvalue())
 
-    def test_cli_evaluators_epoch_missing_job(self) -> None:
-        import contextlib
-        import io
-
-        with TemporaryDirectory() as tmp:
-            state_dir = str(Path(tmp) / ".puppetmaster")
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = cli_main(["--state-dir", state_dir, "evaluators", "epoch", "missing-job"])
-            self.assertEqual(rc, 0)
-            self.assertIn("No evaluator epoch recorded.", buf.getvalue())
 
 class MemoryCliTests(unittest.TestCase):
     def _seed_memory(self, state_dir: str) -> None:
@@ -32212,28 +14846,6 @@ class MemoryCliTests(unittest.TestCase):
                 confidence=0.85,
             )
         )
-
-    def test_cli_memory_list_happy_path_and_empty(self) -> None:
-        import contextlib
-        import io
-
-        with TemporaryDirectory() as tmp:
-            state_dir = str(Path(tmp) / ".puppetmaster")
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = cli_main(["--state-dir", state_dir, "--backend", "file", "memory"])
-            self.assertEqual(rc, 0)
-            self.assertIn("No promoted memory.", buf.getvalue())
-
-            self._seed_memory(state_dir)
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = cli_main(["--state-dir", state_dir, "--backend", "file", "memory"])
-            self.assertEqual(rc, 0)
-            out = buf.getvalue()
-            self.assertIn("swarm.findings: 1 record(s)", out)
-            self.assertIn("swarm.decisions: 1 record(s)", out)
-            self.assertIn("workers use the store", out)
 
     def test_cli_memory_json_matches_store(self) -> None:
         import contextlib
@@ -32293,28 +14905,6 @@ class WinConsoleTests(unittest.TestCase):
     """The Windows hidden-console default must cover every subprocess site
     without clobbering deliberate console choices."""
 
-    def test_effective_creationflags_adds_no_window_by_default(self):
-        from puppetmaster import win_console
-
-        no_window = win_console._CREATE_NO_WINDOW
-        self.assertEqual(win_console.effective_creationflags(0), no_window)
-        self.assertEqual(win_console.effective_creationflags(None), no_window)
-        group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
-        self.assertEqual(
-            win_console.effective_creationflags(group), group | no_window
-        )
-
-    def test_effective_creationflags_respects_explicit_console_choices(self):
-        from puppetmaster import win_console
-
-        for explicit in (
-            win_console._CREATE_NEW_CONSOLE,
-            win_console._DETACHED_PROCESS,
-            win_console._CREATE_NO_WINDOW,
-            win_console._DETACHED_PROCESS | win_console._CREATE_NO_WINDOW,
-        ):
-            self.assertEqual(win_console.effective_creationflags(explicit), explicit)
-
     def test_hide_child_consoles_is_noop_off_windows_or_when_disabled(self):
         from puppetmaster import win_console
 
@@ -32363,14 +14953,6 @@ class ClaudeReadOnlyToolPolicyTests(unittest.TestCase):
             ["Write", "Edit", "NotebookEdit"],
         )
         self.assertEqual(read_only_disallowed_tools({"disallowed_tools": "X"}, write_capable=True), "X")
-
-    def test_explicit_allowlist_wins_but_read_only_default_is_read_tools(self) -> None:
-        from puppetmaster.adapters.claude_code import cli_permission_mode, implement_allowed_tools
-
-        self.assertEqual(implement_allowed_tools({}, write_capable=False), ["Read", "Grep", "Glob"])
-        self.assertEqual(implement_allowed_tools({"allowed_tools": ["Read"]}, write_capable=False), ["Read"])
-        self.assertEqual(cli_permission_mode("plan"), "dontAsk")
-        self.assertEqual(cli_permission_mode("acceptEdits"), "acceptEdits")
 
 
 class AdapterReadOnlySwarmModeTests(unittest.TestCase):

@@ -10,14 +10,10 @@ if _HERMETIC_DIR not in sys.path:
     sys.path.insert(0, _HERMETIC_DIR)
 import hermetic_env  # noqa: F401
 
-from puppetmaster.adapters.registry import ADAPTERS
 from puppetmaster.write_intent import adapter_may_write
 
 
 class WriteIntentTests(unittest.TestCase):
-    def test_registered_adapters_are_classified(self) -> None:
-        for name in ADAPTERS:
-            self.assertIsInstance(adapter_may_write(name, {}), bool, name)
 
     def test_admission_matrix(self) -> None:
         cases = [

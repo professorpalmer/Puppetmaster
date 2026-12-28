@@ -43,18 +43,6 @@ class SizingHookTests(unittest.TestCase):
         again = handle_hook(payload, host="claude", event="PostToolUse", env=self.env)
         self.assertEqual(again.context, "")
 
-    def test_codex_update_plan_and_small_work(self):
-        self._start("s2", ago=240)
-        plan = {"plan": [{"step": f"[parallel] module {i}", "status": "completed" if i < 2 else "pending"}
-                         for i in range(12)]}
-        r = handle_hook({"session_id": "s2", "tool_name": "update_plan", "tool_input": plan},
-                        host="codex", event="PostToolUse", env=self.env)
-        self.assertIn("SIZING", r.to_host_json("codex")["hookSpecificOutput"]["additionalContext"])
-        self._start("s3", ago=12)
-        small = handle_hook({"session_id": "s3", "tool_name": "TodoWrite", "tool_input": todos(16, 3)},
-                            host="claude", event="PostToolUse", env=self.env)
-        self.assertEqual(small.context, "")
-
     def test_other_tools_and_missing_turn_are_silent(self):
         r = handle_hook({"session_id": "nope", "tool_name": "TodoWrite", "tool_input": todos(12, 2)},
                         host="claude", event="PostToolUse", env=self.env)

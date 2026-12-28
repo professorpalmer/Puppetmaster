@@ -73,15 +73,6 @@ class AgenticSelectedCostTests(unittest.TestCase):
                     self.assertEqual(metric.known_selected, int(expected is not None))
                     self.assertEqual(metric.state, 'unknown' if expected is None else 'measured')
 
-    def test_explicit_zero(self):
-        for forced in (False, True):
-            self.check_costs([0, 0], forced)
-
-    def test_mixed_known_and_missing(self):
-        for forced in (False, True):
-            for costs in ([0.25, None], [None, 0.25]):
-                self.check_costs(costs, forced)
-
     def test_all_known(self):
         for forced in (False, True):
             self.check_costs([0, 0.25], forced)

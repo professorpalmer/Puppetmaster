@@ -6,7 +6,6 @@ provider key is visible (or PI_LIVE_E2E is unset).
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess

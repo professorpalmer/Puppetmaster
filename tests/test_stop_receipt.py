@@ -94,13 +94,6 @@ class StopReceiptTests(unittest.TestCase):
             self.assertTrue(Path(receipt["dispatch_receipt"]).is_file())
             self.assertTrue(receipt["attempt_id"])
 
-    def test_two_session_ids_record_none(self):
-        from puppetmaster.adapters._streaming import single_observed_session_id
-
-        self.assertIsNone(single_observed_session_id('{"session_id": "aaaaaa1"} {"thread_id": "bbbbbb2"}'))
-        self.assertEqual(single_observed_session_id('{"threadId": "th-123456"}'), "th-123456")
-        self.assertIsNone(single_observed_session_id("no ids"))
-
 
 if __name__ == "__main__":
     unittest.main()

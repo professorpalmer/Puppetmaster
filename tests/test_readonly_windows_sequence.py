@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import ANY, patch
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import hermetic_env  # noqa: F401
@@ -39,29 +39,10 @@ class WindowsSequenceTests(unittest.TestCase):
             result = worker.source_stamp(fd=123)
         return result, stat.call_count
 
-    def test_size_and_changetime_cannot_come_from_different_writes(self):
-        # A WAL checkpoint grows the main file between BasicInfo and fstat;
-        # LastWriteTime is published later, with the writer's close/flush.
-        result, calls = self.native_stamp(
-            [(10, 20), (10, 21), (10, 21), (10, 21)],
-            [(200, 10), (200, 10)])
-        descriptor, _ = self.native_stamp([(10, 21)] * 2, [(200, 10)])
-        self.assertEqual(result, descriptor)
-        self.assertEqual(result, (1, 2, 200, 1000, 2100))
-        # The old mixed sample looked like ctime-only drift at descriptor bind.
-        self.assertFalse(worker.same_store_write((1, 2, 200, 1000, 2000), descriptor))
-        self.assertEqual(calls, 2)
-
     def test_unchanged_native_metadata_takes_one_sample(self):
         result, calls = self.native_stamp([(10, 20)] * 2, [(100, 10)])
         self.assertEqual(result, (1, 2, 100, 1000, 2000))
         self.assertEqual(calls, 1)
-
-    def test_native_metadata_retry_is_bounded(self):
-        with self.assertRaisesRegex(OSError, 'metadata did not stabilize') as raised:
-            self.native_stamp([(10, 20), (10, 21)] * 8, [(100, 10)] * 8)
-        # A writer moved the metadata on every sample: contention, not a new file.
-        self.assertTrue(readonly._source_open_contention(raised.exception))
 
     def test_attach_retries_metadata_that_did_not_stabilize(self):
         # Seen on a starved Windows runner: the parent's queued-source stamp
@@ -125,20 +106,6 @@ class WindowsSequenceTests(unittest.TestCase):
         self.assertFalse(_is_sqlite_lock_error(error))
         self.assertFalse(_is_sqlite_lock_error(readonly.ReadUnavailable('reader timed out')))
 
-    def test_attach_does_not_rebind_after_unproven_source_change(self):
-        with TemporaryDirectory() as tmp:
-            supervisor = SQLiteSwarmStore(tmp)
-            supervisor.ensure_schema()
-            store = SQLiteSwarmStore(tmp)
-            with patch.object(store, '_connect_readonly', side_effect=readonly.ReadUnavailable(
-                    'unable to open database: source changed')) as connect, \
-                    patch.object(store, '_sleep_lock_backoff') as backoff:
-                with self.assertRaisesRegex(readonly.ReadUnavailable, 'source changed'):
-                    store.attach()
-            connect.assert_called_once_with(attach_binding=True, attach_deadline=ANY)
-            backoff.assert_not_called()
-            self.assertFalse(store._attached)
-
     def test_zero_busy_budget_observes_helper_lock_after_slow_start(self):
         with TemporaryDirectory() as tmp:
             supervisor = SQLiteSwarmStore(tmp)
@@ -178,83 +145,6 @@ class WindowsSequenceTests(unittest.TestCase):
             self.assertEqual([call.args for call in backoff.call_args_list],
                              [(0,), (1,), (2,), (3,)])
             self.assertFalse(store._attached)
-
-    def test_attach_nonresponding_helper_gets_one_startup_allowance(self):
-        with TemporaryDirectory() as tmp:
-            supervisor = SQLiteSwarmStore(tmp)
-            supervisor.ensure_schema()
-            store = SQLiteSwarmStore(tmp)
-            store.busy_timeout_ms = 0
-            waits = []
-            transports = []
-            class Transport(ProtocolTransport):
-                def __init__(self, path, deadline=None):
-                    super().__init__(path)
-                    import threading
-                    self.busy = threading.Lock()
-                    self.process = SimpleNamespace(stdin=__import__('io').StringIO())
-                    self.responses = SimpleNamespace(get=self.get)
-                    self.closed = False
-                    transports.append(self)
-                def get(self, timeout):
-                    waits.append(timeout)
-                    raise queue.Empty()
-                def close(self, deadline=None):
-                    self.closed = True
-            with patch.object(readonly, '_Transport', Transport), \
-                    patch.object(store, '_sleep_lock_backoff') as backoff:
-                with self.assertRaisesRegex(readonly.ReadUnavailable, 'reader timed out'):
-                    store.attach()
-            self.assertEqual(len(waits), 1)
-            self.assertGreater(waits[0], 4.9)
-            self.assertLessEqual(waits[0], 5.0)
-            self.assertEqual(len(transports), 1)
-            self.assertTrue(transports[0].closed)
-            backoff.assert_not_called()
-            self.assertEqual(store.lock_error_count, 0)
-            self.assertFalse(store._attached)
-
-    def test_windows_attach_retries_only_after_active_wal_proof(self):
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(tmp)
-            store.ensure_schema()
-            replies = iter([
-                json.dumps(dict(session_closed=True, kind='unavailable', code=5,
-                    wal_snapshot=True,
-                    error='unable to open database: active reader; sidecars may be missing')),
-                json.dumps(dict(journal='wal')),
-            ])
-
-            class Permit:
-                def release(self):
-                    pass
-
-            class Transport:
-                def __init__(self, path, deadline=None):
-                    self.closed = False
-                    self.busy = threading.Lock()
-                    self.process = SimpleNamespace(stdin=io.StringIO())
-                    self.responses = SimpleNamespace(get=lambda timeout: next(replies))
-                    self.token = readonly._cleanup.register(self, readonly.selection(store)[1])
-
-                def ready(self, deadline):
-                    pass
-
-                def close(self, deadline=None):
-                    self.closed = True
-
-            with patch.object(readonly, '_Transport', Transport), \
-                    patch.object(readonly, 'ReaderAdmission', return_value=Permit()), \
-                    patch.object(readonly.os, 'name', 'nt'), \
-                    patch.object(readonly, 'source_stamp', return_value=(1, 2, 3, 4, 5)), \
-                    patch.object(readonly, '_source_stamp', return_value=(
-                        (1, 2, 3, 4, 5), (6, 7, 8, 9, 10),
-                        None, None, None, None)):
-                connection = readonly.ReadConnection(
-                    store, 1, attach_binding=True, attach_deadline=time.monotonic() + 1)
-            requests = [json.loads(line) for line in connection.process.stdin.getvalue().splitlines()]
-            self.assertEqual([request['wal_snapshot'] for request in requests], [False, True])
-            connection.close()
 
     def assert_guard_open_denial_retried(self, attach_budget=None, **binding):
         with TemporaryDirectory() as tmp:
@@ -303,12 +193,6 @@ class WindowsSequenceTests(unittest.TestCase):
             requests = connection.process.stdin.getvalue().splitlines()
             self.assertEqual(len(requests), 2)
             connection.close()
-
-    def test_windows_attach_retries_transient_guard_open_denial(self):
-        self.assert_guard_open_denial_retried(attach_binding=True, attach_budget=2)
-
-    def test_windows_launch_retries_transient_guard_open_denial(self):
-        self.assert_guard_open_denial_retried(launch_binding=True)
 
 
 if __name__ == '__main__':

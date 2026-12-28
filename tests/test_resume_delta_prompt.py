@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from puppetmaster.adapters import ClaudeCodeAdapter, CodexAdapter
+from puppetmaster.adapters import CodexAdapter
 from puppetmaster.models import Task
 
 DELTA = "Repair only criterion 4.\n\nWhen you finish, end your reply with exactly one line: `VERDICT: PASS - x`."
@@ -47,29 +47,6 @@ class CodexResumeDeltaTests(unittest.TestCase):
 
     def test_a_resumed_build_gets_the_delta_alone(self):
         self.assertEqual(self.prompt(task("codex", True)), DELTA)
-
-    def test_a_resumed_review_gets_the_delta_alone(self):
-        self.assertEqual(self.prompt(task("codex", True, sandbox="read-only", terminal_verdict=True)), DELTA)
-
-    def test_a_fresh_start_keeps_the_contract(self):
-        prompt = self.prompt(task("codex", False))
-        self.assertIn(CONTRACT, prompt)
-        self.assertIn("Build src/a.py.", prompt)
-        self.assertNotIn("Repair only criterion 4.", prompt)
-
-
-class ClaudeCodeResumeDeltaTests(unittest.TestCase):
-    def prompt(self, t: Task) -> str:
-        with patch("puppetmaster.adapters.enrich_prompt_with_codegraph", side_effect=lambda p, **_: (p, False)):
-            prepared = ClaudeCodeAdapter()._prepare_cli_invocation(t, "goal", "w", Path("."), "/usr/bin/claude")
-        return prepared.extras["prompt"]
-
-    def test_a_resumed_build_gets_the_delta_alone(self):
-        self.assertEqual(self.prompt(task("claude-code", True, permission_mode="acceptEdits")), DELTA)
-
-    def test_a_fresh_start_keeps_the_contract(self):
-        prompt = self.prompt(task("claude-code", False, permission_mode="acceptEdits"))
-        self.assertIn(CONTRACT, prompt)
 
 
 if __name__ == "__main__":

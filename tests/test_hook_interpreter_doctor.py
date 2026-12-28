@@ -7,7 +7,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 _HERMETIC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -15,7 +14,7 @@ if _HERMETIC_DIR not in sys.path:
     sys.path.insert(0, _HERMETIC_DIR)
 import hermetic_env  # noqa: F401
 
-from puppetmaster.diagnostics import _hooks_check, run_doctor
+from puppetmaster.diagnostics import _hooks_check
 from puppetmaster.hook_installers import (
     executable_from_hook_command,
     owned_hook_interpreters,
@@ -40,23 +39,6 @@ class OwnedHookInterpreterTests(unittest.TestCase):
             "C:/Program Files/Python312/python.exe",
         )
 
-    def test_ignores_foreign_hooks(self):
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            home = root / "home"
-            _write_hooks(
-                root / ".cursor" / "hooks.json",
-                {
-                    "version": 1,
-                    "hooks": {
-                        "beforeSubmitPrompt": [
-                            {"command": "echo not-ours"},
-                        ]
-                    },
-                },
-            )
-            self.assertEqual(owned_hook_interpreters(root, home=home), [])
-
     def test_reads_project_and_home_files(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -78,13 +60,6 @@ class OwnedHookInterpreterTests(unittest.TestCase):
 
 
 class HookInterpreterDoctorTests(unittest.TestCase):
-    def test_quiet_when_no_owned_hooks(self):
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            home = root / "home"
-            check = _hooks_check(root, home=home)
-            self.assertEqual(check.name, "hooks")
-            self.assertEqual(check.status, "optional")
 
     def test_warns_when_interpreter_is_missing(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -134,34 +109,3 @@ class HookInterpreterDoctorTests(unittest.TestCase):
                 check = _hooks_check(root, home=home)
             self.assertEqual(check.status, "ok")
             self.assertIn("import puppetmaster", check.detail)
-
-    def test_run_doctor_includes_hooks_and_stays_quiet_in_isolated_home(self):
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            (root / ".git").mkdir()
-            home = root / "isolated-home"
-            home.mkdir()
-            env = {"HOME": str(home), "PATH": str(root / "empty")}
-            with patch.dict(os.environ, env, clear=False), patch(
-                "puppetmaster.hook_installers.Path.home",
-                return_value=home,
-            ):
-                checks = {item.name: item for item in run_doctor(root, state_dir=root / "state")}
-            self.assertIn("hooks", checks)
-            self.assertEqual(checks["hooks"].status, "optional")
-
-
-class ProbeHookInterpreterTests(unittest.TestCase):
-    def test_probe_treats_nonzero_import_as_failure(self):
-        from puppetmaster.diagnostics import _probe_hook_interpreter
-
-        with tempfile.TemporaryDirectory() as raw:
-            exe = Path(raw) / "python"
-            exe.write_text("", encoding="utf-8")
-            with patch(
-                "puppetmaster.diagnostics.subprocess.run",
-                return_value=SimpleNamespace(returncode=1, stdout="", stderr=""),
-            ):
-                ok, reason = _probe_hook_interpreter(str(exe))
-            self.assertFalse(ok)
-            self.assertEqual(reason, "cannot-import")

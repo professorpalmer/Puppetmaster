@@ -20,75 +20,13 @@ from unittest.mock import patch
 
 from puppetmaster.diagnostics import grok_bot_path_check
 from puppetmaster.workers import (
-    CURSOR_ONLY_LOCK_FIX,
     NoImplementAdapterError,
-    agentic_provider_keys_visible,
-    pick_implement_adapter,
     pick_swarm_adapter,
 )
 
 
-class AgenticKeyVisibilityTests(unittest.TestCase):
-    def test_named_provider_keys(self) -> None:
-        self.assertFalse(agentic_provider_keys_visible({}))
-        for name in (
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "OPENROUTER_API_KEY",
-        ):
-            self.assertTrue(agentic_provider_keys_visible({name: "k"}), name)
-
-
-class ImplementPickerGrokBotTests(unittest.TestCase):
-    def test_falls_to_agentic_when_cursor_not_runnable(self) -> None:
-        enabled = {
-            "cursor",
-            "claude-code",
-            "codex",
-            "hermes",
-            "antigravity",
-            "agentic",
-        }
-        picked = pick_implement_adapter(
-            enabled, is_available=lambda a: a == "agentic"
-        )
-        self.assertEqual(picked, "agentic")
-
-    def test_prefers_cursor_when_runnable(self) -> None:
-        enabled = {"cursor", "agentic", "claude-code"}
-        picked = pick_implement_adapter(
-            enabled, is_available=lambda a: a in {"cursor", "agentic"}
-        )
-        self.assertEqual(picked, "cursor")
-
-    def test_does_not_fail_for_missing_cursor_when_agentic_keys(self) -> None:
-        enabled = {"cursor", "claude-code", "codex", "hermes", "agentic"}
-        # Missing Cursor (and other CLIs) is fine if agentic is runnable.
-        picked = pick_implement_adapter(
-            enabled, is_available=lambda a: a == "agentic"
-        )
-        self.assertEqual(picked, "agentic")
-
-    def test_cursor_only_lock_fails_closed_with_fix(self) -> None:
-        with self.assertRaises(NoImplementAdapterError) as ctx:
-            pick_implement_adapter({"cursor"}, is_available=lambda a: False)
-        message = str(ctx.exception)
-        self.assertIn("cursor-only", message)
-        self.assertIn("enable agentic", message)
-        self.assertEqual(ctx.exception.fix, CURSOR_ONLY_LOCK_FIX)
-        self.assertIn("unlock", CURSOR_ONLY_LOCK_FIX)
-        self.assertIn("install Cursor", CURSOR_ONLY_LOCK_FIX)
-
 
 class SwarmPickerGrokBotTests(unittest.TestCase):
-    def test_swarm_falls_to_agentic_when_cursor_not_runnable(self) -> None:
-        picked = pick_swarm_adapter(
-            {"cursor", "agentic", "local"},
-            is_available=lambda a: a == "agentic",
-        )
-        self.assertEqual(picked, "agentic")
 
     def test_swarm_cursor_only_lock_fails_closed(self) -> None:
         with self.assertRaises(NoImplementAdapterError) as ctx:

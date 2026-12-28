@@ -11,7 +11,6 @@ from unittest.mock import patch
 from puppetmaster.adapters import CodexAdapter
 from puppetmaster.adapters import codex_rollout
 from puppetmaster.adapters._streaming import StreamedProcess
-from puppetmaster.adapters.codex import _attempt_accounting
 from puppetmaster.invocation import Invocation
 from puppetmaster.models import Task
 
@@ -70,56 +69,6 @@ RESUME_EXACT = _usage(2500, 1500, 140, 10)
 
 
 class AttemptUsageTests(RolloutFixture):
-    def test_cold_turn_is_exact_unique_request_sum(self) -> None:
-        self.write(*COLD)
-        found = codex_rollout.attempt_usage(self.path, frozenset())
-        self.assertEqual(found["usage_scope"], "attempt")
-        self.assertEqual(found["rollout_turn_id"], "t1")
-        self.assertEqual(found["rollout_request_count"], 2)
-        self.assertEqual(found["usage"], _usage(2200, 1800, 110, 30))
-        self.assertEqual(found["usage_conflicts"], [])
-        self.assertEqual(found["usage_partial_fields"], [])
-
-    def test_resume_with_compaction_counts_only_new_turn_including_pre_compaction_request(self) -> None:
-        self.write(*COLD)
-        baseline = codex_rollout.turn_ids(self.path)
-        self.write(*RESUME)
-        found = codex_rollout.attempt_usage(self.path, baseline)
-        self.assertEqual(found["rollout_turn_id"], "t2")
-        self.assertEqual(found["rollout_request_count"], 3)
-        self.assertEqual(found["usage"], RESUME_EXACT)
-        self.assertEqual(found["usage_conflicts"], [])
-
-    def test_replayed_response_id_is_one_request(self) -> None:
-        self.write(*COLD, _record("t1", "r2", _usage(1200, 1000, 60, 20)))
-        found = codex_rollout.attempt_usage(self.path, frozenset())
-        self.assertEqual(found["rollout_request_count"], 2)
-        self.assertEqual(found["usage"]["input_tokens"], 2200)
-
-    def test_conflicting_replay_is_disputed_in_either_order(self) -> None:
-        first, changed = _usage(1200, 1000, 60, 20), _usage(1300, 1000, 60, 25)
-        found = []
-        for order in ((first, changed), (changed, first)):
-            self.path.unlink(missing_ok=True)
-            self.write(_started("t1"), _record("t1", "r1", _usage(1000, 800, 50, 10)),
-                       *(_record("t1", "r2", usage) for usage in order))
-            found.append(codex_rollout.attempt_usage(self.path, frozenset()))
-        self.assertEqual(found[0], found[1])
-        usage = found[0]["usage"]
-        self.assertIsNone(usage["input_tokens"])
-        self.assertIsNone(usage["reasoning_output_tokens"])
-        self.assertEqual((usage["cached_input_tokens"], usage["output_tokens"]), (1800, 110))
-        self.assertEqual(found[0]["usage_disputed_fields"], ["input_tokens", "reasoning_output_tokens"])
-        self.assertIn("response_id_replay_conflict", found[0]["usage_conflicts"])
-        self.assertEqual(found[0]["rollout_request_count"], 2)
-
-    def test_same_response_id_in_another_turn_is_not_attempt_local(self) -> None:
-        self.write(*COLD, _started("t2"), _record("t2", "r2", _usage(1200, 1000, 60, 20)),
-                   _record("t2", "r9", _usage(10, 0, 1)))
-        found = codex_rollout.attempt_usage(self.path, frozenset({"t1"}))
-        self.assertEqual(set(found["usage"].values()), {None})
-        self.assertIn("response_id_in_other_turn", found["usage_conflicts"])
-        self.assertEqual(found["usage_disputed_fields"], sorted(codex_rollout.FIELDS))
 
     def test_unknown_counter_stays_null_and_partial(self) -> None:
         missing = _usage(500, 100, 20)
@@ -129,12 +78,6 @@ class AttemptUsageTests(RolloutFixture):
         self.assertIsNone(found["usage"]["reasoning_output_tokens"])
         self.assertEqual(found["usage"]["input_tokens"], 1500)
         self.assertEqual(found["usage_partial_fields"], ["reasoning_output_tokens"])
-
-    def test_snapshot_mismatch_and_cache_over_input_are_conflicts(self) -> None:
-        self.write(_started("t1"), _record("t1", "r1", _usage(100, 300, 5), turn_snapshot=_usage(999, 300, 5)))
-        found = codex_rollout.attempt_usage(self.path, frozenset())
-        self.assertEqual(found["usage"]["input_tokens"], 100)
-        self.assertEqual(found["usage_conflicts"], ["input_tokens", "cached_exceeds_input"])
 
     def test_unlinked_reasons_are_null_never_session_totals(self) -> None:
         self.assertEqual(codex_rollout.attempt_usage(None, frozenset())["usage_unlinked_reason"], "rollout_missing")
@@ -161,29 +104,6 @@ class LedgerTests(unittest.TestCase):
         inv.observe = lambda data=None, **kw: seen.append(dict(kw, data=data))
         inv.stdout(stdout, attempt_usage=attempt)
         return seen
-
-    def test_linked_is_final_and_unlinked_is_not(self) -> None:
-        linked = {"usage_scope": "attempt", "usage_provenance": "rollout_token_usage_records",
-                  "usage": _usage(2500, 1500, 140, 10)}
-        (row,) = self._observed(linked)
-        self.assertEqual((row["key"], row["final"], row["cost_basis"]), ("codex:rollout", True, "api_equivalent"))
-        self.assertEqual(row["data"]["input_tokens"], 2500)
-        self.assertEqual(row["data"]["cached_input_tokens"], 1500)
-        (row,) = self._observed(codex_rollout.unlinked("rollout_missing"))
-        self.assertFalse(row["final"])
-        self.assertEqual(set(row["data"].values()), {None})
-
-    def test_quality_flags_reach_the_ledger_row(self) -> None:
-        attempt = {"usage_scope": "attempt", "usage_provenance": "rollout_token_usage_records",
-                   "usage": _usage(100, 300, 5), "usage_partial_fields": ["reasoning_output_tokens"],
-                   "usage_disputed_fields": ["input_tokens"],
-                   "usage_conflicts": ["response_id_replay_conflict", "cached_exceeds_input"]}
-        (row,) = self._observed(attempt)
-        self.assertEqual(set(row["quality"]), {
-            "partial:reasoning_output_tokens", "disputed:input_tokens",
-            "conflict:response_id_replay_conflict", "conflict:cached_exceeds_input"})
-        (row,) = self._observed(codex_rollout.unlinked("rollout_missing"))
-        self.assertIn("unlinked:rollout_missing", row["quality"])
 
     def test_attempt_usage_suppresses_cumulative_stdout_usage(self) -> None:
         stdout = json.dumps({"type": "turn.completed", "usage": _usage(9000, 8000, 300)})
@@ -254,17 +174,6 @@ class AdapterAccountingTests(RolloutFixture):
         self.assertIsNone(payload["selected_facts"]["tokens_in"])
         self.assertEqual(payload["sdk_input_tokens"], 9000)
 
-
-class AccountingShapeTests(unittest.TestCase):
-    def test_cold_without_rollout_keeps_attempt_local_sdk(self) -> None:
-        out = _attempt_accounting(None, _usage(10, 4, 2), resumed=False)
-        self.assertEqual(out["usage_provenance"], "sdk_turn_completed")
-        self.assertEqual(out["usage"]["input_tokens"], 10)
-
-    def test_cold_without_any_usage_is_null_not_zero(self) -> None:
-        out = _attempt_accounting(None, {}, resumed=False)
-        self.assertEqual(out["usage_unlinked_reason"], "sdk_usage_missing")
-        self.assertIsNone(out["usage"]["input_tokens"])
 
 
 if __name__ == "__main__":

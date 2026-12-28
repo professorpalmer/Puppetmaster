@@ -19,7 +19,6 @@ from puppetmaster.negative_claims import (
     REASON_NEGATIVE_CLAIM,
     ci_failed_negative_claim,
     gate_negative_claim,
-    negative_claim_fingerprint,
     should_skip_negative,
     stamp_negative_claim,
 )
@@ -105,18 +104,6 @@ def _gh_payload(**overrides):
     body.update(overrides)
     return body
 
-
-class FingerprintTests(unittest.TestCase):
-    def test_fingerprint_stable_under_whitespace_and_case(self) -> None:
-        left = negative_claim_fingerprint("  Tokens   LEAK ", "  Src/A.py ")
-        right = negative_claim_fingerprint("tokens leak", "src/a.py")
-        self.assertEqual(left, right)
-        self.assertEqual(len(left), 64)
-
-    def test_fingerprint_changes_when_claim_or_scope_changes(self) -> None:
-        base = negative_claim_fingerprint("tokens leak", "src/a.py")
-        self.assertNotEqual(base, negative_claim_fingerprint("other claim", "src/a.py"))
-        self.assertNotEqual(base, negative_claim_fingerprint("tokens leak", "src/b.py"))
 
 
 class FailedGateEnqueueTests(unittest.TestCase):

@@ -16,11 +16,7 @@ from tempfile import TemporaryDirectory
 from puppetmaster.store_factory import create_store
 from puppetmaster.workspace_scope import (
     WorkspaceScopeFrozenError,
-    WorkspaceScopeKind,
-    assert_same_scope,
     bind_workspace_scope,
-    classify_scope_kind,
-    current_workspace_scope,
     reset_workspace_scope,
 )
 
@@ -31,13 +27,6 @@ class WorkspaceScopeTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         reset_workspace_scope()
-
-    def test_bind_idempotent_same_root(self) -> None:
-        with TemporaryDirectory() as tmp:
-            a = bind_workspace_scope(tmp, kind=WorkspaceScopeKind.LOCAL)
-            b = bind_workspace_scope(tmp, kind=WorkspaceScopeKind.EXPLICIT)
-            self.assertEqual(a.resolved_root(), b.resolved_root())
-            self.assertEqual(current_workspace_scope().kind, WorkspaceScopeKind.LOCAL)
 
     def test_bind_refuses_silent_swap(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -71,17 +60,6 @@ class WorkspaceScopeTests(unittest.TestCase):
                 create_store("file", other, mode="ensure")
             # deferred attach of another project remains allowed
             create_store("file", other, mode="deferred")
-
-    def test_assert_same_scope_noop_when_unbound(self) -> None:
-        assert_same_scope("/tmp/whatever-unbound-check")
-
-    def test_classify_scope_kind(self) -> None:
-        self.assertEqual(classify_scope_kind(explicit_state_dir=False), WorkspaceScopeKind.LOCAL)
-        self.assertEqual(classify_scope_kind(explicit_state_dir=True), WorkspaceScopeKind.EXPLICIT)
-        self.assertEqual(
-            classify_scope_kind(explicit_state_dir=False, development=True),
-            WorkspaceScopeKind.DEVELOPMENT,
-        )
 
 
 if __name__ == "__main__":

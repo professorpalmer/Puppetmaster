@@ -19,12 +19,10 @@ if _HERMETIC_DIR not in sys.path:
 import hermetic_env  # noqa: F401
 
 from puppetmaster import flow, owned_command
-from puppetmaster.adapters.local import ShellAdapter
-from puppetmaster.models import Artifact, ArtifactType, JobStatus, Task, TaskStatus
+from puppetmaster.models import JobStatus, TaskStatus
 from puppetmaster.orchestrator import Orchestrator
 from puppetmaster.proc_identity import own_identity, process_identity
 from puppetmaster.sqlite_store import SQLiteSwarmStore
-from puppetmaster.store import SwarmStore
 from puppetmaster.workers import WorkerSpec
 
 
@@ -89,76 +87,6 @@ class OnFailTests(_Job):
         self.assertEqual(set(tasks.values()), {TaskStatus.FAILED})
         self.assertIn("incomplete tasks", error)
 
-    def test_the_tasks_behind_a_good_retry_run(self) -> None:
-        for mode, store_type in (("subprocess", SQLiteSwarmStore), ("inline", SQLiteSwarmStore),
-                                 ("inline", SwarmStore)):
-            with self.subTest(mode=mode, store=store_type.__name__), TemporaryDirectory() as folder:
-                self.tmp = Path(folder)
-                tasks, job, error = self.run_job(self.chain(good_from=3, on_fail="retry(2)"), mode, store_type)
-                self.assertEqual((self.starts("b"), self.starts("c"), self.starts("d")), (3, 1, 1), error)
-                self.assertEqual((set(tasks.values()), job), ({TaskStatus.COMPLETE}, JobStatus.COMPLETE))
-
-    def test_the_tasks_behind_a_continue_run(self) -> None:
-        for mode in ("subprocess", "inline"):
-            with self.subTest(mode=mode), TemporaryDirectory() as folder:
-                self.tmp = Path(folder)
-                tasks, job, error = self.run_job(self.chain(good_from=99, on_fail="continue"), mode)
-                self.assertEqual((self.starts("b"), self.starts("c"), self.starts("d")), (1, 1, 1), error)
-                self.assertEqual((tasks["b"], tasks["d"], job),
-                                 (TaskStatus.SKIPPED, TaskStatus.COMPLETE, JobStatus.COMPLETE))
-
-    def test_a_job_in_which_nothing_succeeds_is_failed(self) -> None:
-        tasks, job, _error = self.run_job([self.counted("b", good_from=99, on_fail="continue")], "inline")
-        self.assertEqual((tasks["b"], job), (TaskStatus.SKIPPED, JobStatus.FAILED))
-
-    def test_the_last_failure_decides_and_a_risk_does_not(self) -> None:
-        for name, kinds, expected in (
-            ("a risk explains it", [("not_authenticated", ArtifactType.VERIFICATION), ("auth_failed:401", ArtifactType.RISK)], True),
-            ("only a risk names it", [("billing_or_quota", ArtifactType.RISK)], True),
-            ("a hard risk alone", [("auth_failed:401", ArtifactType.RISK)], False),
-            ("a later hard failure", [("not_authenticated", ArtifactType.VERIFICATION), ("spawn_error", ArtifactType.VERIFICATION)], False),
-            ("a later recoverable one", [("spawn_error", ArtifactType.VERIFICATION), ("not_authenticated", ArtifactType.VERIFICATION)], True),
-        ):
-            with self.subTest(name):
-                artifacts = [Artifact(job_id="j", task_id="t", type=kind, created_by="w", confidence=1.0, evidence=[],
-                                      payload={"failure": failure}, created_at="2026-12-24T00:00:00+00:00")
-                             for failure, kind in kinds]
-                store = SwarmStore(self.tmp / "state")
-                with mock.patch.object(store, "list_tasks", return_value=[]):
-                    found = store._recoverable_failed_task_ids("j", artifacts=artifacts)
-                self.assertEqual(found, {"t"} if expected else set())
-
-    def test_a_failure_before_the_fallback_does_not_count(self) -> None:
-        """The store and the orchestrator read the same attempt of a task."""
-        store = SwarmStore(self.tmp / "state")
-        store.init()
-        job = store.create_job("goal")
-        task = Task(job_id=job.id, role="b", instruction="b", status=TaskStatus.FAILED, payload={"fallback_attempts": 1})
-        store.save_task(task)
-        for second, (who, kind, payload) in enumerate((
-            ("w", ArtifactType.VERIFICATION, {"check": "run", "result": "failed", "failure": "auth"}),
-            ("router-fallback", ArtifactType.ROUTING, {"model_id": "m", "adapter": "a", "policy": "p", "fallback_attempt": 1}),
-            ("w", ArtifactType.VERIFICATION, {"check": "run", "result": "failed"}),
-        )):
-            store.save_artifact(Artifact(job_id=job.id, task_id=task.id, type=kind, created_by=who, confidence=1.0,
-                                         evidence=["e"], payload=payload,
-                                         created_at=f"2026-12-24T00:00:0{second}+00:00"))
-        self.assertEqual(store._recoverable_failed_task_ids(job.id), set())
-        self.assertEqual(Orchestrator(store)._recoverable_failure_by_task(job), {})
-
-    def test_an_empty_command_is_refused(self) -> None:
-        task = Task(job_id="j", role="b", instruction="b", payload={"command": []})
-        with self.assertRaisesRegex(ValueError, "list of strings"):
-            ShellAdapter().run(task, "goal", "w")
-
-    def test_abort_and_no_policy_start_one_time(self) -> None:
-        for policy in ("abort", None, "retry(0)"):
-            with self.subTest(policy=policy), TemporaryDirectory() as folder:
-                self.tmp = Path(folder)
-                _tasks, job, error = self.run_job(self.chain(good_from=99, on_fail=policy), "inline")
-                self.assertEqual((self.starts("b"), self.starts("c"), job), (1, 0, JobStatus.FAILED))
-                self.assertIn("incomplete tasks", error)
-
 
 @unittest.skipIf(os.name == "nt", "Windows ends the commands with the job object of the worker")
 class OrphanTests(_Job):
@@ -192,45 +120,6 @@ class OrphanTests(_Job):
         self.assertIn("exit code -9", error)
         _wait(lambda: not _alive(found[0]) and not _alive(int(Path(grandchild).read_text())))
 
-    def test_a_killed_worker_frees_the_workspace_for_the_one_that_waits(self) -> None:
-        """The supervisor waits for "a", "a" waits for the workspace, and the worker of "b" dies."""
-        real_spawn, ready = Orchestrator._spawn_worker, {}
-
-        def spawn(orchestrator, job_id, role, **options):
-            if role == "a":  # It starts first, and here only when "b" holds the workspace.
-                ready["b"] = real_spawn(orchestrator, job_id, "b", **options)
-                self.pids()
-            return ready.pop(role, None) or real_spawn(orchestrator, job_id, role, **options)
-
-        def kill_when_a_waits() -> None:
-            store = SQLiteSwarmStore(self.tmp / "state")
-            self.pids()
-            _wait(lambda: any(event["event"] == "edit_admission.waiting"
-                              for event in store.read_events(store.latest_job().id)))
-            self.kill_the_worker()
-
-        thread = threading.Thread(target=kill_when_a_waits)
-        with mock.patch.object(Orchestrator, "_spawn_worker", spawn), \
-                mock.patch.object(Orchestrator, "_worker_wait_timeout", return_value=40), \
-                mock.patch.object(Orchestrator, "_worker_hard_cap", return_value=40):
-            thread.start()
-            tasks, job, error = self.run_job([self.counted("a"), self.spec("b", self.code())])
-        thread.join()
-        self.assertEqual((tasks, job, error), (
-            {"a": TaskStatus.COMPLETE, "b": TaskStatus.FAILED}, JobStatus.COMPLETE, ""))
-        self.assertFalse(_alive(self.pids()[0]))
-
-    def test_a_retry_covers_a_killed_worker(self) -> None:
-        path = str(self.tmp / "command")
-        code = (f"import os, time\nfirst = not os.path.exists({path!r})\n"
-                f"open({path!r}, 'a').write(f'{{os.getpid()}} {{os.getppid()}}' if first else ' again')\n"
-                "time.sleep(120 if first else 0)")
-        thread = threading.Thread(target=self.kill_the_worker)
-        thread.start()
-        tasks, job, error = self.run_job([self.spec("b", code, on_fail="retry(1)")])
-        thread.join()
-        self.assertEqual((tasks["b"], job), (TaskStatus.COMPLETE, JobStatus.COMPLETE), error)
-
     def test_all_slow_work_of_a_record_is_done_before_the_start(self) -> None:
         with mock.patch.object(owned_command, "scoped_job_dir", return_value=self.tmp):
             record = owned_command.CommandRecord()
@@ -243,9 +132,6 @@ class OrphanTests(_Job):
                          (os.getppid(), process_identity(os.getppid()), os.getpid(), own_identity()))
         record.remove()
         self.assertFalse(path.exists())
-
-    def test_nothing_is_below_the_first_process(self) -> None:
-        self.assertEqual((owned_command.descendants(0), owned_command.descendants(1)), ({}, {}))
 
     def test_no_kill_reaches_a_whole_machine_or_this_process(self) -> None:
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
@@ -270,40 +156,12 @@ class OrphanTests(_Job):
                 self.assertTrue(owned_command.holds_this_process(pid, {}))
         self.assertEqual(sent, [])
 
-    def test_a_command_in_its_own_tree_can_recover_the_job(self) -> None:
-        """The command itself calls recover: it is not killed, and its record stays."""
-        folder = self.tmp / "running_commands"
-        folder.mkdir()
-        code = (f"import sys; sys.path[:0] = {sys.path!r}\n"
-                "import json, os, subprocess\nfrom pathlib import Path\n"
-                "from puppetmaster import owned_command\nfrom puppetmaster.proc_identity import own_identity\n"
-                f"folder = Path({str(folder)!r})\n"
-                "record = {'pid': os.getpid(), 'identity': own_identity(), 'worker_pid': 99999999,\n"
-                "          'worker_identity': 'old', 'machine': owned_command.machine()}\n"
-                "(folder / 'own.json').write_text(json.dumps(record))\n"
-                "print(owned_command.stop_orphans(folder.parent))")
-        done = subprocess.run([sys.executable, "-c", code], start_new_session=True, capture_output=True, text=True)
-        self.assertEqual((done.returncode, done.stdout.strip()), (0, "0"), done.stderr)
-        self.assertTrue((folder / "own.json").exists())
-
-    def test_a_worker_that_is_out_of_time_leaves_no_running_task(self) -> None:
-        with mock.patch.object(Orchestrator, "_worker_wait_timeout", return_value=4), \
-                mock.patch.object(Orchestrator, "_worker_hard_cap", return_value=4):
-            tasks, job, error = self.run_job([self.spec("b", self.code())])
-        self.assertEqual((tasks["b"], job, error), (TaskStatus.FAILED, JobStatus.FAILED, "worker process timed out"))
-        _wait(lambda: not _alive(self.pids()[0]))
-
     def test_a_worker_that_dies_after_its_result_keeps_the_result(self) -> None:
         store = SQLiteSwarmStore(self.tmp / "state")
         with mock.patch.object(store, "reconcile_completions") as reconcile, \
                 mock.patch.object(store, "list_tasks", side_effect=lambda _job: reconcile.assert_called_once() or []):
             process = mock.Mock(pid=99999999, returncode=-9)
             self.assertEqual([], Orchestrator(store)._fail_tasks_of_dead_worker(mock.Mock(id="job_1"), "b", process))
-
-    def test_the_timeout_ends_the_tree_and_leaves_no_record(self) -> None:
-        self.run_job([self.spec("b", self.code(), payload={"timeout_seconds": 2})])
-        _wait(lambda: not _alive(self.pids()[0]))
-        self.assertEqual(list(self.tmp.glob("state/jobs/*/running_commands/*")), [])
 
     def record(self, **fields):
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)

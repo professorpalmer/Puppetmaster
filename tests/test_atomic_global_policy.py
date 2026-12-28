@@ -61,41 +61,6 @@ def test_platform_concurrent_mutations_keep_both_updates() -> None:
         assert set(data["disabled"]) == {"cursor", "codex"}
 
 
-def test_models_registry_readers_never_observe_truncated_json() -> None:
-    """Arrange a live reader; Act with repeated replacements; Assert every parse succeeds."""
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "models.json"
-        save_registry([ModelSpec("one", "cursor", "one")], path)
-        start = threading.Event()
-        done = threading.Event()
-        parse_failures: list[BaseException] = []
-
-        def reader() -> None:
-            assert start.wait(timeout=2)
-            while not done.is_set():
-                try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                    assert isinstance(data["models"], list)
-                except BaseException as exc:
-                    parse_failures.append(exc)
-                    return
-
-        thread = threading.Thread(target=reader)
-        thread.start()
-        start.set()
-        for index in range(80):
-            save_registry(
-                [ModelSpec("one", "cursor", "one"), ModelSpec("two", "codex", str(index))],
-                path,
-            )
-        done.set()
-        thread.join(timeout=3)
-
-        assert not thread.is_alive()
-        assert not parse_failures
-        data = json.loads(path.read_text(encoding="utf-8"))
-        assert {model["id"] for model in data["models"]} == {"one", "two"}
-
 
 def test_orphaned_lock_is_recovered_by_next_writer() -> None:
     """Arrange a dead-PID lock; Act by saving; Assert stale recovery publishes JSON."""

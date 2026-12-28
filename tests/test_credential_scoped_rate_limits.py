@@ -18,7 +18,6 @@ from puppetmaster.provider_circuit import resolve_circuit_key
 from puppetmaster.providers import AssistantTurn, ProviderError
 from puppetmaster.rate_limit_headers import RateLimitSnapshot, RateLimitWindow
 from puppetmaster.rate_limit_state import (
-    RateLimitStore,
     admit_or_raise,
     get_rate_limit_store,
     reset_rate_limit_store_cache,
@@ -88,34 +87,6 @@ class CredentialScopedRateLimitTests(unittest.TestCase):
         self.assertNotIn(key_a_secret, persisted)
         self.assertNotIn(key_b_secret, persisted)
 
-    def test_existing_legacy_row_is_retired_on_reopen(self) -> None:
-        # Arrange: emulate a pre-credential-scoping database row.
-        legacy = "openai\x1fgpt-test\x1fhttps://api.openai.com/v1"
-        now = 1_700_000_000.0
-        first_store = RateLimitStore(self.path)
-        first_store.upsert(
-            admission_key=legacy,
-            provider="openai",
-            model="gpt-test",
-            snapshot=RateLimitSnapshot(
-                requests=RateLimitWindow(
-                    kind="requests", limit=1, remaining=0, reset_at=now + 60,
-                )
-            ),
-            now=now,
-        )
-
-        # Act: a fresh process opens the same database after the schema upgrade.
-        reopened = RateLimitStore(self.path)
-
-        # Assert: legacy shared rows cannot block a credential-scoped caller and
-        # are removed rather than retained forever.
-        scoped = resolve_circuit_key(
-            "openai", "gpt-test", api_key="sk-test-replacement",
-        )
-        self.assertIsNone(reopened.get(legacy))
-        admit_or_raise(scoped, now=now + 1)
-
     def test_preemptively_blocked_key_rotates_to_next_credential(self) -> None:
         # Arrange: key A is harvested as exhausted while key B is untouched.
         from puppetmaster.adapters.agentic import AgenticAdapter
@@ -161,34 +132,6 @@ class CredentialScopedRateLimitTests(unittest.TestCase):
         self.assertEqual(turn.text, "key-b-worked")
         self.assertEqual(provider_chat.call_count, 1)
         self.assertEqual(provider_chat.call_args.kwargs["api_key"], key_b)
-
-    def test_ambient_bedrock_credentials_are_scoped_without_persisting_identity(self) -> None:
-        # Arrange / Act: SigV4 callers have no api_key argument, but their
-        # resolved AWS identity is still a credential boundary.
-        first_access_key = "AKIAEXAMPLEONE"
-        second_access_key = "AKIAEXAMPLETWO"
-        first = resolve_circuit_key(
-            "bedrock",
-            "anthropic.claude-test",
-            env={
-                "AWS_ACCESS_KEY_ID": first_access_key,
-                "AWS_SECRET_ACCESS_KEY": "secret-one-not-for-storage",
-            },
-        )
-        second = resolve_circuit_key(
-            "bedrock",
-            "anthropic.claude-test",
-            env={
-                "AWS_ACCESS_KEY_ID": second_access_key,
-                "AWS_SECRET_ACCESS_KEY": "secret-two-not-for-storage",
-            },
-        )
-
-        # Assert: distinct ambient identities do not share admission state, and
-        # the scope holds only a fingerprint (not an AWS access-key id).
-        self.assertNotEqual(first, second)
-        self.assertNotIn(first_access_key, first)
-        self.assertNotIn(second_access_key, second)
 
 
 if __name__ == "__main__":

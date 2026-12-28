@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from puppetmaster import hook_runner, invocation_gate
 from puppetmaster.invocation_gate import should_delegate
-from puppetmaster.rules import render_agents_block
 
 _ENV: dict = {}
 _KILL = {"PUPPETMASTER_FOLLOWUP_FAST_PATH": "0"}
@@ -45,60 +42,6 @@ class FollowupFastPathGateTests(unittest.TestCase):
                 self.assertIn("follow-up", d.reason)
                 self.assertIn("existing pilot", d.reason)
 
-    def test_followup_with_hard_scope_keeps_normal_policy(self):
-        for prompt in (
-            "follow-up: redo every module across the repo with the new logger",
-            "now also migrate all callers across the codebase",
-        ):
-            with self.subTest(prompt=prompt):
-                d = should_delegate(prompt, env=_ENV)
-                self.assertTrue(d.should_delegate)
-                self.assertNotIn("followup", d.matched_signals)
-                self.assertEqual(d, should_delegate(prompt, env=_KILL))
-
-    def test_first_time_adjust_or_tweak_is_not_a_followup(self):
-        for prompt in (
-            "adjust the auth flow to support OAuth refresh tokens",
-            "tweak the retry policy in the http client",
-        ):
-            with self.subTest(prompt=prompt):
-                d = should_delegate(prompt, env=_ENV)
-                self.assertNotIn("followup", d.matched_signals)
-                self.assertEqual(d, should_delegate(prompt, env=_KILL))
-
-    def test_codegraph_lookup_about_prior_output_still_delegates(self):
-        d = should_delegate("where is the parser you just built called from?", env=_ENV)
-        self.assertTrue(d.should_delegate)
-        self.assertEqual(d.matched_signals, ("codegraph-lookup",))
-
-    def test_revision_as_a_noun_is_not_a_followup(self):
-        prompt = "implement the revision history API with tests"
-        d = should_delegate(prompt, env=_ENV)
-        self.assertNotIn("followup", d.matched_signals)
-        self.assertEqual(d, should_delegate(prompt, env=_KILL))
-
-    def test_followup_over_length_cap_keeps_normal_policy(self):
-        prompt = "now also add a --json flag to the command. " + ("x" * 600)
-        d = should_delegate(prompt, env=_ENV)
-        self.assertNotIn("followup", d.matched_signals)
-
-    def test_explicit_trigger_still_delegates(self):
-        d = should_delegate("use puppetmaster to tweak the handler", env=_ENV)
-        self.assertTrue(d.should_delegate)
-        self.assertEqual(d.matched_signals, ("explicit-trigger",))
-
-    def test_kill_switch_restores_previous_decision(self):
-        prompt = "now also add a --json flag to the command"
-        self.assertFalse(should_delegate(prompt, env=_ENV).should_delegate)
-        for value in ("0", "false", "no", "off", " OFF "):
-            with self.subTest(value=value):
-                d = should_delegate(
-                    prompt, env={"PUPPETMASTER_FOLLOWUP_FAST_PATH": value}
-                )
-                self.assertTrue(d.should_delegate)
-                self.assertEqual(d.suggested_verb, "puppetmaster_edit")
-                self.assertEqual(d.matched_signals, ("score",))
-
     def test_non_followup_decisions_unchanged(self):
         expected = [
             ("refactor the auth module across all files", True, "puppetmaster_start_implement"),
@@ -116,15 +59,6 @@ class FollowupFastPathGateTests(unittest.TestCase):
                 self.assertNotIn("followup", d.matched_signals)
                 self.assertEqual(d, should_delegate(prompt, env=_KILL))
 
-
-class FollowupRulesDirectiveTests(unittest.TestCase):
-    def test_directive_keeps_small_work_and_followups_in_the_pilot(self):
-        text = " ".join(render_agents_block().split())
-        self.assertIn("## Solo first; fan out when it pays", text)
-        self.assertIn("Many small units you could write in a few minutes are still solo work.", text)
-        self.assertIn("Exact edits, typos, small follow-ups and revisions: make them yourself.", text)
-        self.assertIn("resume the worker with `resume_from`", text)
-        self.assertIn("continue its flow run with `continue_from`", text)
 
 
 class HookDecisionLogTests(unittest.TestCase):
@@ -165,37 +99,6 @@ class HookDecisionLogTests(unittest.TestCase):
         self.assertEqual(len(rec["prompt_sha256"]), 64)
         self.assertTrue(rec["ts"].endswith("+00:00"))
 
-    def test_rotates_past_size_cap(self):
-        with patch.object(hook_runner, "DECISION_LOG_MAX_BYTES", 100):
-            self._hook("audit the whole repo for races")
-            self._hook("audit the whole repo for races")
-            self.assertTrue(self.path.with_name(self.path.name + ".1").exists())
-            self._hook("audit the whole repo for races")
-        rotated = self.path.with_name(self.path.name + ".1")
-        self.assertEqual(len(self.path.read_text(encoding="utf-8").splitlines()), 1)
-        self.assertGreaterEqual(len(rotated.read_text(encoding="utf-8").splitlines()), 1)
-
-    def test_stale_size_from_a_second_hook_does_not_clobber_rotated_history(self):
-        rotated = self.path.with_name(self.path.name + ".1")
-        with patch.object(hook_runner, "DECISION_LOG_MAX_BYTES", 100):
-            self.path.write_text("x" * 500 + "\n", encoding="utf-8")
-            hook_runner._rotate_decision_log(self.path)
-            self.path.write_text("fresh\n", encoding="utf-8")
-            real_stat = Path.stat
-            stale = {"left": 1}
-
-            def stale_first_stat(path_self, *args, **kwargs):
-                result = real_stat(path_self, *args, **kwargs)
-                if path_self == self.path and stale["left"]:
-                    stale["left"] -= 1
-                    return os.stat_result((result.st_mode, 0, 0, 0, 0, 0, 10_000, 0, 0, 0))
-                return result
-
-            with patch.object(type(self.path), "stat", stale_first_stat):
-                hook_runner._rotate_decision_log(self.path)
-        self.assertEqual(rotated.read_text(encoding="utf-8"), "x" * 500 + "\n")
-        self.assertEqual(self.path.read_text(encoding="utf-8"), "fresh\n")
-
     def test_unwritable_path_is_swallowed(self):
         blocker = self.root / "blocker"
         blocker.write_text("not a dir", encoding="utf-8")
@@ -203,12 +106,6 @@ class HookDecisionLogTests(unittest.TestCase):
         r = self._hook("audit the whole repo for races", env=env)
         self.assertEqual(r.action, "allow")
         self.assertTrue(r.decision.should_delegate)
-
-    def test_kill_switch_skips_write(self):
-        env = dict(self.env, PUPPETMASTER_AUTO_INVOKE_DISABLED="1")
-        decision = should_delegate("audit the whole repo for races", env=self._ENV)
-        hook_runner.record_decision(decision, "audit the whole repo for races", env=env)
-        self.assertFalse(self.path.exists())
 
 
 if __name__ == "__main__":

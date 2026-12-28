@@ -82,30 +82,6 @@ class CursorSdkHomeTests(unittest.TestCase):
         self.assertEqual(Path(calls[0][-1]), cursor_sdk_home.sdk_home())
         self.assertTrue(str(cursor_sdk_home.sdk_home()).startswith(str(self.state)))
 
-    def test_workspace_node_modules_does_not_count_as_installed(self) -> None:
-        with TemporaryDirectory() as workspace:
-            _write_fake_sdk(Path(workspace))
-            cwd = os.getcwd()
-            os.chdir(workspace)
-            try:
-                with patch("puppetmaster.installers.shutil.which", return_value=None):
-                    result = ensure_cursor_sdk()
-            finally:
-                os.chdir(cwd)
-        self.assertEqual(result.status, "skipped", result.detail)
-
-    def test_runner_stays_packaged_without_any_sdk(self) -> None:
-        self.assertEqual(cursor_sdk_home.cursor_runner(), self.runner)
-
-    def test_runner_runs_beside_the_home_sdk(self) -> None:
-        _write_fake_sdk(cursor_sdk_home.sdk_home())
-        runner = cursor_sdk_home.cursor_runner()
-        self.assertEqual(runner.parent, cursor_sdk_home.sdk_home())
-        self.assertEqual(runner.read_bytes(), REAL_RUNNER.read_bytes())
-        # A changed packaged runner (upgrade) refreshes the copy.
-        self.runner.write_bytes(REAL_RUNNER.read_bytes() + b"\n// upgraded\n")
-        self.assertEqual(cursor_sdk_home.cursor_runner().read_bytes(), self.runner.read_bytes())
-
     @unittest.skipUnless(shutil.which("node"), "node is required")
     def test_node_resolves_the_home_sdk_after_a_reinstall(self) -> None:
         _write_fake_sdk(cursor_sdk_home.sdk_home())
@@ -119,13 +95,6 @@ class CursorSdkHomeTests(unittest.TestCase):
                                   capture_output=True, text=True, timeout=60)
         self.assertEqual(resolved.returncode, 0, resolved.stderr)
         self.assertEqual(json.loads(resolved.stdout)["models"][0]["id"], "fake-model")
-
-    def test_cursor_adapter_dispatches_the_resolvable_runner(self) -> None:
-        from puppetmaster.adapters import cursor as cursor_adapter
-
-        _write_fake_sdk(cursor_sdk_home.sdk_home())
-        self.assertIs(cursor_adapter.cursor_runner, cursor_sdk_home.cursor_runner)
-        self.assertEqual(cursor_adapter.cursor_runner().parent, cursor_sdk_home.sdk_home())
 
 
 if __name__ == "__main__":

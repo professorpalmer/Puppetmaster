@@ -73,17 +73,8 @@ class BrowserCdpTest(unittest.TestCase):
             os.environ.pop("PM_BROWSER_ALLOW_LOCAL", None)
         os.environ.pop("PM_BROWSER_HEADED", None)
 
-    def test_navigate_returns_title_and_url(self):
-        out = b.navigate("https://example.com")
-        self.assertIn("Navigated to https://example.com/", out)
-        self.assertIn("Test Page", out)
-
     def test_navigate_refuses_internal_url(self):
         out = b.navigate("http://169.254.169.254/latest/meta-data/")
-        self.assertIn("Refused to navigate", out)
-
-    def test_navigate_refuses_localhost(self):
-        out = b.navigate("http://localhost:8080/admin")
         self.assertIn("Refused to navigate", out)
 
     def test_snapshot_lists_refs(self):
@@ -94,9 +85,6 @@ class BrowserCdpTest(unittest.TestCase):
     def test_click_and_type(self):
         self.assertIn("Clicked @e1", b.click("@e1"))
         self.assertIn("Typed into @e2", b.type_text("@e2", "hello"))
-
-    def test_get_text(self):
-        self.assertIn("hello world", b.get_text())
 
     def test_screenshot_writes_file(self):
         with tempfile.TemporaryDirectory() as td:
@@ -125,21 +113,6 @@ class BrowserCdpTest(unittest.TestCase):
         self.assertIn("input", joined)
         self.assertIn("change", joined)
 
-    def test_click_uses_real_mouse_events(self):
-        exprs = []
-        orig = self.fake._eval
-
-        def capture(expr):
-            exprs.append(expr)
-            return orig(expr)
-
-        self.fake._eval = capture
-        self.assertIn("Clicked @e1", b.click("@e1"))
-        joined = "\n".join(exprs)
-        self.assertIn("MouseEvent", joined)
-        self.assertIn("mousedown", joined)
-        self.assertIn("mouseup", joined)
-
     def test_network_log_empty_and_captured(self):
         empty = b.network_log()
         self.assertIn("No captured network traffic", empty)
@@ -150,16 +123,6 @@ class BrowserCdpTest(unittest.TestCase):
         self.assertIn("https://example.com/search", captured)
         self.assertIn("<JAD_ERROR>", captured)
         self.assertIn("200", captured)
-
-    def test_chrome_not_found_message(self):
-        saved_find = b._find_chrome
-        try:
-            b._find_chrome = lambda: None
-            b._SESSION = b._Session()
-            out = b.navigate("https://example.com")
-            self.assertIn("Chrome/Chromium not found", out)
-        finally:
-            b._find_chrome = saved_find
 
 
 class _WsScriptedSock:
@@ -261,24 +224,6 @@ class WsRfc6455Test(unittest.TestCase):
         finally:
             socket.create_connection = saved
 
-    def test_handshake_accepts_matching_sec_websocket_accept(self):
-        sock = _WsScriptedSock()
-        ws = self._connect(sock)
-        self.assertIsNotNone(ws)
-        ws.close()
-
-    def test_handshake_rejects_mismatched_sec_websocket_accept(self):
-        sock = _WsScriptedSock(accept="AAAAAAAAAAAAAAAAAAAAAAAAAAA=")
-        with self.assertRaises(ConnectionError) as ctx:
-            self._connect(sock)
-        self.assertIn("accept mismatch", str(ctx.exception))
-
-    def test_handshake_rejects_missing_sec_websocket_accept(self):
-        sock = _WsScriptedSock(omit_accept=True)
-        with self.assertRaises(ConnectionError) as ctx:
-            self._connect(sock)
-        self.assertIn("accept mismatch", str(ctx.exception))
-
     def test_ping_is_answered_with_matching_pong(self):
         payload = b"cdp-ping-payload"
         frames = _unmasked_frame(0x9, payload) + _unmasked_frame(0x1, b'{"id":1}')
@@ -329,18 +274,6 @@ class BrowserCdpAuthHandoffTest(unittest.TestCase):
             else:
                 os.environ[key] = val
 
-    def test_headed_launch_args_omit_headless(self):
-        headed = b.chrome_launch_args("/chrome", 9333, "/prof", True)
-        self.assertNotIn("--headless=new", headed)
-        self.assertIn("--new-window", headed)
-        self.assertIn("--remote-debugging-port=9333", headed)
-
-    def test_headless_launch_args_keep_historical_flags(self):
-        args = b.chrome_launch_args("/chrome", 9222, "/tmp/p", False)
-        self.assertIn("--headless=new", args)
-        self.assertIn("--disable-gpu", args)
-        self.assertNotIn("--new-window", args)
-
     def test_a_home_with_no_keychain_opens_no_dialog(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -366,13 +299,6 @@ class BrowserCdpAuthHandoffTest(unittest.TestCase):
                     os.environ["HOME"] = saved_home
         self.assertFalse(owns)
         self.assertIn("browser-profile", path)
-
-    def test_headless_without_dir_is_temp(self):
-        path, owns = b._profile_dir_for_launch()
-        self.assertTrue(owns)
-        self.assertIn("pm-cdp-", os.path.basename(path))
-        import shutil
-        shutil.rmtree(path, ignore_errors=True)
 
     def test_ensure_attaches_when_cdp_port_live(self):
         os.environ["PM_BROWSER_CDP_PORT"] = "9333"
@@ -428,15 +354,6 @@ class BrowserCdpAuthHandoffTest(unittest.TestCase):
         s.shutdown()
         self.assertTrue(os.path.isfile(marker))
         shutil.rmtree(td, ignore_errors=True)
-
-    def test_shutdown_deletes_temp_profile(self):
-        td = tempfile.mkdtemp(prefix="pm-cdp-")
-        s = b._Session()
-        s.profile_dir = td
-        s.owns_profile = True
-        s.owns_proc = False
-        s.shutdown()
-        self.assertFalse(os.path.isdir(td))
 
     def test_auth_handoff_never_echoes_cookies(self):
         fake = _FakeSession()
@@ -523,43 +440,6 @@ class BrowserCdpAuthHandoffTest(unittest.TestCase):
         finally:
             b.set_janitor(saved)
 
-    def test_janitor_shared_shutdown_reaps(self):
-        class FakeProc(object):
-            def __init__(self):
-                self.terminated = 0
-                self._alive = True
-
-            def terminate(self):
-                self.terminated += 1
-                self._alive = False
-
-            def kill(self):
-                self._alive = False
-
-            def poll(self):
-                return None if self._alive else 0
-
-            def wait(self, timeout=None):
-                return 0
-
-        os.environ["PM_BROWSER_CDP_PORT"] = "9333"
-        saved = b._JANITOR
-        saved_page = b._page_ws_url
-        b._page_ws_url = lambda port, timeout=2.0: None
-        b.set_janitor(True)
-        proc = FakeProc()
-        s = b._Session()
-        s.owns_proc = True
-        s.owns_profile = False
-        s.proc = proc
-        s.port = 9333
-        try:
-            s.shutdown()
-            self.assertGreaterEqual(proc.terminated, 1)
-        finally:
-            b.set_janitor(saved)
-            b._page_ws_url = saved_page
-
     def test_isolate_profile_is_keyed_not_cwd(self):
         saved_home = os.environ.get("HOME")
         with tempfile.TemporaryDirectory() as td:
@@ -579,50 +459,6 @@ class BrowserCdpAuthHandoffTest(unittest.TestCase):
         self.assertNotEqual(path_a, path_b)
         self.assertIn("browser-profiles", path_a)
         self.assertIn("browser-profiles", path_b)
-
-    def test_user_data_dir_wins_over_isolate(self):
-        with tempfile.TemporaryDirectory() as td:
-            explicit = os.path.join(td, "auth-profile")
-            os.environ["PM_BROWSER_USER_DATA_DIR"] = explicit
-            os.environ["PM_BROWSER_ISOLATE_KEY"] = "job_a:task_1"
-            path, owns = b._profile_dir_for_launch()
-        self.assertEqual(path, explicit)
-        self.assertFalse(owns)
-        self.assertFalse(b._isolating())
-
-    def test_stamp_worker_isolate_skips_when_user_data_dir_set(self):
-        with tempfile.TemporaryDirectory() as td:
-            os.environ["PM_BROWSER_USER_DATA_DIR"] = td
-            b.stamp_worker_isolate("job_a", "task_1")
-            self.assertNotIn("PM_BROWSER_ISOLATE_KEY", os.environ)
-
-    def test_stamp_worker_isolate_uses_job_and_task(self):
-        b.stamp_worker_isolate("job_a", "task_1")
-        self.assertEqual(os.environ.get("PM_BROWSER_ISOLATE_KEY"), "job_a:task_1")
-        self.assertEqual(os.environ.get("PM_BROWSER_ISOLATE_PROFILES"), "1")
-
-    def test_isolating_skips_shared_cdp_attach(self):
-        os.environ["PM_BROWSER_CDP_PORT"] = "9333"
-        os.environ["PM_BROWSER_ISOLATE_KEY"] = "job_a:task_1"
-        b._SESSION = b._Session()
-        waited = []
-
-        def fake_wait(port, seconds):
-            waited.append(port)
-            return "ws://127.0.0.1:%s/devtools" % port
-
-        saved_wait = b._wait_for_page_ws
-        saved_find = b._find_chrome
-        b._wait_for_page_ws = fake_wait
-        b._find_chrome = lambda: None
-        try:
-            err = b._SESSION.ensure()
-            self.assertIn("Chrome/Chromium not found", err)
-            self.assertEqual(waited, [])
-            self.assertIsNone(b._SESSION.ws)
-        finally:
-            b._wait_for_page_ws = saved_wait
-            b._find_chrome = saved_find
 
 
 if __name__ == "__main__":

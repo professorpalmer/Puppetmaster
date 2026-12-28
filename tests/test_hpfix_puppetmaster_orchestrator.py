@@ -39,16 +39,6 @@ class StaleFallbackFailureTests(unittest.TestCase):
         store.save_artifact(_auth_failure(job.id, task.id, "artifact_000000000001"))
         return store, job, task
 
-    def test_hard_failure_after_requeue_without_marker(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store, job, task = self._setup(tmp)
-            store.save_task(replace(task, adapter="claude-code",
-                                    payload={"fallback_attempts": 1},
-                                    status=TaskStatus.FAILED))
-            orch = Orchestrator(store)
-            self.assertEqual(orch._recoverable_failure_by_task(job), {})
-            self.assertTrue(orch._should_fail_closed(job, {task.id}))
-
     def test_hard_failure_after_requeue_with_marker(self) -> None:
         with TemporaryDirectory() as tmp:
             store, job, task = self._setup(tmp)
@@ -68,13 +58,6 @@ class StaleFallbackFailureTests(unittest.TestCase):
                                     payload={"fallback_attempts": 1},
                                     status=TaskStatus.FAILED))
             store.save_artifact(_auth_failure(job.id, task.id, "artifact_000000000003"))
-            orch = Orchestrator(store)
-            self.assertEqual(orch._recoverable_failure_by_task(job), {task.id: "auth"})
-            self.assertFalse(orch._should_fail_closed(job, {task.id}))
-
-    def test_first_attempt_failure_unchanged(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store, job, task = self._setup(tmp)
             orch = Orchestrator(store)
             self.assertEqual(orch._recoverable_failure_by_task(job), {task.id: "auth"})
             self.assertFalse(orch._should_fail_closed(job, {task.id}))

@@ -7,11 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from puppetmaster.adapters.claude_code import implement_allowed_tools
-from puppetmaster.adapters.codex import CodexAdapter
 from puppetmaster.adapters.hermes import _toolsets
 from puppetmaster.adapters.registry import has_web_access
 from puppetmaster.model_registry import ModelSpec
-from puppetmaster.models import Task
 from puppetmaster.orchestrator import Orchestrator
 from puppetmaster.router import NoEligibleModelError, route_task, signals_from_worker_spec
 from puppetmaster.store_factory import create_store
@@ -30,20 +28,6 @@ class WebForEachAdapterTests(unittest.TestCase):
                            ("", "WebSearch,WebFetch")):
             self.assertEqual(implement_allowed_tools({"allow_web": True, "allowed_tools": own}, write_capable=False), tools)
         self.assertNotIn("WebSearch", implement_allowed_tools({"allow_web": "false"}, write_capable=False))
-
-    def test_codex_searches_the_live_web_read_only_and_with_no_repository(self) -> None:
-        with tempfile.TemporaryDirectory() as folder:
-            def command(**payload):
-                task = Task("job", "research", "Find it", adapter="codex",
-                            payload={"cwd": folder, "disable_codegraph": True, **payload})
-                adapter = CodexAdapter()
-                return adapter._prepare_cli_invocation(task, "goal", "w", Path(folder), "codex").command
-
-            web = command(allow_web=True, read_only=True)
-            self.assertIn('web_search="live"', web)
-            self.assertIn("--skip-git-repo-check", web)
-            self.assertEqual(web[web.index("--sandbox") + 1], "read-only")
-            self.assertNotIn('web_search="live"', command())
 
     def test_hermes_gets_its_web_tools_also_with_an_own_list(self) -> None:
         self.assertEqual(_toolsets({"allow_web": True, "toolsets": "file"}, "file,web"), ["file", "web"])

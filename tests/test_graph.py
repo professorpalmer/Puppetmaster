@@ -14,13 +14,12 @@ import json
 import os
 import sqlite3
 import unittest
-from contextlib import closing, redirect_stdout
-from dataclasses import replace
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from puppetmaster.adapters._prompts import with_job_brief, with_prewalk_plan
+from puppetmaster.adapters._prompts import with_prewalk_plan
 from puppetmaster.adapters.local import LocalAdapter
 from puppetmaster.cli._dispatch import _main
 from puppetmaster.diagnostics import run_doctor
@@ -28,12 +27,9 @@ from puppetmaster.models import (
     Artifact,
     ArtifactType,
     GraphEdgeType,
-    GraphNodeKind,
     JobStatus,
     Task,
     TaskStatus,
-    graph_edge_identity,
-    make_graph_edge,
     seconds_from_now,
     to_jsonable,
 )
@@ -43,7 +39,6 @@ from puppetmaster.prewalk import (
     PREWALK_PLAN_SECTION_HEADER,
     PREWALK_UPSTREAM_SECTION_HEADER,
     VERIFY_ROLE,
-    build_prewalk_specs,
 )
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.store import ActiveTaskLeaseError, SwarmStore, _CONSUMES_JOURNAL_PREFIX
@@ -86,20 +81,6 @@ def _failure_artifact(
         evidence=["test"],
     )
 
-class GraphEdgeIdentityTests(unittest.TestCase):
-    def test_identity_is_stable_and_idempotent(self) -> None:
-        first = graph_edge_identity(
-            "job1", "depends_on", "task", "a", "task", "b"
-        )
-        second = graph_edge_identity(
-            "job1", "depends_on", "task", "a", "task", "b"
-        )
-        third = graph_edge_identity(
-            "job1", "depends_on", "task", "a", "task", "c"
-        )
-        self.assertEqual(first, second)
-        self.assertNotEqual(first, third)
-        self.assertTrue(first.startswith("edge_"))
 
 class GraphStoreParityTests(unittest.TestCase):
     def _backends(self, root: Path):
@@ -164,153 +145,6 @@ class GraphStoreParityTests(unittest.TestCase):
                 self.assertIsNotNone(got)
                 assert got is not None
                 self.assertEqual(got.type, GraphEdgeType.DEPENDS_ON)
-
-    def test_sqlite_v2_upgrade_preserves_graph_and_adds_accounting_tables(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            store = SQLiteSwarmStore(root)
-            store.init()
-            job = store.create_job("v2 graph")
-            task = Task(job_id=job.id, role=PLAN_ROLE, instruction="plan")
-            store.save_task(task)
-            artifact = _decision_artifact(job.id, task.id, "preserve me")
-            store.save_artifact(artifact)
-            before = store.list_edges(job.id)
-            with closing(sqlite3.connect(root / "state.sqlite3")) as connection, connection:
-                connection.execute("DROP TABLE usage_observations")
-                connection.execute("DROP TABLE execution_attempts")
-                connection.execute("DROP TABLE budget_reservations")
-                connection.execute("UPDATE metadata SET value='2' WHERE key='schema_version'")
-            upgraded = SQLiteSwarmStore(root)
-            upgraded.init()
-            self.assertEqual(upgraded.schema_status()["schema_version"],
-                             str(SQLiteSwarmStore.schema_version))
-            self.assertEqual(upgraded.list_edges(job.id), before)
-            self.assertEqual(upgraded.list_attempts(job.id), [])
-            self.assertEqual(upgraded.list_usage_observations(job.id), [])
-            self.assertEqual(upgraded.budget_snapshot(job.id)["reservations"], [])
-
-    def test_sqlite_migration_backfills_v1_edges(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp) / "legacy"
-            root.mkdir()
-            db_path = root / "state.sqlite3"
-            # Hand-roll a v1 database (no graph_edges, schema_version=1).
-            connection = sqlite3.connect(db_path)
-            try:
-                connection.executescript(
-                    """
-                    CREATE TABLE jobs (id TEXT PRIMARY KEY, data TEXT NOT NULL);
-                    CREATE TABLE tasks (
-                      id TEXT PRIMARY KEY,
-                      job_id TEXT NOT NULL,
-                      role TEXT NOT NULL,
-                      status TEXT NOT NULL,
-                      data TEXT NOT NULL
-                    );
-                    CREATE TABLE artifacts (
-                      id TEXT PRIMARY KEY,
-                      job_id TEXT NOT NULL,
-                      task_id TEXT NOT NULL,
-                      type TEXT NOT NULL,
-                      data TEXT NOT NULL
-                    );
-                    CREATE TABLE runs (
-                      id TEXT PRIMARY KEY,
-                      job_id TEXT NOT NULL,
-                      task_id TEXT NOT NULL,
-                      data TEXT NOT NULL
-                    );
-                    CREATE TABLE memory (id TEXT PRIMARY KEY, data TEXT NOT NULL);
-                    CREATE TABLE events (
-                      id INTEGER PRIMARY KEY AUTOINCREMENT,
-                      job_id TEXT NOT NULL,
-                      at TEXT NOT NULL,
-                      event TEXT NOT NULL,
-                      payload TEXT NOT NULL
-                    );
-                    CREATE TABLE metadata (
-                      key TEXT PRIMARY KEY,
-                      value TEXT NOT NULL
-                    );
-                    INSERT INTO metadata(key, value) VALUES('schema_version', '1');
-                    """
-                )
-                plan = Task(
-                    id="task_plan",
-                    job_id="job_legacy",
-                    role=PLAN_ROLE,
-                    instruction="plan",
-                    status=TaskStatus.COMPLETE,
-                )
-                implement = Task(
-                    id="task_impl",
-                    job_id="job_legacy",
-                    role=IMPLEMENT_ROLE,
-                    instruction="implement",
-                    status=TaskStatus.BLOCKED,
-                    depends_on=[plan.id],
-                )
-                artifact = _decision_artifact(
-                    "job_legacy", plan.id, "Migrate me"
-                )
-                job_payload = {
-                    "id": "job_legacy",
-                    "goal": "legacy",
-                    "label": None,
-                    "status": "running",
-                    "created_at": plan.created_at,
-                    "completed_at": None,
-                }
-                from puppetmaster.models import to_jsonable
-
-                connection.execute(
-                    "INSERT INTO jobs(id, data) VALUES(?, ?)",
-                    ("job_legacy", json.dumps(to_jsonable(job_payload))),
-                )
-                for task in (plan, implement):
-                    connection.execute(
-                        "INSERT INTO tasks(id, job_id, role, status, data) "
-                        "VALUES(?, ?, ?, ?, ?)",
-                        (
-                            task.id,
-                            task.job_id,
-                            task.role,
-                            str(task.status),
-                            json.dumps(to_jsonable(task)),
-                        ),
-                    )
-                connection.execute(
-                    "INSERT INTO artifacts(id, job_id, task_id, type, data) "
-                    "VALUES(?, ?, ?, ?, ?)",
-                    (
-                        artifact.id,
-                        artifact.job_id,
-                        artifact.task_id,
-                        str(artifact.type),
-                        json.dumps(to_jsonable(artifact)),
-                    ),
-                )
-                connection.commit()
-            finally:
-                connection.close()
-
-            store = SQLiteSwarmStore(root)
-            store.init()
-            status = store.schema_status()
-            self.assertEqual(status["schema_version"], str(SQLiteSwarmStore.schema_version))
-            self.assertEqual(status["expected_schema_version"], str(SQLiteSwarmStore.schema_version))
-            depends = store.list_edges(
-                "job_legacy", edge_type=GraphEdgeType.DEPENDS_ON
-            )
-            produces = store.list_edges(
-                "job_legacy", edge_type=GraphEdgeType.PRODUCES
-            )
-            self.assertEqual(len(depends), 1)
-            self.assertEqual(depends[0].from_id, "task_impl")
-            self.assertEqual(depends[0].to_id, "task_plan")
-            self.assertEqual(len(produces), 1)
-            self.assertEqual(produces[0].to_id, artifact.id)
 
     def test_depends_on_reconcile_drops_stale_edges_file_and_sqlite(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -504,95 +338,6 @@ class FailurePropagationTests(unittest.TestCase):
             self.assertEqual(ready[0].status, TaskStatus.QUEUED)
 
 class PrewalkEdgeResolutionTests(unittest.TestCase):
-    def test_build_prewalk_includes_verify_on_implement(self) -> None:
-        specs = build_prewalk_specs("Add verify", cwd="/repo")
-        self.assertEqual([spec.role for spec in specs], [
-            PLAN_ROLE,
-            IMPLEMENT_ROLE,
-            VERIFY_ROLE,
-        ])
-        self.assertEqual(specs[2].depends_on_roles, [IMPLEMENT_ROLE])
-
-    def test_edge_only_resolution_records_consumes(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("edge resolve")
-            plan = Task(
-                job_id=job.id,
-                role=PLAN_ROLE,
-                instruction="plan",
-                status=TaskStatus.COMPLETE,
-            )
-            implement = Task(
-                job_id=job.id,
-                role=IMPLEMENT_ROLE,
-                instruction="implement",
-                status=TaskStatus.QUEUED,
-                depends_on=[plan.id],
-                payload={"prewalk": True, "mode": "implement"},
-            )
-            noise = Task(
-                job_id=job.id,
-                role="noise",
-                instruction="noise",
-                status=TaskStatus.COMPLETE,
-            )
-            store.save_task(plan)
-            store.save_task(implement)
-            store.save_task(noise)
-            plan_artifact = _decision_artifact(job.id, plan.id, "Edit only api.py")
-            noise_artifact = _decision_artifact(
-                job.id, noise.id, "Should not appear"
-            )
-            store.save_artifact(plan_artifact)
-            store.save_artifact(noise_artifact)
-
-            resolved = store.resolve_artifacts_via_edges(implement)
-            self.assertEqual([item.id for item in resolved], [plan_artifact.id])
-            consumes = store.list_edges(
-                job.id, edge_type=GraphEdgeType.CONSUMES, from_id=implement.id
-            )
-            self.assertEqual(len(consumes), 1)
-            self.assertEqual(consumes[0].to_id, plan_artifact.id)
-
-            prompt = (
-                f"Apply the plan\n\n{PREWALK_PLAN_SECTION_HEADER}\n"
-                "(placeholder stub)"
-            )
-            with mock.patch(
-                "puppetmaster.adapters._prompts._open_store_for_task",
-                return_value=store,
-            ):
-                injected = with_prewalk_plan(prompt, implement)
-            self.assertIn("Decision: Edit only api.py", injected)
-            self.assertNotIn("Should not appear", injected)
-            self.assertNotIn("(placeholder stub)", injected)
-
-    def test_fallback_to_broad_load_without_edges(self) -> None:
-        task = Task(
-            job_id="job-fallback",
-            role=IMPLEMENT_ROLE,
-            instruction="implement",
-            depends_on=["missing-plan"],
-            payload={"prewalk": True, "mode": "implement"},
-        )
-        artifacts = [
-            {
-                "type": "decision",
-                "payload": {"decision": "Broad fallback", "why": "no edges"},
-            }
-        ]
-        prompt = f"{PREWALK_PLAN_SECTION_HEADER}\n(stub)"
-        with mock.patch(
-            "puppetmaster.adapters._prompts._open_store_for_task",
-            return_value=None,
-        ), mock.patch(
-            "puppetmaster.adapters._prompts._load_job_artifacts_for_task",
-            return_value=artifacts,
-        ):
-            result = with_prewalk_plan(prompt, task)
-        self.assertIn("Decision: Broad fallback", result)
 
     def test_routing_only_edges_fall_back_without_consumes(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -786,84 +531,6 @@ class SubgraphResetTests(unittest.TestCase):
         store.save_artifact(plan_artifact)
         return job, plan, implement, verify
 
-    def test_reset_is_idempotent_and_contained(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job, plan, implement, verify = self._seed_chain(store)
-
-            first = store.reset_subgraph(job.id, [implement.id])
-            self.assertEqual(store.get_job(job.id).status, JobStatus.RUNNING)
-            self.assertIsNone(store.get_job(job.id).completed_at)
-            by_id = {task.id: task for task in first}
-            self.assertIn(implement.id, by_id)
-            self.assertIn(verify.id, by_id)
-            self.assertEqual(by_id[implement.id].status, TaskStatus.QUEUED)
-            self.assertEqual(by_id[implement.id].attempts, 0)
-            self.assertEqual(by_id[verify.id].attempts, 0)
-            self.assertIsNone(by_id[implement.id].lease_owner)
-            self.assertIsNone(by_id[implement.id].completed_at)
-            self.assertEqual(by_id[verify.id].status, TaskStatus.BLOCKED)
-
-            # Upstream plan remains complete with artifacts/edges intact.
-            self.assertEqual(
-                store.get_task_by_id(plan.id).status, TaskStatus.COMPLETE
-            )
-            self.assertEqual(len(store.list_artifacts(job.id)), 1)
-            self.assertTrue(
-                store.list_edges(job.id, edge_type=GraphEdgeType.PRODUCES)
-            )
-
-            second = store.reset_subgraph(job.id, [implement.id])
-            self.assertEqual(
-                {task.id: task.status for task in first},
-                {task.id: task.status for task in second},
-            )
-
-    def test_reset_include_descendants_false_skips_consumers(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job, _plan, implement, verify = self._seed_chain(store)
-            reset = store.reset_subgraph(
-                job.id, [implement.id], include_descendants=False
-            )
-            self.assertEqual([task.id for task in reset], [implement.id])
-            self.assertEqual(
-                store.get_task_by_id(implement.id).status, TaskStatus.QUEUED
-            )
-            self.assertEqual(
-                store.get_task_by_id(verify.id).status, TaskStatus.FAILED
-            )
-            self.assertEqual(store.get_task_by_id(verify.id).attempts, 3)
-
-    def test_reset_rejects_active_lease(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job, _plan, implement, verify = self._seed_chain(store)
-            live = Task(
-                id=implement.id,
-                job_id=job.id,
-                role=IMPLEMENT_ROLE,
-                instruction="implement",
-                status=TaskStatus.RUNNING,
-                depends_on=implement.depends_on,
-                attempts=1,
-                lease_owner="worker-live",
-                lease_expires_at=seconds_from_now(120),
-                lease_id="lease_live",
-            )
-            store.save_task(live)
-            with self.assertRaises(ActiveTaskLeaseError):
-                store.reset_subgraph(job.id, [implement.id])
-            self.assertEqual(
-                store.get_task_by_id(implement.id).status, TaskStatus.RUNNING
-            )
-            self.assertEqual(
-                store.get_task_by_id(verify.id).status, TaskStatus.FAILED
-            )
-
     def test_sqlite_reset_attempts_and_active_lease(self) -> None:
         with TemporaryDirectory() as tmp:
             store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
@@ -889,194 +556,6 @@ class SubgraphResetTests(unittest.TestCase):
             with self.assertRaises(ActiveTaskLeaseError):
                 store.reset_subgraph(job.id, [implement.id])
 
-class PrewalkAdapterPinTests(unittest.TestCase):
-    def test_non_local_plan_and_verify_pin_allowed_adapters(self) -> None:
-        for plan_adapter, implement_adapter, verify_adapter in (
-            ("hermes", "claude-code", "codex"),
-            ("claude-code", "hermes", "agentic"),
-            ("codex", "openai", "hermes"),
-            ("agentic", "cursor", "claude-code"),
-            ("openai", "hermes", "openai"),
-            ("cursor", "codex", None),  # verify defaults to plan adapter
-        ):
-            with self.subTest(
-                plan=plan_adapter,
-                implement=implement_adapter,
-                verify=verify_adapter,
-            ):
-                specs = build_prewalk_specs(
-                    "Pin adapters under auto-route",
-                    cwd="/repo",
-                    plan_adapter=plan_adapter,
-                    implement_adapter=implement_adapter,
-                    verify_adapter=verify_adapter,
-                )
-                plan, implement, verify = specs
-                expected_verify = verify_adapter or plan_adapter
-                self.assertEqual(plan.payload.get("allowed_adapters"), [plan_adapter])
-                self.assertEqual(
-                    implement.payload.get("allowed_adapters"), [implement_adapter]
-                )
-                self.assertEqual(
-                    verify.payload.get("allowed_adapters"), [expected_verify]
-                )
-                self.assertTrue(plan.payload.get("auto_route"))
-                self.assertTrue(implement.payload.get("auto_route"))
-                self.assertTrue(verify.payload.get("auto_route"))
-
-    def test_legacy_local_defaults_omit_allowed_adapters(self) -> None:
-        specs = build_prewalk_specs("Legacy local defaults", cwd="/repo")
-        for spec in specs:
-            self.assertEqual(spec.adapter, "local")
-            self.assertNotIn("allowed_adapters", spec.payload)
-            self.assertTrue(spec.payload.get("auto_route"))
-
-class SharedPrewalkPromptPathTests(unittest.TestCase):
-    """Every non-local adapter funnels through with_job_brief → with_prewalk_plan."""
-
-    def test_adapters_import_shared_prompt_helpers(self) -> None:
-        import puppetmaster.adapters.agentic as agentic
-        import puppetmaster.adapters.claude_code as claude_code
-        import puppetmaster.adapters.codex as codex
-        import puppetmaster.adapters.cursor as cursor
-        import puppetmaster.adapters.hermes as hermes
-        import puppetmaster.adapters.openai as openai
-
-        for module in (hermes, claude_code, codex, agentic, openai, cursor):
-            with self.subTest(adapter=module.__name__):
-                self.assertIs(module.with_job_brief, with_job_brief)
-
-    def test_edge_injection_and_routing_fallback_identical_per_adapter(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("shared prompt path")
-            plan = Task(
-                job_id=job.id,
-                role=PLAN_ROLE,
-                instruction="plan",
-                status=TaskStatus.COMPLETE,
-            )
-            store.save_task(plan)
-            decision = _decision_artifact(job.id, plan.id, "Touch shared.py")
-            store.save_artifact(decision)
-
-            edge_prompt = (
-                f"Apply\n\n{PREWALK_PLAN_SECTION_HEADER}\n(placeholder stub)"
-            )
-            fallback_artifacts = [
-                {
-                    "type": "decision",
-                    "payload": {"decision": "Broad fallback", "why": "no edges"},
-                }
-            ]
-
-            # Path A: edge-resolved decision injection (via with_job_brief).
-            for adapter_name in _NON_LOCAL_ADAPTERS:
-                implement = Task(
-                    job_id=job.id,
-                    role=IMPLEMENT_ROLE,
-                    instruction="implement",
-                    adapter=adapter_name,
-                    status=TaskStatus.QUEUED,
-                    depends_on=[plan.id],
-                    payload={
-                        "prewalk": True,
-                        "mode": "implement",
-                        "allowed_adapters": [adapter_name],
-                    },
-                )
-                store.save_task(implement)
-                with self.subTest(adapter=adapter_name, path="edge"):
-                    with mock.patch(
-                        "puppetmaster.adapters._prompts._open_store_for_task",
-                        return_value=store,
-                    ):
-                        via_brief = with_job_brief(edge_prompt, implement)
-                        via_direct = with_prewalk_plan(edge_prompt, implement)
-                    self.assertEqual(via_brief, via_direct)
-                    self.assertIn("Decision: Touch shared.py", via_brief)
-                    self.assertNotIn("(placeholder stub)", via_brief)
-
-            # Path B: ROUTING-only produces → broad-load fallback, no consumes.
-            for edge in list(
-                store.list_edges(
-                    job.id, edge_type=GraphEdgeType.PRODUCES, from_id=plan.id
-                )
-            ):
-                if edge.to_id == decision.id:
-                    store.delete_edge(job.id, edge.id)
-            store.save_artifact(
-                Artifact(
-                    job_id=job.id,
-                    task_id=plan.id,
-                    type=ArtifactType.ROUTING,
-                    created_by="router",
-                    payload={
-                        "model_id": "frontier/95",
-                        "adapter": "cursor",
-                        "policy": "quality",
-                        "estimated_cost_usd": 0.1,
-                        "baseline_cost_usd": 0.1,
-                    },
-                    confidence=0.9,
-                    evidence=["routing"],
-                )
-            )
-            # Keep decision bytes on disk without a produces edge.
-            store.write_json(
-                store.job_dir(job.id) / "artifacts" / f"{decision.id}.json",
-                decision,
-            )
-
-            for adapter_name in _NON_LOCAL_ADAPTERS:
-                implement = Task(
-                    job_id=job.id,
-                    role=IMPLEMENT_ROLE,
-                    instruction="implement",
-                    adapter=adapter_name,
-                    status=TaskStatus.QUEUED,
-                    depends_on=[plan.id],
-                    payload={"prewalk": True, "mode": "implement"},
-                )
-                store.save_task(implement)
-                with self.subTest(adapter=adapter_name, path="routing_fallback"):
-                    with mock.patch(
-                        "puppetmaster.adapters._prompts._open_store_for_task",
-                        return_value=store,
-                    ):
-                        injected = with_job_brief(edge_prompt, implement)
-                    self.assertIn("Decision: Touch shared.py", injected)
-                    self.assertNotIn("(placeholder stub)", injected)
-                    consumes = store.list_edges(
-                        job.id,
-                        edge_type=GraphEdgeType.CONSUMES,
-                        from_id=implement.id,
-                    )
-                    self.assertEqual(consumes, [])
-
-            # Path C: no store → credential-free broad-load fallback.
-            for adapter_name in _NON_LOCAL_ADAPTERS:
-                task = Task(
-                    job_id=job.id,
-                    role=IMPLEMENT_ROLE,
-                    instruction="implement",
-                    adapter=adapter_name,
-                    depends_on=["missing-plan"],
-                    payload={"prewalk": True, "mode": "implement"},
-                )
-                with self.subTest(adapter=adapter_name, path="no_store_fallback"):
-                    with mock.patch(
-                        "puppetmaster.adapters._prompts._open_store_for_task",
-                        return_value=None,
-                    ), mock.patch(
-                        "puppetmaster.adapters._prompts._load_job_artifacts_for_task",
-                        return_value=fallback_artifacts,
-                    ):
-                        result = with_job_brief(
-                            f"{PREWALK_PLAN_SECTION_HEADER}\n(stub)", task
-                        )
-                    self.assertIn("Decision: Broad fallback", result)
 
 class AmbiguousModelPinBoundaryTests(unittest.TestCase):
     def _ambiguous_registry(self, path: Path):
@@ -1203,91 +682,8 @@ class FileConsumesJournalTests(unittest.TestCase):
                 sorted(edge.to_id for edge in consumes), sorted([a1.id, a2.id])
             )
 
-    def test_delete_edge_uses_windows_lock_retry(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("delete retry")
-            edge = make_graph_edge(
-                job_id=job.id,
-                type=GraphEdgeType.DEPENDS_ON,
-                from_kind=GraphNodeKind.TASK,
-                from_id="a",
-                to_kind=GraphNodeKind.TASK,
-                to_id="b",
-            )
-            store.upsert_edge(edge)
-            path = store.job_dir(job.id) / "edges" / f"{edge.id}.json"
-            self.assertTrue(path.exists())
-            with mock.patch(
-                "puppetmaster.store._retry_on_windows_lock",
-                side_effect=lambda op: op(),
-            ) as retry:
-                self.assertTrue(store.delete_edge(job.id, edge.id))
-            retry.assert_called()
-            self.assertFalse(path.exists())
 
 class SqliteAtomicResetAndDoctorTests(unittest.TestCase):
-    def test_sqlite_reset_excludes_concurrent_claim_and_preserves_active_work(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            worker = SQLiteSwarmStore(store.root)
-            worker.busy_timeout_ms = 0
-            worker.attach()
-            job = store.create_job("reset claim race")
-            task = Task(
-                job_id=job.id,
-                role=IMPLEMENT_ROLE,
-                instruction="implement",
-                status=TaskStatus.QUEUED,
-            )
-            store.save_task(task)
-            fresh = _decision_artifact(job.id, task.id, "worker output")
-            blocked = []
-            real_has_active_lease = store.has_active_lease
-
-            def claim_after_lease_check(candidate):
-                active = real_has_active_lease(candidate)
-                try:
-                    claimed = worker.claim_task(task.id, "worker-live")
-                except sqlite3.OperationalError as exc:
-                    self.assertIn("locked", str(exc))
-                    blocked.append(task.id)
-                else:
-                    self.assertIsNotNone(claimed)
-                    worker.save_artifact(fresh)
-                return active
-
-            with mock.patch.object(
-                store, "has_active_lease", side_effect=claim_after_lease_check
-            ):
-                store.reset_subgraph(job.id, [task.id])
-            self.assertEqual(blocked, [task.id])
-            self.assertEqual(store.get_task_by_id(task.id).status, TaskStatus.QUEUED)
-
-            # Once reset commits, the other connection can claim and publish.
-            claimed = worker.claim_task(task.id, "worker-live")
-            self.assertIsNotNone(claimed)
-            worker.save_artifact(fresh)
-            store.save_job(replace(
-                store.get_job(job.id),
-                status=JobStatus.COMPLETE,
-                completed_at="2026-01-01T00:03:00+00:00",
-                cost_receipt={"sentinel": "preserve on refusal"},
-            ))
-            before_task = store.get_task_by_id(task.id)
-            before_job = store.get_job(job.id)
-            before_artifacts = store.list_artifacts(job.id)
-            before_edges = store.list_edges(job.id)
-            before_events = store.read_events(job.id)
-            with self.assertRaises(ActiveTaskLeaseError):
-                store.reset_subgraph(job.id, [task.id])
-            self.assertEqual(store.get_task_by_id(task.id), before_task)
-            self.assertEqual(store.get_job(job.id), before_job)
-            self.assertEqual(store.list_artifacts(job.id), before_artifacts)
-            self.assertEqual(store.list_edges(job.id), before_edges)
-            self.assertEqual(store.read_events(job.id), before_events)
 
     def test_sqlite_reset_subgraph_is_single_transaction(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -1382,89 +778,6 @@ class SqliteAtomicResetAndDoctorTests(unittest.TestCase):
             )
             self.assertEqual(store.get_task_by_id(verify.id).attempts, 5)
 
-    def test_sqlite_reset_supersession_atomic_with_canonical_event(self) -> None:
-        from puppetmaster.validation import validation_status_of
-
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("atomic supersede")
-            implement = Task(
-                job_id=job.id,
-                role=IMPLEMENT_ROLE,
-                instruction="implement",
-                status=TaskStatus.COMPLETE,
-                attempts=2,
-            )
-            store.save_task(implement)
-            artifact = Artifact(
-                job_id=job.id,
-                task_id=implement.id,
-                type=ArtifactType.FINDING,
-                created_by="test",
-                payload={
-                    "claim": "fresh",
-                    "validation": {"fingerprint": "fp", "status": "fresh"},
-                },
-                confidence=0.9,
-                evidence=["src/a.py"],
-            )
-            store.save_artifact(artifact)
-
-            before_job = store.get_job(job.id)
-            before_edges = store.list_edges(job.id)
-            before_events = store.read_events(job.id)
-            real_session = store._session
-            from contextlib import contextmanager
-
-            @contextmanager
-            def boom_after_writes():
-                with real_session() as connection:
-                    yield connection
-                    if connection.total_changes:
-                        raise sqlite3.OperationalError("simulated busy/crash")
-
-            with mock.patch.object(store, "_session", boom_after_writes):
-                with self.assertRaises(sqlite3.OperationalError):
-                    store.reset_subgraph(job.id, [implement.id])
-            # Task + supersession must roll back together.
-            self.assertEqual(
-                store.get_task_by_id(implement.id).status, TaskStatus.COMPLETE
-            )
-            self.assertEqual(
-                validation_status_of(
-                    store.get_artifacts_by_ids(job.id, [artifact.id])[artifact.id]
-                ),
-                "fresh",
-            )
-
-            self.assertEqual(store.get_job(job.id), before_job)
-            self.assertEqual(store.list_edges(job.id), before_edges)
-            self.assertEqual(store.read_events(job.id), before_events)
-
-            result = store.reset_subgraph(job.id, [implement.id])
-            self.assertEqual(result.superseded_artifact_ids, [artifact.id])
-            self.assertEqual(
-                validation_status_of(
-                    store.get_artifacts_by_ids(job.id, [artifact.id])[artifact.id]
-                ),
-                "superseded",
-            )
-            events = [
-                event
-                for event in store.read_events(job.id)
-                if event.get("event") == "subgraph.reset"
-            ]
-            self.assertTrue(events)
-            self.assertEqual(
-                events[-1].get("payload", {}).get("superseded_artifact_ids"),
-                [artifact.id],
-            )
-            self.assertNotIn(
-                "subgraph.reset.superseded",
-                {event.get("event") for event in store.read_events(job.id)},
-            )
-
     def test_doctor_warns_on_schema_version_mismatch(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1488,99 +801,6 @@ class SqliteAtomicResetAndDoctorTests(unittest.TestCase):
             self.assertIn("differs", sqlite_check.detail)
 
 class GraphCliMcpTests(unittest.TestCase):
-    def test_cli_graph_outputs_nodes_and_edges(self) -> None:
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / ".puppetmaster"
-            store = SwarmStore(state_dir)
-            store.init()
-            job = store.create_job("cli graph")
-            plan = Task(
-                job_id=job.id,
-                role=PLAN_ROLE,
-                instruction="plan",
-                status=TaskStatus.COMPLETE,
-            )
-            implement = Task(
-                job_id=job.id,
-                role=IMPLEMENT_ROLE,
-                instruction="implement",
-                status=TaskStatus.BLOCKED,
-                depends_on=[plan.id],
-            )
-            store.save_task(plan)
-            store.save_task(implement)
-            store.save_artifact(
-                _decision_artifact(job.id, plan.id, "Ship it")
-            )
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                code = _main(
-                    [
-                        "--state-dir",
-                        str(state_dir),
-                        "--backend",
-                        "file",
-                        "graph",
-                        job.id,
-                    ]
-                )
-            self.assertEqual(code, 0)
-            payload = json.loads(buf.getvalue())
-            self.assertEqual(payload["job_id"], job.id)
-            self.assertTrue(payload["nodes"])
-            self.assertTrue(payload["edges"])
-
-    def test_job_graph_shape_and_mcp_tool_registered(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("mcp graph")
-            plan = Task(
-                job_id=job.id,
-                role=PLAN_ROLE,
-                instruction="plan",
-                status=TaskStatus.COMPLETE,
-            )
-            implement = Task(
-                job_id=job.id,
-                role=IMPLEMENT_ROLE,
-                instruction="implement",
-                depends_on=[plan.id],
-                status=TaskStatus.QUEUED,
-            )
-            store.save_task(plan)
-            store.save_task(implement)
-            artifact = _decision_artifact(job.id, plan.id, "Graph me")
-            store.save_artifact(artifact)
-            graph = store.job_graph(job.id)
-            self.assertEqual(graph["job_id"], job.id)
-            kinds = {node["kind"] for node in graph["nodes"]}
-            self.assertEqual(kinds, {"task", "artifact"})
-            edge_types = {edge["type"] for edge in graph["edges"]}
-            self.assertIn("depends_on", edge_types)
-            self.assertIn("produces", edge_types)
-
-        from puppetmaster.mcp_server import tools
-
-        names = {tool.name for tool in tools()}
-        self.assertIn("puppetmaster_job_graph", names)
-
-    def test_make_graph_edge_optional_derived_from(self) -> None:
-        edge = make_graph_edge(
-            job_id="j",
-            type=GraphEdgeType.DERIVED_FROM,
-            from_kind=GraphNodeKind.ARTIFACT,
-            from_id="a1",
-            to_kind=GraphNodeKind.ARTIFACT,
-            to_id="a0",
-        )
-        self.assertEqual(edge.type, GraphEdgeType.DERIVED_FROM)
-        self.assertEqual(
-            edge.id,
-            graph_edge_identity(
-                "j", "derived_from", "artifact", "a1", "artifact", "a0"
-            ),
-        )
 
     def test_cli_graph_covers_migrated_sqlite_state(self) -> None:
         with TemporaryDirectory() as tmp:

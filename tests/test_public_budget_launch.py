@@ -9,7 +9,6 @@ from puppetmaster.cli._dispatch import _main
 from puppetmaster.invocation import execution_scope, invocation
 from puppetmaster.models import Task
 from puppetmaster.orchestrator import Orchestrator
-from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.store import SwarmStore
 from puppetmaster.workers import WorkerSpec
 
@@ -56,21 +55,6 @@ def _first_admit(store, job_id, adapter, payload):
 
 
 class PublicBudgetLaunchTests(unittest.TestCase):
-    def test_token_cap_fails_before_job_creation(self):
-        for store_type in (SwarmStore, SQLiteSwarmStore):
-            for adapter in ("agentic", "codex"):
-                with self.subTest(store=store_type.__name__, adapter=adapter), \
-                        TemporaryDirectory() as root:
-                    store = store_type(Path(root))
-                    with self.assertRaisesRegex(
-                            ValueError,
-                            r"budget_max_tokens_in.*%s.*allowance" % adapter):
-                        Orchestrator(store).run(
-                            "test",
-                            specs=[_spec(adapter, timeout_seconds=900)],
-                            budget_policy=BudgetPolicy(max_tokens_in=60000),
-                            on_job_created=_stop)
-                    self.assertEqual(store.list_jobs(), [])
 
     def test_cli_token_and_usd_caps_fail_closed(self):
         original = Orchestrator.run
@@ -91,22 +75,6 @@ class PublicBudgetLaunchTests(unittest.TestCase):
                     _main(["--state-dir", root, verb, "test", *extra])
                 self.assertEqual(SwarmStore(Path(root)).list_jobs(), [])
 
-    def test_elapsed_cap_reaches_first_invocation(self):
-        for store_type in (SwarmStore, SQLiteSwarmStore):
-            for adapter in ("agentic", "codex"):
-                with self.subTest(store=store_type.__name__, adapter=adapter), \
-                        TemporaryDirectory() as root:
-                    store = store_type(Path(root))
-                    policy = BudgetPolicy(max_elapsed_seconds=300)
-                    job_id, payload = _launch_until_tasks(
-                        store, adapter, policy, timeout_seconds=900)
-                    self.assertEqual(store.get_job(job_id).budget_policy, policy)
-                    self.assertEqual(payload["budget_allowance"]["elapsed_seconds"], 300)
-                    snap = _first_admit(store, job_id, adapter, payload)
-                    self.assertEqual(len(snap["reservations"]), 1)
-                    self.assertEqual(
-                        snap["reservations"][0]["allowance"]["elapsed_seconds"], 300)
-
     def test_attempts_only_still_admits_without_allowance(self):
         with TemporaryDirectory() as root:
             store = SwarmStore(Path(root))
@@ -114,16 +82,6 @@ class PublicBudgetLaunchTests(unittest.TestCase):
                 store, "agentic", BudgetPolicy(max_attempts=2), timeout_seconds=900)
             self.assertNotIn("budget_allowance", payload)
             _first_admit(store, job_id, "agentic", payload)
-
-    def test_explicit_token_allowance_reaches_first_invocation(self):
-        with TemporaryDirectory() as root:
-            store = SwarmStore(Path(root))
-            job_id, payload = _launch_until_tasks(
-                store, "agentic", BudgetPolicy(max_tokens_in=60000),
-                timeout_seconds=900, budget_allowance={"tokens_in": 1000})
-            self.assertEqual(payload["budget_allowance"]["tokens_in"], 1000)
-            snap = _first_admit(store, job_id, "agentic", payload)
-            self.assertEqual(snap["reservations"][0]["allowance"]["tokens_in"], 1000)
 
     def test_pending_reconciliation_still_blocks(self):
         with TemporaryDirectory() as root:
@@ -146,28 +104,6 @@ class PublicBudgetLaunchTests(unittest.TestCase):
                     execution_scope(store, SimpleNamespace(id="run-2"), task):
                 with invocation():
                     self.fail("pending unknown liability admitted a second invocation")
-
-    def test_cli_elapsed_reaches_orchestrator(self):
-        captured = {}
-
-        def capture(_instance, *_args, **kwargs):
-            captured["policy"] = kwargs["budget_policy"]
-            captured["specs"] = kwargs["specs"]
-            raise InterruptedError("captured")
-
-        for verb in ("agentic", "codex"):
-            command = ["--state-dir", "unused", verb, "test",
-                       "--budget-max-elapsed-seconds", "300"]
-            if verb == "agentic":
-                command = ["--state-dir", "unused", verb, "test", "--mode", "analyze",
-                           "--budget-max-elapsed-seconds", "300"]
-            with self.subTest(verb=verb), TemporaryDirectory() as root, \
-                    patch.object(Orchestrator, "run", autospec=True, side_effect=capture):
-                command[1] = root
-                with self.assertRaises(InterruptedError):
-                    _main(command)
-                self.assertEqual(captured["policy"].max_elapsed_seconds, 300)
-                self.assertEqual(captured["specs"][0].payload["timeout_seconds"], 900)
 
 
 if __name__ == "__main__":

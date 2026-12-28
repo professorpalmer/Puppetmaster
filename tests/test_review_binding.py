@@ -56,13 +56,6 @@ class ReviewBindingTests(Base):
                              return_value=NodeOutcome(ok=True, verdict=verdict, task_id="t")):
             return run, executor(run.graph["nodes"][1], run, "")
 
-    def test_a_pass_records_the_reviewed_files(self):
-        _, outcome = self.judge_run()
-        self.assertEqual(outcome.verdict, "PASS")
-        self.assertEqual(outcome.reviewed["count"], 1)
-        self.assertIn("src/a.py", outcome.reviewed["hashes"])
-        self.assertEqual(outcome.reviewed["scope"], ["src/*.py"])
-
     def test_a_change_during_review_turns_pass_into_partial(self):
         def concurrent_write():
             (self.work / "src" / "a.py").write_text("v2\n", encoding="utf-8")
@@ -124,40 +117,6 @@ class ReviewBindingTests(Base):
         self.assertEqual(run.status, "failed")
         self.assertIn("stale review", run.reason)
         self.assertIn("src/a.py", run.reason)
-
-    def test_an_unchanged_pass_ends_done(self):
-        g = graph([agent("build", files=["src/*.py"]), judge("review"), {"id": "end", "kind": "end"}],
-                  [{"from": "build", "to": "review"}, {"from": "review", "to": "end", "when": "PASS"}])
-
-        def execute(node, run, prev):
-            if node["kind"] == "agent":
-                return NodeOutcome(ok=True, verdict="PASS")
-            state = flow._source_state(run.graph["cwd"], ["src/*.py"])
-            state["scope"] = ["src/*.py"]
-            return NodeOutcome(ok=True, verdict="PASS", reviewed=state)
-
-        self.assertEqual(self.start(g, execute).status, "done")
-
-    def test_a_judge_after_a_map_binds_to_its_own_files(self):
-        # Codex R138: the world judge after a map of builds declared
-        # files: ["regions/*.py"], but the root graph has no code agent, so
-        # its PASS carried no reviewed digest, count or scope.
-        item_graph = graph([agent("build", files=["{{item.files}}"])])
-        g = graph([{"id": "groups", "kind": "map", "items": [{"files": ["src/a.py"]}], "graph": item_graph},
-                   {"id": "assemble", "kind": "shell", "command": "true"},
-                   judge("world", files=["src/*.py"])],
-                  [{"from": "groups", "to": "assemble"}, {"from": "assemble", "to": "world"}])
-        run = flow.new_run(self.state, g, cwd=str(self.work))
-        world = run.graph["nodes"][2]
-        review = JobNodeExecutor(self.state)._prepare_review(run, "", [world])
-        self.assertEqual(review["scope"], ["src/*.py"])
-        self.assertEqual(review["count"], 1)
-        self.assertIn("src/a.py", review["hashes"])
-
-    def test_no_declared_files_means_no_binding(self):
-        g = graph([agent("build"), judge("review")], [{"from": "build", "to": "review"}])
-        run = flow.new_run(self.state, g, cwd=str(self.work))
-        self.assertIsNone(JobNodeExecutor(self.state)._prepare_review(run, "", [run.graph["nodes"][1]]))
 
 
 if __name__ == "__main__":

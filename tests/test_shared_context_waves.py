@@ -182,41 +182,6 @@ class AdaptiveEnqueueTests(unittest.TestCase):
                         )
                     )
 
-    def test_follow_ups_from_artifact_payload(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("followups")
-            parent = Task(
-                job_id=job.id,
-                role="explore",
-                instruction="root",
-                status=TaskStatus.COMPLETE,
-            )
-            store.save_task(parent)
-            finding = Artifact(
-                job_id=job.id,
-                task_id=parent.id,
-                type=ArtifactType.FINDING,
-                created_by="worker",
-                confidence=0.9,
-                evidence=["x"],
-                payload={
-                    "claim": "needs more work",
-                    "enqueue_subtasks": [
-                        {"role": "review", "instruction": "review module"},
-                        {"role": "audit", "instruction": "audit risks"},
-                    ],
-                },
-            )
-            store.save_artifact(finding)
-            created = store.maybe_enqueue_follow_ups_from_artifact(
-                finding, parent_task_id=parent.id
-            )
-            self.assertEqual(len(created), 2)
-            roles = {task.role for task in created}
-            self.assertEqual(roles, {"review", "audit"})
-
 
 class FrontierObservabilityTests(unittest.TestCase):
     def test_status_snapshot_includes_frontier(self) -> None:

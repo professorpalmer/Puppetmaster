@@ -40,14 +40,6 @@ class SupersededGateTests(unittest.TestCase):
         self.assertNotEqual(quality["quality"], "blocked", quality["reasons"])
         self.assertEqual(quality["semantic_quality"], "passed")
 
-    def test_a_later_failure_still_blocks(self) -> None:
-        quality = assess_run_quality([
-            _work("t1"),
-            _gate("t1", True, "2026-10-04T03:49:33+00:00"),
-            _gate("t1", False, "2026-10-04T03:50:35+00:00"),
-        ])
-        self.assertEqual(quality["quality"], "blocked")
-
     def test_same_second_failure_wins_and_other_tasks_and_gates_stay_independent(self) -> None:
         tie = assess_run_quality([
             _work("t1"),

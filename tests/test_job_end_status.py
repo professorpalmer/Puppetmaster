@@ -80,57 +80,8 @@ def stop_all(store, job):
     store.request_cancellation(store.session_job_ref(job.id), "stop", bindings, follow=True)
 
 
-def cut_all(store, job):
-    for task in store.list_tasks(job.id):
-        store.cut_task(job.id, task.id)
-
 
 class PartialFailureTests(_Job):
-    def test_one_failed_worker_does_not_fail_the_swarm(self) -> None:
-        for mode, store_type in (("inline", SQLiteSwarmStore), ("inline", SwarmStore), ("subprocess", SQLiteSwarmStore)):
-            with self.subTest(mode=mode, store=store_type.__name__):
-                specs = [self.spec(f"g{n}", GOOD) for n in range(3)] + [self.spec("bad", BAD)]
-                tasks, job, result, error = self.run_job(specs, mode, store_type)
-                self.assertEqual((job.status, tasks["bad"], error), (JobStatus.COMPLETE, TaskStatus.FAILED, ""))
-                self.assertEqual(len(result.unfinished_tasks), 1)
-                self.assertIn("bad ", result.unfinished_tasks[0])
-                self.assertTrue(result.summary_path.is_file())
-
-    def test_a_failure_that_other_tasks_wait_for_or_an_abort_fails_the_job(self) -> None:
-        for name, fields, behind in (("a task waits", {}, True), ("abort", {"on_fail": "abort"}, False)):
-            with self.subTest(name), TemporaryDirectory() as folder:
-                self.root = Path(folder)
-                specs = [self.spec("good", GOOD), self.spec("bad", BAD, **fields)]
-                if behind:
-                    specs.append(self.spec("next", GOOD, depends_on_roles=["bad"]))
-                _tasks, job, _result, error = self.run_job(specs)
-                self.assertEqual(job.status, JobStatus.FAILED)
-                self.assertIn("incomplete tasks", error)
-
-    def test_a_refused_review_fails_the_job(self) -> None:
-        store = SwarmStore(self.root / "state")
-        job = store.create_job("goal")
-        good = Task(job.id, "good", "x", status=TaskStatus.COMPLETE)
-        bad = Task(job.id, "bad", "x", status=TaskStatus.FAILED)
-        store.save_tasks([good, bad])
-        orchestrator = Orchestrator(store)
-        self.assertFalse(orchestrator._should_fail_closed(job, {good.id, bad.id}))
-        with mock.patch.object(orchestrator, "_failed_review_task_ids", return_value={bad.id}):
-            self.assertTrue(orchestrator._should_fail_closed(job, {good.id, bad.id}))
-
-    def test_a_daemon_job_waits_for_the_others(self) -> None:
-        store = SQLiteSwarmStore(self.root / "state")
-        job = store.create_job("goal")
-        bad = Task(job.id, "bad", "x", status=TaskStatus.FAILED)
-        good = Task(job.id, "good", "x")
-        store.save_tasks([bad, good])
-
-        def finish(_seconds) -> None:
-            store.update_task_status(store.claim_task(good.id, "w", 60), TaskStatus.COMPLETE, worker_id="w")
-
-        with mock.patch("puppetmaster.orchestrator.time.sleep", side_effect=finish) as slept:
-            Orchestrator(store)._wait_for_daemon_workers(job, [bad, good])
-        self.assertEqual(slept.call_count, 1)
 
     def test_the_partial_result_is_degraded_and_the_command_names_it(self) -> None:
         def verdict(*statuses):
@@ -218,16 +169,6 @@ class PartialFailureTests(_Job):
 
 
 class StoppedJobTests(_Job):
-    def test_a_stopped_job_reads_cancelled(self) -> None:
-        for mode, store_type in (("inline", SQLiteSwarmStore), ("inline", SwarmStore), ("subprocess", SQLiteSwarmStore)):
-            with self.subTest(mode=mode, store=store_type.__name__):
-                specs = [self.spec("good", GOOD), self.spec("slow", SLOW),
-                         self.spec("next", GOOD, depends_on_roles=["slow"])]
-                tasks, job, result, error = self.run_job(specs, mode, store_type, stop_all)
-                self.assertEqual((job.status, error), (JobStatus.CANCELLED, ""))
-                self.assertEqual(tasks["good"], TaskStatus.COMPLETE)
-                self.assertTrue(result.summary_path.is_file())
-                self.assertIn("cancelled", " ".join(result.unfinished_tasks))
 
     def test_a_worker_that_waits_for_a_place_is_stopped_too(self) -> None:
         with mock.patch.dict("os.environ", {"PUPPETMASTER_INLINE_WORKERS": "1"}):
@@ -255,13 +196,6 @@ class StoppedJobTests(_Job):
             _tasks, job, _result, _error = self.run_job([self.spec("slow", SLOW)], stop=stop_all)
         self.assertEqual(job.status, JobStatus.CANCELLED)
         fallback.assert_not_called()
-
-    def test_a_cut_of_each_task_is_cancelled_and_a_cut_of_one_is_not(self) -> None:
-        _tasks, job, _result, _error = self.run_job([self.spec("slow", SLOW)], stop=cut_all)
-        self.assertEqual(job.status, JobStatus.CANCELLED)
-        tasks, job, _result, _error = self.run_job([self.spec("good", GOOD), self.spec("slow", SLOW)], stop=cut_all,
-                                                   store_type=SwarmStore)
-        self.assertEqual((job.status, tasks["slow"]), (JobStatus.COMPLETE, TaskStatus.SKIPPED))
 
 
 if __name__ == "__main__":

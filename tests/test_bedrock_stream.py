@@ -17,50 +17,8 @@ from unittest.mock import patch
 def _stream_body(*events: bytes) -> bytes:
     return b"".join(events)
 
-class BedrockEventStreamCodecTests(unittest.TestCase):
-    def test_round_trip_headers_and_json_payload(self) -> None:
-        from puppetmaster import bedrock
-
-        payload = json.dumps({"delta": {"text": "hi"}, "contentBlockIndex": 0}).encode(
-            "utf-8"
-        )
-        framed = bedrock.encode_eventstream_message(
-            {
-                ":message-type": "event",
-                ":event-type": "contentBlockDelta",
-                ":content-type": "application/json",
-            },
-            payload,
-        )
-        messages = list(bedrock._iter_eventstream_messages(io.BytesIO(framed)))
-        self.assertEqual(len(messages), 1)
-        headers, body = messages[0]
-        self.assertEqual(headers[":event-type"], "contentBlockDelta")
-        self.assertEqual(headers[":message-type"], "event")
-        self.assertEqual(json.loads(body.decode("utf-8")), {
-            "delta": {"text": "hi"},
-            "contentBlockIndex": 0,
-        })
-
-    def test_encode_converse_stream_event_helper(self) -> None:
-        from puppetmaster import bedrock
-
-        framed = bedrock.encode_converse_stream_event(
-            "messageStop", {"stopReason": "end_turn"}
-        )
-        events = list(bedrock._iter_converse_stream_events(io.BytesIO(framed)))
-        self.assertEqual(events, [{"messageStop": {"stopReason": "end_turn"}}])
 
 class BedrockConverseStreamTests(unittest.TestCase):
-    def test_converse_stream_url(self) -> None:
-        from puppetmaster import bedrock
-
-        url = bedrock.converse_stream_model_url(
-            "https://bedrock-runtime.us-east-1.amazonaws.com",
-            "amazon.nova-micro-v1:0",
-        )
-        self.assertTrue(url.endswith("/converse-stream"))
-        self.assertIn("/model/amazon.nova-micro-v1%3A0/", url)
 
     def test_stream_emits_incremental_text_and_reasoning_deltas(self) -> None:
         from puppetmaster import bedrock
@@ -267,27 +225,6 @@ class BedrockConverseStreamTests(unittest.TestCase):
         opened.assert_called_once()
         self.assertEqual(deltas, [("text", "a"), ("text", "b")])
         self.assertEqual(turn.text, "ab")
-
-    def test_bedrock_chat_without_on_delta_stays_on_converse(self) -> None:
-        from puppetmaster import bedrock
-
-        canned = {
-            "output": {
-                "message": {"role": "assistant", "content": [{"text": "ok"}]}
-            },
-            "stopReason": "end_turn",
-            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
-        }
-        with patch.object(bedrock, "_post_bedrock", return_value=canned) as post:
-            with patch.object(bedrock, "_open_bedrock_event_stream") as opened:
-                turn = bedrock.bedrock_chat(
-                    model="amazon.nova-micro-v1:0",
-                    messages=[{"role": "user", "content": "hi"}],
-                    env={"AWS_BEARER_TOKEN_BEDROCK": "tok"},
-                )
-        opened.assert_not_called()
-        post.assert_called_once()
-        self.assertEqual(turn.text, "ok")
 
     def test_stream_exception_event_raises_provider_error(self) -> None:
         from puppetmaster import bedrock

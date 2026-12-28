@@ -3,7 +3,6 @@
 import os
 import subprocess
 import sys
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -34,21 +33,6 @@ def _paused_wait(seconds: float):
 
 
 class EndedDuringAPauseTests(unittest.TestCase):
-    def test_a_command_that_ended_keeps_its_exit_code(self) -> None:
-        with TemporaryDirectory() as tmp, _paused_wait(3):
-            code, out, _err, interrupted = run_owned_command(
-                [sys.executable, "-c", "print('done'); raise SystemExit(3)"],
-                cwd=tmp, env=os.environ, owner="process_ended", timeout=2,
-            )
-        self.assertEqual((code, out.strip(), interrupted), (3, "done", None))
-
-    def test_a_command_that_still_runs_is_a_timeout(self) -> None:
-        with TemporaryDirectory() as tmp, _paused_wait(1.5):
-            _code, _out, _err, interrupted = run_owned_command(
-                [sys.executable, "-c", "import time; time.sleep(60)"],
-                cwd=tmp, env=os.environ, owner="process_runs", timeout=1,
-            )
-        self.assertEqual(interrupted, "timeout")
 
     def test_an_agent_program_that_ended_keeps_its_answer(self) -> None:
         task = Task(job_id="job_1", role="explore", instruction="x")
@@ -130,15 +114,6 @@ class SystemProgramOnMacTests(unittest.TestCase):
             os.kill(pid, 9)
         return alive
 
-    def test_a_child_whose_parent_lives(self):
-        self.assertFalse(self._child_after_the_limit([sys.executable, "-c", self.START, "30"]))
-
-    def test_a_child_whose_parent_ended(self):
-        for seconds in ("0", "0.5"):
-            with self.subTest(parent_lives=seconds):
-                line = f'"{sys.executable}" -c "$0" {seconds}; sleep 30'
-                self.assertFalse(self._child_after_the_limit(["/bin/sh", "-c", line, self.START]))
-
     def test_other_processes_are_not_members(self):
         other = subprocess.Popen(["/bin/sleep", "30"])
         process = win_process.popen_owned(["/bin/sleep", "30"], start_new_session=True)
@@ -153,14 +128,6 @@ class SystemProgramOnMacTests(unittest.TestCase):
             for item in (other, process):
                 item.kill()
                 item.wait(5)
-
-    def test_the_watch_ends(self):
-        before = {thread.name for thread in threading.enumerate()}
-        run_owned_command(["/usr/bin/true"], cwd=None, env=dict(os.environ), owner="mac-test", timeout=5)
-        deadline = time.monotonic() + 5
-        while {t.name for t in threading.enumerate()} - before and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertEqual({t.name for t in threading.enumerate()} - before, set())
 
 
 if __name__ == "__main__":

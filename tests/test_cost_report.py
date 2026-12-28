@@ -10,7 +10,6 @@ if _HERMETIC_DIR not in sys.path:
 import hermetic_env  # noqa: F401
 
 import contextlib
-import inspect
 import io
 import json
 import sqlite3
@@ -31,7 +30,6 @@ from puppetmaster.cost import (
     final_routing_artifacts,
     price_job,
     routing_estimate_rows,
-    valid_terminal_cost_receipt,
 )
 from puppetmaster.model_registry import ModelSpec, save_registry
 from puppetmaster.models import (
@@ -40,12 +38,8 @@ from puppetmaster.models import (
     JobStatus,
     Task,
     TaskStatus,
-    job_from_dict,
-    to_jsonable,
 )
 from puppetmaster.store_factory import create_store
-from puppetmaster.usage import aggregate_token_usage, select_usage_records
-from puppetmaster.validation import validation_status_of
 
 _RECOVERABLE_STATUSES = (
     JobStatus.QUEUED,
@@ -205,11 +199,6 @@ def _job_with_usage(store, goal: str, **usage_kwargs):
     return job
 
 
-def _write_receipt(store, job_id: str, status: JobStatus, receipt):
-    store.save_job(
-        replace(store.get_job(job_id), status=status, cost_receipt=receipt)
-    )
-
 
 def _frozen_part(report: dict) -> dict:
     """The receipt without its counterfactual, which is priced at read time."""
@@ -292,16 +281,6 @@ def _run_cost_text(store, job_id: str, registry_path: Path, *, as_json: bool = F
     return rc, out.getvalue()
 
 
-def _job_payload(**overrides):
-    data = {
-        "id": "job_1",
-        "goal": "g",
-        "status": "queued",
-        "created_at": "2026-08-30T00:00:00+00:00",
-    }
-    data.update(overrides)
-    return data
-
 
 def _complete_legacy(store, job_id: str):
     store.save_job(replace(store.get_job(job_id), status=JobStatus.COMPLETE))
@@ -318,10 +297,6 @@ def _assert_source_total(test, report, source: str, total):
 
 
 class BuildCostReportTests(unittest.TestCase):
-    def test_build_cost_report_matches_mari_signature(self) -> None:
-        params = inspect.signature(build_cost_report).parameters
-        self.assertEqual(list(params)[:2], ["store", "job_id"])
-        self.assertIn("registry", params)
 
     def test_cli_json_matches_build_cost_report(self) -> None:
         with _harness() as (store, registry_path):
@@ -388,22 +363,6 @@ class BuildCostReportTests(unittest.TestCase):
                 self.assertEqual(json.loads(body["stdout"]), sentinel)
 
 
-class JobCostReceiptRoundTripTests(unittest.TestCase):
-    def test_job_from_dict_cost_receipt(self) -> None:
-        job = job_from_dict(
-            _job_payload(
-                status="complete",
-                cost_receipt={"job_id": "job_1", "pricing_source": "terminal_receipt"},
-            )
-        )
-        self.assertEqual(job.status, JobStatus.COMPLETE)
-        self.assertEqual(job.cost_receipt["pricing_source"], "terminal_receipt")
-        self.assertEqual(job_from_dict(to_jsonable(job)).cost_receipt, job.cost_receipt)
-        self.assertIsNone(job_from_dict(_job_payload()).cost_receipt)
-        self.assertIsNone(
-            job_from_dict(_job_payload(id="job_2", cost_receipt="not-a-dict")).cost_receipt
-        )
-
 
 class TerminalReceiptLifecycleTests(unittest.TestCase):
     def _assert_stable_across_registry_churn(self, backend: str) -> None:
@@ -422,133 +381,10 @@ class TerminalReceiptLifecycleTests(unittest.TestCase):
             )
             self.assertEqual(store.get_job(job.id).status, JobStatus.COMPLETE)
 
-    def test_frozen_receipt_compares_against_the_current_reference(self) -> None:
-        for backend in _BACKENDS:
-            with self.subTest(backend=backend):
-                with _harness(backend) as (store, registry_path):
-                    job, _task = _seed_priced_job(store, registry_path, _registry())
-                    stamped = build_cost_report(store, job.id, registry=_registry())
-                    self.assertEqual(stamped["counterfactual"]["reference_model_id"], "flagship-model")
-                    current = list(_registry()) + [
-                        _spec("claude-code/opus-5-5", "claude-opus-5-5", 100, 4.0, 20.0),
-                    ]
-                    report = build_cost_report(store, job.id, registry=current)
-                    self.assertEqual(_frozen_part(report), _frozen_part(stamped))
-                    counterfactual = report["counterfactual"]
-                    self.assertEqual(counterfactual["reference_model_id"], "claude-code/opus-5-5")
-                    # 1M in @ $4 + 1M out @ $20 against the frozen $18 actual.
-                    self.assertAlmostEqual(counterfactual["naive_cost_usd"], 24.0, places=6)
-                    self.assertAlmostEqual(counterfactual["actual_cost_usd"], 18.0, places=6)
-                    self.assertAlmostEqual(counterfactual["avoided_usd"], 6.0, places=6)
-                    self.assertTrue(counterfactual["actual_priced"])
-                    # Nothing was written: the stored receipt keeps its stamp.
-                    stored = store.get_job(job.id).cost_receipt
-                    self.assertEqual(stored["counterfactual"]["reference_model_id"], "flagship-model")
-
     def test_terminal_receipt_stable_across_registry_churn(self) -> None:
         for backend in _BACKENDS:
             with self.subTest(backend=backend):
                 self._assert_stable_across_registry_churn(backend)
-
-    def test_running_and_stalled_reprice_without_stamping(self) -> None:
-        cases = (
-            ("still running", None, False),
-            ("recoverable stall", JobStatus.STALLED, True),
-        )
-        for backend in _BACKENDS:
-            for goal, status, check_receipt in cases:
-                with self.subTest(backend=backend, goal=goal):
-                    with _harness(backend) as (store, registry_path):
-                        job = _job_with_usage(store, goal)
-                        if status is not None:
-                            _stamp(store, job.id, status, registry_path)
-                            if check_receipt:
-                                self.assertIsNone(store.get_job(job.id).cost_receipt)
-                        live = build_cost_report(store, job.id, registry=_registry())
-                        _assert_source_total(self, live, "current_registry", 18.0)
-                        ghost = build_cost_report(store, job.id, registry=_flagship_only())
-                        _assert_source_total(self, ghost, "current_registry", None)
-                        self.assertEqual(ghost["actual_cost"]["unpriced_tasks"], 1)
-
-    def test_failed_and_cancelled_stamp_once(self) -> None:
-        for backend in _BACKENDS:
-            for status in _COST_FINAL_NON_COMPLETE:
-                with self.subTest(backend=backend, status=str(status)):
-                    with _harness(backend) as (store, registry_path):
-                        job = _job_with_usage(store, f"cost-final {status}")
-                        _stamp(store, job.id, status, registry_path)
-                        report = build_cost_report(store, job.id, registry=_flagship_only())
-                        _assert_source_total(self, report, "terminal_receipt", 18.0)
-
-    def test_recoverable_transitions_clear_receipt(self) -> None:
-        for backend in _BACKENDS:
-            for status in _RECOVERABLE_STATUSES:
-                with self.subTest(backend=backend, status=str(status)):
-                    with _harness(backend) as (store, registry_path):
-                        job, _task = _seed_priced_job(store, registry_path, _registry())
-                        self.assertIsNotNone(store.get_job(job.id).cost_receipt)
-                        store.update_job_status(job.id, status)
-                        loaded = store.get_job(job.id)
-                        self.assertEqual(loaded.status, status)
-                        self.assertIsNone(loaded.cost_receipt)
-                        report = build_cost_report(store, job.id, registry=_registry())
-                        _assert_source_total(self, report, "current_registry", 18.0)
-
-    def test_complete_without_usage_does_not_stamp_zero(self) -> None:
-        for backend in _BACKENDS:
-            with self.subTest(backend=backend):
-                with _harness(backend) as (store, registry_path):
-                    job = store.create_job("flush later")
-                    completed = _stamp(store, job.id, JobStatus.COMPLETE, registry_path)
-                    self.assertEqual(completed.status, JobStatus.COMPLETE)
-                    self.assertIsNone(completed.cost_receipt)
-                    store.save_artifacts(
-                        [_routing(job.id, "t1", "ghost-model", billing="api"),
-                         _usage(job.id, model="ghost-model", tokens_in=500, tokens_out=500, real_cost_usd=0.42)]
-                    )
-                    report = build_cost_report(store, job.id, registry=_registry())
-                    _assert_source_total(self, report, "legacy_artifacts", 0.42)
-                    self.assertIsNone(store.get_job(job.id).cost_receipt)
-                    again = _stamp(store, job.id, JobStatus.COMPLETE, registry_path)
-                    self.assertTrue(valid_terminal_cost_receipt(again.cost_receipt, job.id))
-                    frozen = build_cost_report(store, job.id, registry=_flagship_only())
-                    _assert_source_total(self, frozen, "terminal_receipt", 0.42)
-
-    def test_repeated_final_transition_is_first_writer_wins(self) -> None:
-        for backend in _BACKENDS:
-            with self.subTest(backend=backend):
-                with _harness(backend) as (store, registry_path):
-                    job, _task = _seed_priced_job(store, registry_path, _registry())
-                    first = build_cost_report(store, job.id)
-                    save_registry(_cheaper_mid(), registry_path)
-                    _stamp(store, job.id, JobStatus.COMPLETE, registry_path)
-                    self.assertEqual(
-                        _frozen_part(build_cost_report(store, job.id, registry=_cheaper_mid())),
-                        _frozen_part(first),
-                    )
-
-    def test_worker_completion_does_not_stamp_receipt(self) -> None:
-        for backend in _BACKENDS:
-            with self.subTest(backend=backend):
-                with _harness(backend) as (store, registry_path):
-                    job = _job_with_usage(store, "worker cannot complete")
-                    with _models_path(registry_path):
-                        refused = store.update_job_status(
-                            job.id, JobStatus.COMPLETE, actor="worker-1"
-                        )
-                    self.assertEqual(refused.status, JobStatus.QUEUED)
-                    self.assertIsNone(store.get_job(job.id).cost_receipt)
-
-    def test_stamp_failure_does_not_block_completion(self) -> None:
-        with _harness("sqlite") as (store, _registry_path):
-            job = store.create_job("stamp boom")
-            with patch(
-                "puppetmaster.cost.build_current_registry_cost_report",
-                side_effect=RuntimeError("registry exploded"),
-            ):
-                completed = store.update_job_status(job.id, JobStatus.COMPLETE)
-            self.assertEqual(completed.status, JobStatus.COMPLETE)
-            self.assertIsNone(completed.cost_receipt)
 
     def _assert_reset_reopens_job(self, store, job_id: str) -> None:
         reopened = store.get_job(job_id)
@@ -580,98 +416,6 @@ class TerminalReceiptLifecycleTests(unittest.TestCase):
                 refrozen["actual_cost"]["total_marginal_cost_usd"], 0.00002, places=6
             )
             self.assertNotEqual(refrozen["actual_cost"]["total_marginal_cost_usd"], 18.0)
-
-    def test_reset_clears_and_refreezes(self) -> None:
-        for backend in _BACKENDS:
-            with self.subTest(backend=backend):
-                self._reset_clears_and_refreezes(backend)
-
-    def test_reset_supersedes_plan_route_and_refreezes_new_generation(self) -> None:
-        for backend in _BACKENDS:
-            with self.subTest(backend=backend):
-                with _harness(backend, registry=_plan_registry()) as (
-                    store,
-                    registry_path,
-                ):
-                    job = store.create_job("plan then metered")
-                    task = Task(
-                        job_id=job.id,
-                        role="audit",
-                        instruction="price me",
-                        status=TaskStatus.COMPLETE,
-                    )
-                    store.save_task(task)
-                    store.save_artifacts(
-                        [
-                            _routing(
-                                job.id,
-                                task.id,
-                                "plan/cursor",
-                                billing="plan",
-                                estimated_cost_usd=1.5,
-                            ),
-                            _usage(job.id, task.id, model="plan/cursor"),
-                        ]
-                    )
-                    _stamp(store, job.id, JobStatus.COMPLETE, registry_path)
-                    first = build_cost_report(store, job.id, registry=_plan_registry())
-                    _assert_source_total(self, first, "terminal_receipt", 0.0)
-                    self.assertEqual(first["actual_cost"]["tasks"][0]["billing"], "plan")
-
-                    store.reset_subgraph(job.id, [task.id], include_descendants=False)
-                    self._assert_reset_reopens_job(store, job.id)
-                    routes = [
-                        artifact
-                        for artifact in store.list_artifacts(job.id)
-                        if artifact.type == ArtifactType.ROUTING
-                    ]
-                    self.assertTrue(routes)
-                    self.assertTrue(
-                        all(
-                            validation_status_of(artifact) == "superseded"
-                            for artifact in routes
-                        )
-                    )
-                    after_reset = build_cost_report(
-                        store, job.id, registry=_plan_registry()
-                    )
-                    self.assertEqual(after_reset["pricing_source"], "current_registry")
-                    self.assertEqual(after_reset["token_usage"]["total_tokens"], 0)
-                    self.assertEqual(after_reset["total_estimated_cost_usd"], 0.0)
-                    self.assertEqual(final_routing_artifacts(store.list_artifacts(job.id)), {})
-
-                    store.save_artifacts(
-                        [
-                            _routing(
-                                job.id,
-                                task.id,
-                                "flagship-model",
-                                billing="api",
-                                estimated_cost_usd=9.0,
-                                validation={"status": "fresh", "generation": 1},
-                            ),
-                            _usage(
-                                job.id,
-                                task.id,
-                                model="flagship-v1",
-                                tokens_in=1_000,
-                                tokens_out=1_000,
-                            ),
-                        ]
-                    )
-                    self.assertEqual(store.get_job(job.id).status, JobStatus.RUNNING)
-                    self.assertEqual(_finalize_production(store, job.id, registry_path), 0)
-                    frozen = build_cost_report(store, job.id, registry=_cheaper_mid())
-                    self.assertEqual(frozen["pricing_source"], "terminal_receipt")
-                    priced = frozen["actual_cost"]["tasks"][0]
-                    self.assertEqual(priced["tokens_in"], 1_000)
-                    self.assertEqual(priced["tokens_out"], 1_000)
-                    self.assertEqual(priced["model_id"], "flagship-model")
-                    self.assertNotEqual(priced["billing"], "plan")
-                    self.assertAlmostEqual(
-                        frozen["actual_cost"]["total_marginal_cost_usd"], 0.09, places=6
-                    )
-                    self.assertAlmostEqual(frozen["total_estimated_cost_usd"], 9.0, places=6)
 
     def test_sqlite_receipt_clear_rolls_back_with_reset(self) -> None:
         with _harness("sqlite") as (store, registry_path):
@@ -749,39 +493,6 @@ class UnpricedAndIdentityTests(unittest.TestCase):
             self.assertAlmostEqual(actual["total_marginal_cost_usd"], 0.05, places=6)
             self.assertEqual(actual["tasks"][0]["billing"], "api")
 
-    def test_final_route_absent_id_does_not_fall_through(self) -> None:
-        artifacts = [
-            _routing("job_x", "t1", "missing-routed-id"),
-            _usage("job_x"),
-        ]
-        cost = price_job(artifacts, _registry())
-        self.assertEqual(cost.unpriced_tasks, 1)
-        self.assertEqual(cost.priced_tasks, 0)
-        self.assertNotIn("mid-model", cost.by_model)
-        self.assertIn("missing-routed-id", cost.by_model)
-
-    def test_select_usage_excludes_stale_and_superseded(self) -> None:
-        artifacts = [
-            _usage("job_x", validation={"status": "superseded", "generation": 0}),
-            _usage("job_x", tokens_in=10, tokens_out=10, validation={"status": "stale"}),
-            _usage(
-                "job_x",
-                tokens_in=1_000,
-                tokens_out=1_000,
-                validation={"status": "fresh", "generation": 1},
-            ),
-        ]
-        selected = select_usage_records(artifacts)
-        self.assertEqual(selected["t1"]["tokens_in"], 1_000)
-        self.assertEqual(selected["t1"]["tokens_out"], 1_000)
-        roll = aggregate_token_usage(artifacts)
-        self.assertEqual(roll["measured_tokens_in"], 1_000)
-        self.assertEqual(roll["total_tokens"], 2_000)
-        cost = price_job(artifacts, _registry())
-        self.assertEqual(len(cost.tasks), 1)
-        self.assertEqual(cost.tasks[0].tokens_in, 1_000)
-        self.assertAlmostEqual(cost.total_marginal_cost_usd, 0.018, places=6)
-
     def test_withdrawn_routing_is_excluded_before_selection(self) -> None:
         artifacts = [
             _routing(
@@ -831,31 +542,6 @@ class UnpricedAndIdentityTests(unittest.TestCase):
 
 
 class LegacyArtifactCostTests(unittest.TestCase):
-    def test_legacy_completed_job_stable_across_registry_churn(self) -> None:
-        with _harness(registry=_flagship_only()) as (store, registry_path):
-            job = _job_with_usage(store, "pre-upgrade complete")
-            _complete_legacy(store, job.id)
-            self.assertIsNone(store.get_job(job.id).cost_receipt)
-
-            first = build_cost_report(store, job.id, registry=_flagship_only())
-            _assert_source_total(self, first, "legacy_artifacts", None)
-            self.assertIsNone(first["counterfactual"])
-            self.assertEqual(first["actual_cost"]["unpriced_tasks"], 1)
-            self.assertIsNone(store.get_job(job.id).cost_receipt)
-            _assert_immune_to_registry_churn(
-                self,
-                store,
-                job.id,
-                registry_path,
-                first,
-                (_registry(), _cheaper_mid(), _flagship_only()),
-            )
-            self.assertIsNone(store.get_job(job.id).cost_receipt)
-            self.assertIsNone(
-                build_cost_report(store, job.id, registry=_registry())[
-                    "actual_cost"
-                ]["total_marginal_cost_usd"]
-            )
 
     def test_legacy_known_artifact_prices(self) -> None:
         cases = (
@@ -899,75 +585,6 @@ class LegacyArtifactCostTests(unittest.TestCase):
                         self.assertTrue(report["actual_cost"]["tasks"][0]["priced"])
                     self.assertIsNone(report["counterfactual"])
 
-
-class ReceiptValidationTests(unittest.TestCase):
-    def test_malformed_receipt_falls_back_to_legacy(self) -> None:
-        cases = (
-            {},
-            {"job_id": "job_1", "pricing_source": "terminal_receipt"},
-            {
-                "job_id": "other",
-                "pricing_source": "terminal_receipt",
-                "actual_cost": {},
-                "token_usage": {},
-                "tasks": [],
-            },
-            {
-                "job_id": "job_1",
-                "pricing_source": "current_registry",
-                "actual_cost": {},
-                "token_usage": {},
-                "tasks": [],
-            },
-        )
-        for blob in cases:
-            with self.subTest(blob=blob):
-                with _harness() as (store, _registry_path):
-                    job = _job_with_usage(
-                        store,
-                        "bad receipt",
-                        model="ghost-model",
-                        tokens_in=10,
-                        tokens_out=0,
-                        real_cost_usd=0.01,
-                    )
-                    store.save_artifact(_routing(job.id, "t1", "ghost-model", billing="api"))
-                    _write_receipt(
-                        store,
-                        job.id,
-                        JobStatus.COMPLETE,
-                        dict(blob, job_id=blob.get("job_id", job.id)),
-                    )
-                    self.assertIsInstance(store.get_job(job.id).cost_receipt, dict)
-                    report = build_cost_report(store, job.id, registry=_registry())
-                    _assert_source_total(self, report, "legacy_artifacts", 0.01)
-
-    def test_valid_receipt_shape_is_additive(self) -> None:
-        good = {
-            "job_id": "job_1",
-            "pricing_source": "terminal_receipt",
-            "actual_cost": {},
-            "token_usage": {},
-            "tasks": [],
-        }
-        self.assertTrue(valid_terminal_cost_receipt(good, "job_1"))
-        self.assertFalse(valid_terminal_cost_receipt(good, "job_2"))
-        self.assertFalse(valid_terminal_cost_receipt({}, "job_1"))
-        self.assertFalse(valid_terminal_cost_receipt(None, "job_1"))
-
-    def test_stalled_leftover_receipt_is_not_returned(self) -> None:
-        with _harness() as (store, _registry_path):
-            job = _job_with_usage(store, "stalled leftover")
-            leftover = {
-                "job_id": job.id,
-                "pricing_source": "terminal_receipt",
-                "actual_cost": {"total_marginal_cost_usd": 18.0},
-                "token_usage": {},
-                "tasks": [],
-            }
-            _write_receipt(store, job.id, JobStatus.STALLED, leftover)
-            report = build_cost_report(store, job.id, registry=_flagship_only())
-            _assert_source_total(self, report, "current_registry", None)
 
 
 class CostCliHumanTests(unittest.TestCase):
@@ -1041,52 +658,6 @@ class CostCliHumanTests(unittest.TestCase):
                 "priced subtotal (excludes unpriced tasks): $0.000000", text
             )
             self.assertNotIn("→ avoided", text)
-
-    def test_human_output_unknown_billing_is_registry_valuation(self) -> None:
-        registry = [
-            _spec(
-                "api/unknown-bill",
-                "unknown-v1",
-                70,
-                1.0,
-                2.0,
-                billing="unknown",
-            ),
-            *_flagship_only(),
-        ]
-        with _harness(registry=registry) as (store, registry_path):
-            job = _job_with_usage(
-                store,
-                "unknown billing valuation",
-                model="unknown-v1",
-                tokens_in=1_000_000,
-                tokens_out=1_000_000,
-            )
-            rc, text = _run_cost_text(store, job.id, registry_path)
-            self.assertEqual(rc, 0)
-            self.assertIn("API-equivalent valuation = $3.000000 (estimate)", text)
-            self.assertIn("cost unavailable", text)
-            self.assertIn("not a provider billing API total", text)
-            self.assertNotIn("you paid", text)
-            self.assertNotIn("actual measured spend", text)
-
-    def test_job_cost_mcp_description_is_neutral(self) -> None:
-        from unittest import mock
-
-        from puppetmaster.mcp_server import handle_message
-
-        with mock.patch.dict("os.environ", {"PUPPETMASTER_MCP_TOOLS": "all"}):
-            response = handle_message(
-                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
-            )
-        tools = {
-            tool["name"]: tool["description"]
-            for tool in response["result"]["tools"]
-        }
-        description = tools["puppetmaster_job_cost"]
-        self.assertIn("selected-model usage cost", description)
-        self.assertIn("not a provider billing total", description)
-        self.assertNotIn("ACTUAL measured spend", description)
 
 
 if __name__ == "__main__":

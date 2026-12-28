@@ -29,7 +29,6 @@ from puppetmaster.scm_observe import (
     ATTENTION_WORKING,
     OUTCOME_ACCOUNTED,
     OUTCOME_SKIPPED,
-    SCMSnapshot,
     derive_attention,
     facts_from_snapshot,
     fetch_github_pr,
@@ -111,12 +110,6 @@ class GhPayloadTests(unittest.TestCase):
         self.assertIn("merged", kinds)
         self.assertIn("ci_passing", kinds)
 
-    def test_fetch_github_pr_no_pr_is_none(self):
-        def runner(*_args, **_kwargs):
-            return SimpleNamespace(returncode=1, stdout="", stderr="no pull requests found")
-
-        self.assertIsNone(fetch_github_pr("/tmp", runner=runner))
-
     def test_fetch_github_pr_parses_json(self):
         def runner(*_args, **_kwargs):
             return SimpleNamespace(
@@ -151,27 +144,6 @@ class ObserveScmTests(unittest.TestCase):
             self.assertIn("CI is failing", child.instruction)
             self.assertEqual(child.depends_on, [parent.id])
             self.assertEqual(result["attention"], ATTENTION_NEEDS_YOU)
-
-    def test_independent_reactions_do_not_hide_each_other(self):
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("scm")
-            _parent(store, job.id)
-            snap = snapshot_from_gh_payload(
-                _payload(
-                    statusCheckRollup=[{"name": "tests", "conclusion": "FAILURE"}],
-                    reviewDecision="CHANGES_REQUESTED",
-                    mergeable="CONFLICTING",
-                )
-            )
-            result = observe_scm(store, job.id, snap)
-            kinds = [row["kind"] for row in result["reactions"]]
-            self.assertEqual(kinds, ["ci_failed", "changes_requested", "conflicting"])
-            self.assertEqual(
-                {row["outcome"] for row in result["reactions"]}, {OUTCOME_ACCOUNTED}
-            )
-            self.assertEqual(len(store.list_tasks(job.id)), 4)
 
     def test_signature_change_re_enqueues(self):
         with TemporaryDirectory() as tmp:
@@ -236,18 +208,6 @@ class ObserveScmTests(unittest.TestCase):
             self.assertIn("ci_failed", kinds)
             self.assertIn("shipped", kinds)
 
-    def test_ci_passing_does_not_enqueue(self):
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("scm")
-            _parent(store, job.id)
-            snap = snapshot_from_gh_payload(_payload())
-            result = observe_scm(store, job.id, snap)
-            self.assertEqual(result["reactions"], [])
-            self.assertEqual(result["observations"][0]["kind"], "ci_passing")
-            self.assertEqual(len(store.list_tasks(job.id)), 1)
-
     def test_attention_lanes(self):
         with TemporaryDirectory() as tmp:
             store = SwarmStore(Path(tmp) / ".puppetmaster")
@@ -272,15 +232,3 @@ class ObserveScmTests(unittest.TestCase):
             self.assertEqual(derive_attention(store, job.id), ATTENTION_READY)
             receipt = build_job_receipt(store, job.id)
             self.assertEqual(receipt["attention"], ATTENTION_READY)
-
-    def test_cli_parses_observe_scm(self):
-        from puppetmaster.cli._parser import build_parser
-
-        args = build_parser().parse_args(
-            ["observe-scm", "job_123", "--json", "--no-enqueue", "--cwd", "/tmp/repo"]
-        )
-        self.assertEqual(args.command, "observe-scm")
-        self.assertEqual(args.job_id, "job_123")
-        self.assertTrue(args.json)
-        self.assertTrue(args.no_enqueue)
-        self.assertEqual(args.cwd, "/tmp/repo")

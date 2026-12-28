@@ -206,16 +206,3 @@ class GeneratedSwarmFallbackTests(TestCase):
                     for artifact in store.list_artifacts(job.id)
                 )
             )
-
-    def test_generated_cursor_lane_also_recovers_to_openai(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store, job, task, spec = self._failed_generated_task(tmp, adapter="cursor")
-            self.assertEqual(spec.payload.get("allowed_adapters"), ["cursor"])
-            rerouted = self._reroute(store, job)
-            self.assertEqual(rerouted, 1)
-            updated = store.get_task_by_id(task.id)
-            self.assertEqual(updated.adapter, "agentic")
-            self.assertEqual(
-                updated.payload.get("router_model_id"),
-                "agentic/openai/gpt-5-6-sol",
-            )

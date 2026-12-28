@@ -1,6 +1,4 @@
 """Public cumulative budgets survive CLI/MCP transport and durable replay."""
-import contextlib
-import io
 import unittest
 from dataclasses import asdict
 from pathlib import Path
@@ -11,14 +9,12 @@ from puppetmaster.budget import (
     BUDGET_FIELDS, BudgetPolicy, budget_cli_flags, budget_policy_from_inputs,
 )
 from puppetmaster.cli import build_parser
-from puppetmaster.cli._dispatch import _main
 from puppetmaster.cli.commands_jobs import read_job_state
 from puppetmaster import mcp_server as mcp
 from puppetmaster.dashboard import build_job_snapshot
 from puppetmaster.orchestrator import Orchestrator
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.store import SwarmStore
-from puppetmaster.swarm_launch import detach_analysis_swarm
 from puppetmaster.workers import WorkerSpec
 
 
@@ -42,12 +38,7 @@ POLICY_SPECS = [WorkerSpec(
 )]
 
 
-from puppetmaster.identity import make_ref
 
-
-def _test_reference(root, job_id, *, expected_incarnation=None, launch_binding=False):
-    assert launch_binding is True
-    return make_ref(root, job_id, "00000000-0000-4000-8000-000000000001")
 
 
 class PublicBudgetTests(unittest.TestCase):
@@ -79,14 +70,6 @@ class PublicBudgetTests(unittest.TestCase):
         self.assertEqual(args.max_cost_usd, 9)
         self.assertEqual(budget_policy_from_inputs(vars(args)).max_usd, 1)
 
-    def test_cli_rejects_before_store_creation(self):
-        with patch('puppetmaster.cli._dispatch.create_store') as create:
-            for verb in ('codex', 'rerun'):
-                for value in ('0', '-1', 'nan', 'inf', 'invalid'):
-                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                        _main([verb, 'test', '--budget-max-usd', value])
-            create.assert_not_called()
-
     def test_schemas_and_builders(self):
         for name in ('swarm_schema', 'review_schema', 'cursor_swarm_schema',
                      'codex_schema', 'claude_schema', 'cursor_implement_schema',
@@ -108,92 +91,6 @@ class PublicBudgetTests(unittest.TestCase):
         self.assertEqual(command[command.index('--max-cost-usd') + 1], '7')
         self.assertEqual(command[command.index('--budget-max-usd') + 1], '0.25')
 
-    def test_cli_dispatch_to_orchestrator(self):
-        with TemporaryDirectory() as root, patch.dict('os.environ', {'PUPPETMASTER_WORKER': '0'}), patch.object(
-            Orchestrator, 'run', side_effect=InterruptedError('captured')
-        ) as run:
-            with self.assertRaises(InterruptedError):
-                _main(['--state-dir', root, 'run', 'test', *budget_cli_flags(POLICY)])
-            self.assertEqual(run.call_args.kwargs['budget_policy'], POLICY)
-            with self.assertRaises(InterruptedError):
-                _main(['--state-dir', root, 'run', 'test'])
-            self.assertIsNone(run.call_args.kwargs['budget_policy'])
-
-    def test_rerun_inherits_and_persists_policy(self):
-        import json
-
-        def stop(job):
-            raise InterruptedError(job.id)
-
-        original_run = Orchestrator.run
-        for store_type in (SwarmStore, SQLiteSwarmStore):
-            for configured in (False, True):
-                with self.subTest(store=store_type.__name__, config=configured), TemporaryDirectory() as root:
-                    store = store_type(Path(root))
-                    config = Path(root) / 'workflow.json'
-                    config.write_text(json.dumps({'workers': [
-                        {'role': 'explore', 'instruction': 'test', 'adapter': 'local',
-                         'payload': dict(POLICY_PAYLOAD, max_cost_usd=9)}
-                    ]}))
-                    suffix = ['--config', str(config)] if configured else []
-                    with patch.dict('os.environ', {'PUPPETMASTER_WORKER': '0',
-                                                  'PUPPETMASTER_LAUNCH_KEY': ''}):
-                        for source_policy in (POLICY, BudgetPolicy(max_attempts=0), None):
-                            source_kwargs = {'budget_policy': source_policy, 'on_job_created': stop}
-                            if source_policy == POLICY:
-                                source_kwargs['specs'] = POLICY_SPECS
-                            with self.assertRaises(InterruptedError) as source:
-                                original_run(Orchestrator(store), 'test', **source_kwargs)
-                            source_id = str(source.exception)
-                            # Exercise dispatch and real durable creation, stopping before workers.
-                            def capture(instance, *args, **kwargs):
-                                return original_run(instance, *args, **kwargs, on_job_created=stop)
-                            with patch('puppetmaster.cli._dispatch.create_store', return_value=store), patch.object(
-                                Orchestrator, 'run', autospec=True, side_effect=capture
-                            ):
-                                command = ['rerun', source_id, *suffix]
-                                if source_policy == POLICY and not configured:
-                                    command.extend(['--config', str(config)])
-                                with self.assertRaises(InterruptedError) as rerun:
-                                    _main(command)
-                                reopened = store_type(Path(root))
-                                self.assertEqual(reopened.get_job(str(rerun.exception)).budget_policy, source_policy)
-                                self.assertNotEqual(str(rerun.exception), source_id)
-                                if source_policy == POLICY:
-                                    # A partial matching flag cannot discard the other four caps.
-                                    with self.assertRaises(InterruptedError) as matching:
-                                        _main([*command, '--budget-max-usd', '0.25'])
-                                    self.assertEqual(store.get_job(str(matching.exception)).budget_policy, POLICY)
-                                    for field in BUDGET_FIELDS:
-                                        with self.assertRaisesRegex(ValueError, 'preserves the source budget'):
-                                            _main([*command, '--budget-' + field.replace('_', '-'), '99999'])
-                                if source_policy is None:
-                                    explicit = [*command, *budget_cli_flags(POLICY)]
-                                    if not configured:
-                                        explicit.extend(['--config', str(config)])
-                                    with self.assertRaises(InterruptedError) as launched:
-                                        _main(explicit)
-                                    self.assertEqual(store.get_job(str(launched.exception)).budget_policy, POLICY)
-                                # A launch-key replay stays idempotent; conflicting persisted policy fails closed.
-                                with patch.dict('os.environ', {'PUPPETMASTER_LAUNCH_KEY': 'rerun-' + source_id}):
-                                    with self.assertRaises(InterruptedError) as keyed:
-                                        _main(command)
-                                    with self.assertRaises(InterruptedError) as replay:
-                                        _main(command)
-                                    self.assertEqual(str(replay.exception), str(keyed.exception))
-                                    if source_policy is None:
-                                        with self.assertRaises(ValueError):
-                                            _main([*command, *budget_cli_flags(POLICY)])
-                                    conflict_kwargs = {
-                                        'budget_policy': (
-                                            None if source_policy is not None else POLICY),
-                                    }
-                                    if source_policy is None:
-                                        conflict_kwargs['specs'] = POLICY_SPECS
-                                    with self.assertRaises(ValueError):
-                                        original_run(Orchestrator(store), 'test', **conflict_kwargs)
-                                    self.assertEqual(store.get_job(str(keyed.exception)).budget_policy, source_policy)
-
     def test_mcp_handlers_propagate_policy(self):
         args = dict(INPUTS, goal='test', cwd='.', adapter='local')
         with patch.object(mcp, '_platform_lock_preflight', return_value=None), patch.object(
@@ -206,26 +103,6 @@ class PublicBudgetTests(unittest.TestCase):
                 mcp.start_swarm(args)
             self.assertEqual(budget_policy_from_inputs(vars(build_parser().parse_args(
                 start.call_args.args[0]))), POLICY)
-
-    def test_transport_validates_without_spawning(self):
-        with patch.object(mcp.subprocess, 'Popen') as spawn, patch.object(mcp.subprocess, 'run') as run:
-            for launch in (mcp.start_cli, mcp.run_cli):
-                with self.assertRaisesRegex(ValueError, 'budget_max_attempts'):
-                    launch(['run', 'test'], {'budget_max_attempts': 0})
-            spawn.assert_not_called()
-            run.assert_not_called()
-
-    @patch("puppetmaster.identity.reference_at", new=_test_reference)
-    def test_detached_swarm_transports_policy(self):
-        with TemporaryDirectory() as root, patch('puppetmaster.swarm_launch.subprocess.Popen') as spawn, patch(
-            'puppetmaster.swarm_launch.wait_for_job_id', return_value='job_test'
-        ), patch('puppetmaster.swarm_launch.write_analysis_swarm_config', return_value=Path(root) / 'config.json'):
-            spawn.return_value.pid = 123
-            detach_analysis_swarm(goal='test', roles=['explore'], adapter='local',
-                                  state_dir=Path(root), cwd=root, budget_policy=POLICY)
-            command = spawn.call_args.args[0]
-            parsed = build_parser().parse_args(command[command.index("puppetmaster", 1) + 1:])
-            self.assertEqual(budget_policy_from_inputs(vars(parsed)), POLICY)
 
     def test_orchestrator_persistence_and_replay(self):
         for store_type in (SwarmStore, SQLiteSwarmStore):

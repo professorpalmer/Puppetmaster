@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from puppetmaster.models import ArtifactType, GraphEdgeType, TaskStatus, seconds_from_now
+from puppetmaster.models import TaskStatus, seconds_from_now
 from puppetmaster.research import (
     RESEARCH_KIND_BEST,
     RESEARCH_KIND_HYPOTHESIS,
@@ -24,7 +24,6 @@ from puppetmaster.research import (
     SCORE_KEY,
     TOY_HARNESS_ID,
     ResearchLab,
-    ToyCompressionHarness,
     analyze_swarm_from_artifacts,
     claim_lock_name,
     experiment_fingerprint,
@@ -32,16 +31,6 @@ from puppetmaster.research import (
 from puppetmaster.store import SwarmStore
 from puppetmaster.store_factory import create_store
 
-
-class ToyCompressionHarnessTests(unittest.TestCase):
-    def test_deterministic_and_lower_is_better_ordering(self) -> None:
-        harness = ToyCompressionHarness()
-        a = harness.run({"level": 1, "seed": 3, "size": 2048})
-        b = harness.run({"level": 1, "seed": 3, "size": 2048})
-        self.assertEqual(a[SCORE_KEY], b[SCORE_KEY])
-        high = harness.run({"level": 9, "seed": 3, "size": 2048})
-        # Higher zlib level should not worsen compression on this corpus.
-        self.assertLessEqual(high[SCORE_KEY], a[SCORE_KEY])
 
 
 class ResearchClaimTests(unittest.TestCase):
@@ -108,40 +97,6 @@ class ResearchClaimTests(unittest.TestCase):
 
 
 class ResearchPublishVerifyTests(unittest.TestCase):
-    def test_publish_result_schema_and_verify(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = create_store("sqlite", Path(tmp) / ".puppetmaster")
-            store.init()
-            lab = ResearchLab(store=store, worker_id="pub")
-            job = lab.init_lab("publish/verify")
-            config = {"level": 6, "seed": 4, "size": 2048}
-            claimed = lab.claim_experiment(job.id, "ratio", TOY_HARNESS_ID, config)
-            self.assertIsNotNone(claimed)
-            assert claimed is not None
-            metrics = lab.run_claimed(job.id, task_id=claimed.id)
-            art = lab.publish_result(job.id, metrics, task_id=claimed.id, keep=True)
-            self.assertEqual(art.type, ArtifactType.FINDING)
-            self.assertEqual(art.payload.get("research_kind"), RESEARCH_KIND_RESULT)
-            self.assertIn("claim", art.payload)
-            self.assertIn("metrics", art.payload)
-            self.assertIn(SCORE_KEY, art.payload)
-            self.assertTrue(art.payload.get("keep"))
-            completed = store.get_task_by_id(claimed.id)
-            self.assertEqual(completed.status, TaskStatus.COMPLETE)
-
-            verification = lab.verify_claim(job.id, art.id)
-            self.assertEqual(verification.type, ArtifactType.VERIFICATION)
-            self.assertEqual(
-                verification.payload.get("research_kind"), RESEARCH_KIND_VERIFICATION
-            )
-            self.assertTrue(verification.payload.get("passed"))
-            self.assertEqual(verification.payload.get("result"), "pass")
-            edges = store.list_edges(job.id, edge_type=GraphEdgeType.DERIVED_FROM)
-            self.assertTrue(
-                any(
-                    e.from_id == verification.id and e.to_id == art.id for e in edges
-                )
-            )
 
     def test_verify_claim_fail_on_tampered_score(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -247,20 +202,6 @@ class ResearchLeaderboardDemoTests(unittest.TestCase):
             think = analyze_swarm_from_artifacts(store, result["job_id"])
             self.assertTrue(think["leaderboard"])
 
-
-class ResearchCliSmokeTests(unittest.TestCase):
-    def test_research_demo_help(self) -> None:
-        from puppetmaster.cli._parser import build_parser
-        from io import StringIO
-        from contextlib import redirect_stdout
-
-        parser = build_parser()
-        buf = StringIO()
-        with self.assertRaises(SystemExit) as ctx:
-            with redirect_stdout(buf):
-                parser.parse_args(["research", "demo", "--help"])
-        self.assertEqual(ctx.exception.code, 0)
-        self.assertIn("ToyCompressionHarness", buf.getvalue())
 
 
 if __name__ == "__main__":

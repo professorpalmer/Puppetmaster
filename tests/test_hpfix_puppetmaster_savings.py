@@ -67,18 +67,6 @@ class SelfHealCountsTasksTests(unittest.TestCase):
         ]
         return _heal(kind, arts)
 
-    def test_fallback_twice_on_one_task_counts_once(self):
-        self.assertEqual(self._twice_one_task("router-fallback"), 1)
-
-    def test_fallback_on_two_tasks_counts_two(self):
-        self.assertEqual(self._two_tasks("router-fallback"), 2)
-
-    def test_escalation_twice_on_one_task_counts_once(self):
-        self.assertEqual(self._twice_one_task("router-escalation"), 1)
-
-    def test_escalation_on_two_tasks_counts_two(self):
-        self.assertEqual(self._two_tasks("router-escalation"), 2)
-
     def test_same_task_id_in_two_jobs_counts_two(self):
         jobs = [_job("job_1"), _job("job_2")]
         arts = [

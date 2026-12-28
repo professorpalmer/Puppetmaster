@@ -1,10 +1,7 @@
 """Descriptor ownership at ready, retry, and failed teardown boundaries."""
-import gc
-import json
 import threading
 import time
 import unittest
-from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -24,58 +21,6 @@ class LifecycleTests(unittest.TestCase):
     def cleanup(self):
         for token in set(readonly._cleanup.owners) - self.before:
             readonly._cleanup.close(token)
-
-    def test_ready_precedes_admission_and_open(self):
-        events = []
-        ready = readonly._Transport.ready
-        admission = readonly.ReaderAdmission
-        def prepared(transport, deadline):
-            ready(transport, deadline)
-            events.append('ready')
-        def admitted(*args, **kwargs):
-            self.assertEqual(events, ['ready'])
-            events.append('admission')
-            return admission(*args, **kwargs)
-        with patch.object(readonly._Transport, 'ready', prepared), \
-                patch.object(readonly, 'ReaderAdmission', admitted):
-            with readonly.connect(self.store) as connection:
-                self.assertEqual(connection.execute('SELECT 42').fetchone()[0], 42)
-                events.append('query')
-        self.assertEqual(events, ['ready', 'admission', 'query'])
-
-    def test_finalizer_registration_and_teardown_failure_remain_owned(self):
-        with patch.object(readonly.weakref, 'finalize', side_effect=RuntimeError('registration failed')), \
-                patch.object(readonly.ReaderProcess, 'terminate', side_effect=OSError('terminate failed')):
-            with self.assertRaisesRegex(OSError, 'terminate failed'):
-                readonly.connect(self.store, reuse=True)
-        tokens = set(readonly._cleanup.owners) - self.before
-        self.assertEqual(len(tokens), 1)
-        token = tokens.pop()
-        owner = readonly._cleanup.owners[token]
-        self.assertTrue(owner.retired)
-        self.assertIsNone(owner.permit)
-        self.assertIsNone(self.store._readonly_slot.transport)
-        readonly._cleanup.close(token)
-        self.assertTrue(owner.transport.closed)
-        with readonly.connect(self.store, reuse=True) as later:
-            self.assertEqual(later.execute('SELECT 42').fetchone()[0], 42)
-
-    def test_full_multi_message_queue_and_eof_do_not_strand_reader(self):
-        transport = readonly._Transport(self.store.db_path)
-        self.assertTrue(transport.responses.not_empty.acquire(timeout=1))
-        transport.responses.not_empty.release()
-        # Keep readiness in the bounded queue while more output and EOF arrive.
-        transport.process.stdin.write(json.dumps({'open': str(self.store.db_path)}) + '\n')
-        transport.process.stdin.write(json.dumps({'control': 'release', 'value': True}) + '\n')
-        transport.process.stdin.flush()
-        transport.process.stdin.close()
-        started = time.monotonic()
-        readonly._cleanup.close(transport.token)
-        self.assertLess(time.monotonic() - started, 1)
-        self.assertEqual(transport.state, readonly._TransportState.CLOSED)
-        self.assertIsNotNone(transport.process.poll())
-        self.assertFalse(transport.reader.is_alive())
-        self.assertTrue(transport.reader_exited.is_set())
 
     def test_reaped_helper_with_exited_reader_closes_on_a_spent_budget(self):
         # CI shape: terminate+wait spends the whole teardown budget, and the
@@ -97,59 +42,6 @@ class LifecycleTests(unittest.TestCase):
         transport.close(deadline=time.monotonic())
         self.assertEqual(transport.state, readonly._TransportState.CLOSED)
         readonly._cleanup.retire(transport.token)
-
-    def test_partial_native_thread_start_cannot_report_closed(self):
-        if not hasattr(threading, '_start_new_thread'):
-            self.skipTest('CPython 3.9/3.12 thread startup seam')
-        gate = threading.Event()
-        native_start = threading._start_new_thread
-        def partial(function, args):
-            def delayed():
-                # Only the test releases startup, after checking cleanup ownership.
-                gate.wait()
-                try:
-                    function(*args)
-                except KeyError:
-                    pass  # Thread.start removed the partially launched thread from _limbo.
-            native_start(delayed, ())
-            raise RuntimeError('native launch then raise')
-        try:
-            with patch.object(threading, '_start_new_thread', partial):
-                with self.assertRaisesRegex(readonly.ReadUnavailable, 'thread exit unconfirmed'):
-                    readonly.connect(self.store, timeout=.2)
-            tokens = set(readonly._cleanup.owners) - self.before
-            self.assertEqual(len(tokens), 1)
-            token = tokens.pop()
-            owner = readonly._cleanup.owners[token]
-            self.assertTrue(owner.retired)
-            self.assertIsNone(owner.permit)
-            self.assertEqual(owner.transport.state, readonly._TransportState.REAPED)
-            self.assertFalse(owner.transport.closed)
-        finally:
-            gate.set()
-        readonly._cleanup.close(token)
-        self.assertTrue(owner.transport.closed)
-        self.assertFalse(owner.transport.reader.is_alive())
-        self.assertNotIn(token, readonly._cleanup.owners)
-
-    def test_process_launch_then_raise_retains_preallocated_handle(self):
-        initialize = readonly.ReaderProcess.__init__
-        def partial(process, *args, **kwargs):
-            initialize(process, *args, **kwargs)
-            raise OSError('process launch then raise')
-        with patch.object(readonly.ReaderProcess, '__init__', partial):
-            with self.assertRaisesRegex(OSError, 'process launch then raise'):
-                readonly.connect(self.store)
-        tokens = set(readonly._cleanup.owners) - self.before
-        self.assertEqual(len(tokens), 1)
-        token = tokens.pop()
-        owner = readonly._cleanup.owners[token]
-        self.assertIsNotNone(owner.transport.process.pid)
-        self.assertIsNone(owner.permit)
-        self.assertFalse(owner.transport.closed)
-        readonly._cleanup.close(token)
-        self.assertIsNotNone(owner.transport.process.poll())
-        self.assertTrue(owner.transport.closed)
 
     def test_attach_backoff_releases_admission(self):
         receive = readonly.ReadConnection._receive

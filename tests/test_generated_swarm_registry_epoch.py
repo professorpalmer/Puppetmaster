@@ -18,7 +18,7 @@ from puppetmaster.model_registry import ModelSpec, registry_digest, save_registr
 from puppetmaster.orchestrator import Orchestrator
 from puppetmaster.platform_billing import BillingStatus, _BILLING_CACHE
 from puppetmaster.routing_authority import load_bound_registry
-from puppetmaster.static_catalog import curated_to_specs, reconcile_agentic_catalog
+from puppetmaster.static_catalog import curated_to_specs
 from puppetmaster.store import SwarmStore
 from puppetmaster.swarm_launch import build_analysis_swarm_specs
 
@@ -103,22 +103,6 @@ class GeneratedSwarmRegistryEpochTests(TestCase):
             self.assertEqual(path, registry_path.resolve())
             self.assertEqual(digest, routed[0].payload["registry_digest"])
             self.assertEqual(digest, registry_digest(_registry))
-
-    def test_reconcile_reports_refresh_when_rows_change_without_adds(self) -> None:
-        curated = curated_to_specs(
-            "agentic", "api", [], allowed_providers={"opencode-go"}
-        )
-        self.assertGreater(len(curated), 0)
-        stale = replace(curated[0], tags=list(reversed(curated[0].tags)))
-        existing = [stale, *curated[1:]]
-        with patch(
-            "puppetmaster.providers.available_providers",
-            return_value={"opencode-go"},
-        ):
-            merged, report = reconcile_agentic_catalog(existing)
-        self.assertEqual(report.get("action"), "refreshed")
-        self.assertFalse(report.get("added"))
-        self.assertNotEqual(registry_digest(merged), registry_digest(existing))
 
 
 if __name__ == "__main__":

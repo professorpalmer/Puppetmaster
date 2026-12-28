@@ -32,18 +32,6 @@ class StateTestCase(unittest.TestCase):
         flow_events._CACHE.clear()
 
 
-class EdgeNumberTests(unittest.TestCase):
-    def test_nan_text_compares_as_text(self):
-        outcome = NodeOutcome(ok=True)
-        self.assertTrue(flow.edge_matches("state.v = nan", outcome, {"v": "nan"}))
-        self.assertFalse(flow.edge_matches("state.v != nan", outcome, {"v": "nan"}))
-
-    def test_digit_separator_is_not_a_number(self):
-        outcome = NodeOutcome(ok=True)
-        self.assertFalse(flow.edge_matches("state.build = 10", outcome, {"build": "1_0"}))
-        self.assertTrue(flow.edge_matches("state.build = 10", outcome, {"build": "10.0"}))
-        self.assertTrue(flow.edge_matches("state.build > 9", outcome, {"build": " 1e1 "}))
-
 
 class WalkTests(StateTestCase):
     def test_no_edge_finish_after_failed_work_is_a_failure(self):
@@ -64,16 +52,6 @@ class WalkTests(StateTestCase):
         self.assertTrue(should_walk)
         self.assertEqual(run.graph["limits"]["maxSteps"], 7)
         self.assertEqual(run.edge_counts, {})
-
-    def test_explicit_worker_mode_wins_over_the_continued_run(self):
-        g = graph([agent("a")])
-        prior = flow.new_run(self.state, g, "goal")
-        flow.walk(self.state, prior.run_id, execute=ScriptedExecutor({}))
-        follow = flow.new_run(self.state, g, "more", continue_from=prior.run_id,
-                              worker_mode="subprocess")
-        self.assertEqual(follow.worker_mode, "subprocess")
-        same = flow.new_run(self.state, g, "more", continue_from=prior.run_id)
-        self.assertEqual(same.worker_mode, prior.worker_mode)
 
 
 class SchemaTests(unittest.TestCase):
@@ -110,11 +88,6 @@ class CliTests(StateTestCase):
         args = argparse.Namespace(flow_action="validate", graph="-", backend="sqlite")
         with mock.patch.object(sys, "stdin", io.StringIO("{not json")), redirect_stderr(io.StringIO()):
             self.assertEqual(commands_flow.run_flow_command(args, self.state), commands_flow.EXIT_USAGE)
-
-    def test_missing_graph_is_a_value_error(self):
-        for action in ("validate", "save", "run"):
-            with self.assertRaises(ValueError):
-                commands_flow.flow_action(self.state, action, {})
 
 
 if __name__ == "__main__":

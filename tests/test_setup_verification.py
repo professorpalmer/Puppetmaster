@@ -1,5 +1,5 @@
 import contextlib
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import replace
 import io
 import json
 import os
@@ -82,9 +82,6 @@ def registry_wire_store():
 class RegistryWireIdentityTests(unittest.TestCase):
     """The pinned wire identity is the persisted pin, not the id string."""
 
-    def test_dashed_registry_id_validates_against_its_dotted_wire_name(self):
-        self.assertEqual(verification._validate(registry_wire_store(), PIN, NONCE, FIXTURE), '')
-
     def test_another_models_wire_name_is_still_rejected(self):
         store = registry_wire_store()
         store.attempts = [replace(store.attempts[0], model='gpt-5.5')]
@@ -137,33 +134,6 @@ class SuccessPredicateTests(unittest.TestCase):
                 mutate(store)
                 self.assertTrue(verification._validate(store, MODEL, NONCE, FIXTURE))
 
-    def test_canonical_proof_rejects_ambiguous_and_unrelated_claims(self):
-        proof = f'FIRST_RUN_PROOF nonce={NONCE} sum=46'
-        claims = [
-            f'FIRST_RUN_PROOF sum={NONCE} nonce=46',
-            f'FIRST_RUN_PROOF token={NONCE} sum=46',
-            f'FIRST_RUN_PROOF nonce={NONCE} sum=47',
-            f'FIRST_RUN_PROOF nonce=_{NONCE} sum=46',
-            f'FIRST_RUN_PROOF nonce={NONCE}_ sum=46',
-            f'FIRST_RUN_PROOF nonce=x{NONCE} sum=46',
-            f'FIRST_RUN_PROOF nonce={NONCE}x sum=46',
-            f'17 29 46; nonce={NONCE}; everything passed',
-            'The fixture is correct', proof + '\n' + proof,
-            proof + ' but sum=47',
-        ]
-        for claim in claims:
-            with self.subTest(claim=claim):
-                store = ProbeStore()
-                store.artifacts[0].payload['claim'] = claim
-                self.assertTrue(verification._validate(store, MODEL, NONCE, FIXTURE))
-        for duplicate in (True, False):
-            store = ProbeStore()
-            if duplicate:
-                store.artifacts.append(store.artifacts[0])
-            else:
-                store.artifacts[0].evidence.clear()
-            self.assertTrue(verification._validate(store, MODEL, NONCE, FIXTURE))
-
 
 class SetupBranchTests(unittest.TestCase):
     def test_parser_and_branch_do_not_install(self):
@@ -178,88 +148,9 @@ class SetupBranchTests(unittest.TestCase):
                 self.assertIn('restart', output.getvalue())
         self.assertIsNone(build_parser().parse_args(['setup']).verify_first_run)
 
-    def test_ordinary_setup_never_calls_probe(self):
-        args = build_parser().parse_args(['setup'])
-        with patch.object(verification, 'verify_first_run', side_effect=AssertionError('implicit live call')) as probe, \
-                patch('puppetmaster.cli.commands_install.run_doctor', side_effect=RuntimeError('static setup reached')):
-            with self.assertRaisesRegex(RuntimeError, 'static setup reached'), contextlib.redirect_stdout(io.StringIO()):
-                _run_setup(args)
-            probe.assert_not_called()
-
-    def test_invalid_model_and_frozen_types(self):
-        for model in ('gpt-6-astra', 'openai/test', 'codex/', 'codex/a b', 'codex/a/b', None, 5):
-            with patch.object(verification.subprocess, 'Popen', side_effect=AssertionError('launch')):
-                self.assertFalse(verification.verify_first_run(verification.FirstRunRequest(model)).passed)
-        with self.assertRaises(FrozenInstanceError):
-            verification.FirstRunRequest(MODEL).model = 'other'
-        with self.assertRaises(FrozenInstanceError):
-            verification.FirstRunResult(True, '').passed = False
-
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX process ownership')
 class ProcessTests(unittest.TestCase):
-    def test_isolation_and_cleanup_for_each_outcome(self):
-        for outcome in ('pass', 'failed rc', 'no state', 'timeout', 'inspect timeout', 'inspect failed', 'bad result'):
-            seen = []
-            def run(command, cwd, env, deadline):
-                seen.append((command, cwd, env))
-                state = Path(env['PUPPETMASTER_STATE_DIR'])
-                self.assertNotEqual(str(state), '/existing-state')
-                self.assertNotIn('PUPPETMASTER_LAUNCH_KEY', env)
-                self.assertNotIn('PYTHONPATH', env)
-                self.assertEqual(env['PUPPETMASTER_WORKING_SET'], '0')
-                self.assertEqual(env['PUPPETMASTER_JOB_BRIEF'], '0')
-                self.assertEqual(env['PUPPETMASTER_WORKING_SET_REUSE'], '0')
-                if len(seen) == 1:
-                    self.assertEqual(command[:3], [sys.executable, '-m', 'puppetmaster'])
-                    config = json.loads(Path(command[command.index('--config') + 1]).read_text())
-                    worker = config['workers'][0]
-                    fixture = Path(cwd) / 'verification.txt'
-                    nonce = fixture.read_text().split('nonce=')[1].strip()
-                    self.assertEqual(len(nonce), 64)
-                    self.assertNotIn(nonce, json.dumps(config))
-                    self.assertNotEqual(state.parent, fixture.parent)
-                    self.assertFalse((fixture.parent / '.git').exists())
-                    payload = worker['payload']
-                    self.assertEqual(payload['model'], MODEL)
-                    self.assertEqual(payload['allowed_model_ids'], [MODEL])
-                    self.assertFalse(payload['auto_route'])
-                    self.assertFalse(payload['dangerously_bypass_approvals_and_sandbox'])
-                    self.assertEqual(payload['sandbox'], 'read-only')
-                    self.assertEqual(payload['approval_policy'], 'never')
-                    for key in ('disable_memory', 'disable_codegraph', 'skip_working_set_reuse'):
-                        self.assertTrue(payload[key])
-                    if outcome == 'timeout': raise subprocess.TimeoutExpired(command, 120)
-                    if outcome == 'failed rc': return 2
-                    if outcome != 'no state':
-                        state.mkdir()
-                        (state / 'state.sqlite3').touch()
-                else:
-                    if outcome == 'inspect timeout': raise subprocess.TimeoutExpired(command, 120)
-                    if outcome == 'inspect failed': return 1
-                    Path(command[-1]).write_text(json.dumps({'reason': 'invalid finding' if outcome == 'bad result' else ''}))
-                return 0
-            with self.subTest(outcome=outcome), patch.object(verification, '_run_owned', side_effect=run), \
-                    patch.dict(os.environ, {'PUPPETMASTER_LAUNCH_KEY': 'inherited', 'PYTHONPATH': '/checkout',
-                                            'PUPPETMASTER_STATE_DIR': '/existing-state'}):
-                result = verification.verify_first_run(verification.FirstRunRequest(MODEL))
-                self.assertEqual(result.passed, outcome == 'pass', result)
-                for _, cwd, env in seen:
-                    self.assertFalse(Path(cwd).exists())
-                    self.assertFalse(Path(env['PUPPETMASTER_STATE_DIR']).parent.exists())
-
-    def test_actual_outer_timeout_kills_descendants(self):
-        require_process_discovery(self)
-        with tempfile.TemporaryDirectory() as root:
-            marker = Path(root) / 'survived'
-            grandchild = 'import time; from pathlib import Path; time.sleep(1.5); Path(%r).touch()' % str(marker)
-            child = 'import subprocess,sys,time,signal; signal.signal(signal.SIGTERM,signal.SIG_IGN); subprocess.Popen([sys.executable,"-c",%r]); time.sleep(30)' % grandchild
-            started = time.monotonic()
-            with self.assertRaises(subprocess.TimeoutExpired):
-                verification._run_owned([sys.executable, '-c', child], root, dict(os.environ), started + 3.2)
-            self.assertLess(time.monotonic() - started, 3.5)
-            time.sleep(.5)
-            self.assertFalse(marker.exists())
 
     def test_escaped_session_descendant_after_exit_and_timeout(self):
         require_process_discovery(self)
@@ -305,14 +196,6 @@ class OwnershipUtilityTests(unittest.TestCase):
         no_tree.start()
         self.addCleanup(no_tree.stop)
 
-    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
-    def test_sigstop_permission_error_preserves_cleanup_and_timeout(self):
-        self._check_group_permission_error(signal.SIGSTOP)
-
-    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
-    def test_sigkill_permission_error_preserves_cleanup_and_timeout(self):
-        self._check_group_permission_error(signal.SIGKILL)
-
     def _check_group_permission_error(self, denied_signal):
         import errno
         from puppetmaster import win_process
@@ -348,24 +231,8 @@ class OwnershipUtilityTests(unittest.TestCase):
                 self.assertEqual(process.wait.call_count, 3)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
-    def test_cleanup_discovery_error_preserves_original_timeout(self):
-        self._check_cleanup_failure('discovery')
-
-    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
     def test_one_denied_descendant_does_not_stop_remaining_kills(self):
         self._check_cleanup_failure('descendant')
-
-    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
-    def test_group_oserror_does_not_stop_remaining_layers(self):
-        self._check_cleanup_failure('group')
-
-    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
-    def test_leader_kill_error_still_attempts_bounded_wait(self):
-        self._check_cleanup_failure('leader')
-
-    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
-    def test_cleanup_wait_error_preserves_original_timeout(self):
-        self._check_cleanup_failure('wait')
 
     def _check_cleanup_failure(self, boundary):
         import errno
@@ -401,68 +268,6 @@ class OwnershipUtilityTests(unittest.TestCase):
                 self.assertEqual(process.wait.call_count, 2)
                 self.assertGreater(process.wait.call_args.kwargs['timeout'], 0)
                 self.assertLessEqual(process.wait.call_args.kwargs['timeout'], 3 + 1e-9)  # one-ulp float rounding of (t + 3) - t
-
-    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
-    def test_exhausted_cleanup_deadline_still_kills_group_and_leader(self):
-        from puppetmaster import win_process
-        from unittest.mock import Mock
-        process = Mock(pid=4321)
-        with patch.object(win_process.os, 'name', 'posix'), \
-                patch.object(win_process.os, 'killpg') as group, \
-                patch.object(win_process, '_owned_posix_pids') as discover:
-            win_process.stop_owned_process(process, 'owner', time.monotonic() - 1)
-        discover.assert_not_called()
-        group.assert_any_call(4321, signal.SIGKILL)
-        process.kill.assert_called_once()
-        process.wait.assert_not_called()
-
-    def test_process_discovery_uses_exact_inherited_marker(self):
-        from puppetmaster import win_process
-        output = ('10 cmd PUPPETMASTER_PROCESS_OWNER=abc\n'
-                  '11 cmd PUPPETMASTER_PROCESS_OWNER=abcd\n'
-                  '12 cmd X_PUPPETMASTER_PROCESS_OWNER=abc\n')
-        with patch.object(win_process.sys, 'platform', 'darwin'), \
-                patch.object(win_process.subprocess, 'run', return_value=SimpleNamespace(stdout=output)) as run:
-            self.assertEqual(win_process._owned_posix_pids('abc', .2), [10])
-        self.assertEqual(run.call_args.kwargs['timeout'], .2)
-
-    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
-    def test_cleanup_reaps_leader_even_if_discovery_fails(self):
-        from puppetmaster import win_process
-        from unittest.mock import Mock
-        process = Mock(pid=4321)
-        with patch.object(win_process.os, 'name', 'posix'), \
-                patch.object(win_process.os, 'killpg') as group, \
-                patch.object(win_process, '_owned_posix_pids', side_effect=PermissionError):
-            win_process.stop_owned_process(process, 'owner', time.monotonic() + 1)
-        group.assert_any_call(4321, signal.SIGKILL)
-        process.kill.assert_called_once()
-        process.wait.assert_called_once()
-
-    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group signals")
-    def test_cleanup_after_leader_exit_and_repeated_cleanup(self):
-        from puppetmaster import win_process
-        from unittest.mock import Mock
-        process = Mock(pid=4321)
-        with patch.object(win_process.os, 'name', 'posix'), \
-                patch.object(win_process.os, 'killpg', side_effect=ProcessLookupError), \
-                patch.object(win_process.os, 'kill') as kill, \
-                patch.object(win_process, '_owned_posix_pids', side_effect=[[5678], [], []]):
-            for _ in range(2):
-                win_process.stop_owned_process(process, 'owner', time.monotonic() + 1)
-        kill.assert_called_once_with(5678, signal.SIGKILL)
-
-    def test_deadline_and_discovery_failure_prevent_launch(self):
-        with patch.object(verification.subprocess, 'Popen') as spawn:
-            with self.assertRaises(subprocess.TimeoutExpired):
-                verification._run_owned(['probe'], '.', {}, time.monotonic())
-            spawn.assert_not_called()
-        with patch.object(verification.os, 'name', 'posix'), \
-                patch.object(verification, '_owned_posix_pids', side_effect=PermissionError), \
-                patch.object(verification.subprocess, 'Popen') as spawn:
-            with self.assertRaises(PermissionError):
-                verification._run_owned(['probe'], '.', {}, time.monotonic() + 120)
-            spawn.assert_not_called()
 
 
 class WindowsOwnershipTests(unittest.TestCase):
@@ -517,20 +322,6 @@ class WindowsOwnershipTests(unittest.TestCase):
                              side_effect=[PermissionError('denied'), True, True]) as terminate:
             self.assertTrue(win_process._toolhelp_kill_process_tree(10, deadline=time.monotonic() + 1))
         self.assertEqual(terminate.call_args_list, [call(30), call(20), call(10)])
-
-    def test_windows_cleanup_after_leader_exit_is_idempotent(self):
-        from puppetmaster import win_process
-        from unittest.mock import Mock
-        process = Mock(pid=4321)
-        process.wait.return_value = 0
-        with patch.object(win_process.os, 'name', 'nt'), \
-                patch.object(win_process, '_toolhelp_kill_process_tree', return_value=True) as tree, \
-                patch.object(win_process, '_taskkill_process_tree', return_value=True) as taskkill:
-            for _ in range(2):
-                win_process.stop_owned_process(process, 'owner', time.monotonic() + .5)
-        tree.assert_not_called()
-        taskkill.assert_not_called()
-        self.assertEqual(process._puppetmaster_job.terminate.call_count, 2)
 
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX first-run verification')

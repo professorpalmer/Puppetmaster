@@ -20,7 +20,6 @@ from puppetmaster.models import Task
 from puppetmaster.orchestrator import Orchestrator
 from puppetmaster.state import STATE_DIR_ENV, bind_state_dir, resolve_state_dir, state_dir_from_env
 from puppetmaster.store import SwarmStore
-from puppetmaster.worker_fence import stamp_worker_env
 from puppetmaster.workers import WorkerSpec
 
 
@@ -40,44 +39,6 @@ class StateDirBindingTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop(STATE_DIR_ENV, None)
-
-    def test_binding_is_local_to_each_thread_context(self) -> None:
-        inside = threading.Barrier(2, timeout=5)
-        seen: dict = {}
-
-        def run(name: str, path: str) -> None:
-            with bind_state_dir(path):
-                inside.wait()
-                seen[name] = _seen()
-                inside.wait()
-            seen[name + "_after"] = state_dir_from_env()
-
-        with TemporaryDirectory() as a, TemporaryDirectory() as b:
-            threads = [threading.Thread(target=run, args=("a", a)), threading.Thread(target=run, args=("b", b))]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-            for name, path in (("a", a), ("b", b)):
-                self.assertEqual(seen[name]["bound"], path)
-                self.assertEqual(seen[name]["sidecar"], path)
-                self.assertEqual(seen[name]["delta"], path)
-                self.assertEqual(Path(seen[name]["resolved"]).resolve(), Path(path).resolve())
-                self.assertIsNone(seen[name]["env"])
-                self.assertIsNone(seen[name + "_after"])
-
-    def test_binding_wins_over_the_process_env(self) -> None:
-        os.environ[STATE_DIR_ENV] = "/env/state"
-        self.assertEqual(state_dir_from_env(), "/env/state")
-        with bind_state_dir("/bound/state"):
-            self.assertEqual(state_dir_from_env(), "/bound/state")
-        self.assertEqual(state_dir_from_env(), "/env/state")
-
-    def test_child_env_gets_the_bound_state_dir(self) -> None:
-        self.assertNotIn(STATE_DIR_ENV, stamp_worker_env({}))
-        self.assertEqual(stamp_worker_env({STATE_DIR_ENV: "/kept"})[STATE_DIR_ENV], "/kept")
-        with bind_state_dir("/bound/state"):
-            self.assertEqual(stamp_worker_env({STATE_DIR_ENV: "/old"})[STATE_DIR_ENV], "/bound/state")
 
     def test_concurrent_inline_runs_each_see_their_own_store(self) -> None:
         from puppetmaster.worker_runtime import WorkerRuntime

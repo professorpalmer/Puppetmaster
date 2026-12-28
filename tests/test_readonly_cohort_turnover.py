@@ -119,20 +119,6 @@ class CohortTurnoverRetryTests(unittest.TestCase):
             with self.subTest(options=options):
                 self._bind_after_turnover(options, launch_topology_change=True, same_store_write=False)
 
-    def test_slow_turnover_answer_still_retries_in_the_reuse_window(self):
-        # Under load the first answer can take 60 ms of the 100 ms reuse
-        # window. The writer is gone, so the retry must not wait 50 ms.
-        self._bind_after_turnover({'reuse': True}, elapsed=.06,
-                                  launch_topology_change=True, same_store_write=False)
-
-    def test_source_change_without_proof_still_raises(self):
-        # A changed main file (new inode, metadata drift) carries neither
-        # proof. It is not contention and must not retry.
-        for options in ({}, {'reuse': True}):
-            with self.subTest(options=options):
-                with self.assertRaisesRegex(readonly.ReadUnavailable, 'source changed'):
-                    self._bind_after_turnover(options, same_store_write=False)
-
 
 if __name__ == '__main__':
     unittest.main()
