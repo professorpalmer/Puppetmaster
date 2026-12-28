@@ -695,8 +695,8 @@ def _stamp_opencode_session_header(
     try:
         if not isinstance(headers, dict) or not _is_opencode_host(url):
             return headers
-        existing = headers.get("x-opencode-session")
-        if existing and str(existing).strip():
+        if any(str(name).lower() == "x-opencode-session" and str(value or "").strip()
+               for name, value in headers.items()):
             return headers
         headers["x-opencode-session"] = _resolve_opencode_session_id(
             session_id=session_id,
@@ -753,7 +753,7 @@ def json_answer(raw: str) -> dict:
     """The JSON object of an answer; each other text is a malformed answer."""
     try:
         answer = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ProviderError("malformed response", reason="malformed_response", body=raw[:8000]) from exc
     if not isinstance(answer, dict):
         raise ProviderError("malformed response", reason="malformed_response", body=raw[:8000])

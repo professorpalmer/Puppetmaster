@@ -40,6 +40,7 @@ class Review2Repairs(unittest.TestCase):
     def test_exact_generator_consumption_before_sort_or_transaction(self):
         fake = StoreContracts()
         fake.validate_job_ref = lambda *args, **kwargs: None
+        fake._precheck = lambda _ref: None
         for operation, limit, make in (
                 (lambda values: fake.request_cancellation(None, 'request', values),
                  _MAX_BINDINGS, lambda index: TaskBinding(str(index), 1, 'lease', 'owner')),

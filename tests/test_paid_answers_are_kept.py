@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import socket
 import tempfile
 import threading
@@ -100,17 +101,33 @@ class PaidAnswerTests(unittest.TestCase):
         for module in (providers, bedrock):
             for given, reason in ((slow, "timeout"), (urllib.error.URLError("refused"), "network_error"),
                                   (b"null", "malformed_response"), (b"[1]", "malformed_response"),
-                                  (b"{", "malformed_response")):
+                                  (b"[" * 100_000, "malformed_response"), (b"{", "malformed_response")):
                 more = {"side_effect": given} if isinstance(given, Exception) else {
                     "side_effect": lambda *_a, body=given, **_k: io.BytesIO(body)}
-                with self.subTest(module=module.__name__, reason=reason, given=given), \
+                with self.subTest(module=module.__name__, reason=reason), \
                         patch("urllib.request.urlopen", **more), self.assertRaises(ProviderError) as bad:
                     post(module)("https://x.example", headers={}, body={}, timeout=1)
                 self.assertEqual(bad.exception.reason, reason)
 
+    def test_openai_answers_without_text(self):
+        from puppetmaster.adapters.openai import OpenAIAdapter
+
+        for choice, result, failure in (
+            ({"message": None, "finish_reason": "stop"}, "degraded", "empty_or_unstructured_openai_result"),
+            ({"message": {"content": ""}, "finish_reason": "content_filter"}, "failed", "unexpected_finish_reason"),
+        ):
+            class Answer(io.BytesIO):
+                getcode = lambda self: 200
+
+            task = Task("j", "r", "look", payload={"openai_api_key": "sk-test", "disable_codegraph": True})
+            with self.subTest(failure=failure), patch(
+                    "urllib.request.urlopen", return_value=Answer(json.dumps({"choices": [choice]}).encode())):
+                receipt = OpenAIAdapter().run(task, "goal", "w")[0].payload
+            self.assertEqual((receipt["result"], receipt["failure"]), (result, failure))
+
     def test_a_limit_for_a_short_time_is_no_spent_quota(self):
         for text, spent in (("quota: 5 per 1.5 seconds", False), ("quota: 5 per 60s", False),
-                            ("quota per 5-minute window", False), ("quota: 2 per 1M tokens", True), ("quota: 2 per 1m input tokens", True), ("quota exceeded for this month", True)):
+                            ("quota per 5-minute window", False), ("quota: 2 per 1M tokens", True), ("quota: 60 requests a minute", False), ("quota: 5 per 60000 ms", False), ("quota: 2 per 1m input tokens", True), ("quota exceeded for this month", True)):
             with self.subTest(text=text):
                 self.assertIs(_is_spent_quota(ProviderError("x", reason="r", status=429, body=text)), spent)
 

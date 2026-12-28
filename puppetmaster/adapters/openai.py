@@ -282,13 +282,12 @@ class OpenAIAdapter:
                 )
             ]
 
-        choices = data.get("choices") or []
-        message = (
-            choices[0].get("message", {}) if isinstance(choices, list) and choices else {}
-        )
+        choices = data.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
         result_text = str(message.get("content") or "").strip()
         finish_reason = (
-            choices[0].get("finish_reason") if isinstance(choices, list) and choices else None
+            choice.get("finish_reason")
         )
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         details = usage.get("prompt_tokens_details")
@@ -338,11 +337,11 @@ class OpenAIAdapter:
                 # Input-inclusive cache reads, priced at the cache rate.
                 **({"tokens_cached": cached_tokens} if cached_tokens is not None else {}),
                 "failure": (
-                    "empty_or_unstructured_openai_result"
+                    "unexpected_finish_reason"
+                    if failed
+                    else "empty_or_unstructured_openai_result"
                     if degraded
                     else None
-                    if not failed
-                    else "unexpected_finish_reason"
                 ),
             },
         )

@@ -91,6 +91,16 @@ def _check_effect_cancellation(c, receipt):
 
 
 class StoreContracts:
+    def _precheck(self, job_ref):
+        """Refuse a job of another store, or of an old one, before a transaction can change the store.
+
+        A store that is bound to this job already needs no such look: the
+        transaction checks it. The look is read-only and can fail while many
+        workers write, and a Stop must work then.
+        """
+        if job_ref.version == 1 or self._incarnation is None or job_ref.incarnation != self._incarnation:
+            self.validate_job_ref(job_ref, strict=True)
+
     def request_cancellation(self, job_ref, request_id, bindings, *, follow=False):
         """Request cooperative stop of exactly these generations, never successors.
 
@@ -99,7 +109,7 @@ class StoreContracts:
         moved forward (see ``_moved_forward``) is stopped at its current binding.
         The receipt has the bindings that were used.
         """
-        self.validate_job_ref(job_ref, strict=True)
+        self._precheck(job_ref)
         _key(request_id)
         bindings = tuple(islice(bindings, _MAX_BINDINGS + 1))
         if len(bindings) > _MAX_BINDINGS:
@@ -169,7 +179,7 @@ class StoreContracts:
 
     def observe_cancellation(self, job_ref, binding, *, cleanup="unknown"):
         """Called after local execution stops; says nothing about remote effects."""
-        self.validate_job_ref(job_ref, strict=True)
+        self._precheck(job_ref)
         if cleanup not in {"unknown", "partial", "local_process_exited"}:
             raise ValueError("invalid cleanup outcome")
         with _transaction(self) as c:

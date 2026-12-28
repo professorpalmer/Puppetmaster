@@ -63,8 +63,9 @@ class FollowStopTests(unittest.TestCase):
 
         for store, job, ref, tasks in self.each_store(1):
             store.claim_task(tasks[0].id, "w", 60)
-            with patch.object(type(store), "job_ref", side_effect=ReadUnavailable("source changed")):
+            with patch("puppetmaster.readonly.connect", side_effect=ReadUnavailable("source changed")):
                 self.assertEqual(store.cut_task(job.id, tasks[0].id)["cancellation_outcome"], "requested")
+                store.observe_cancellation(ref, task_binding(store.get_task_by_id(tasks[0].id)))
             self.assertEqual(store.session_job_ref(job.id), ref)
 
     def test_a_mark_of_an_earlier_try_does_not_stop_a_cut(self) -> None:

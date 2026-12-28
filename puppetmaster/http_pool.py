@@ -193,7 +193,10 @@ def urlopen(req: urllib.request.Request, timeout: Optional[float] = None) -> Any
         reused = False
     conn.response_class = _PooledResponse
     try:
-        conn.request(req.get_method(), path, body=req.data, headers=_request_headers(req))
+        try:
+            conn.request(req.get_method(), path, body=req.data, headers=_request_headers(req))
+        except OSError as exc:  # As urllib does: refused, no such host, time limit of the connect.
+            raise urllib.error.URLError(exc) from exc
         resp = conn.getresponse()
     except BaseException:
         conn.close()
