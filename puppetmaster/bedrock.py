@@ -581,7 +581,7 @@ def _post_bedrock(
     body: dict,
     timeout: int,
 ) -> dict:
-    from puppetmaster.providers import ProviderError, retry_after_seconds
+    from puppetmaster.providers import TIMEOUTS, ProviderError, json_answer, retry_after_seconds
 
     payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
@@ -610,13 +610,11 @@ def _post_bedrock(
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
     except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        # A time limit of the connect comes inside a URLError.
+        if isinstance(getattr(exc, "reason", None), TIMEOUTS):
+            raise ProviderError("request timed out", reason="timeout") from exc
         raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ProviderError(
-            "malformed response", reason="malformed_response", body=raw[:8000]
-        ) from exc
+    return json_answer(raw)
 
 
 def _get_bedrock(
@@ -625,7 +623,7 @@ def _get_bedrock(
     headers: dict,
     timeout: int,
 ) -> dict:
-    from puppetmaster.providers import ProviderError, retry_after_seconds
+    from puppetmaster.providers import TIMEOUTS, ProviderError, json_answer, retry_after_seconds
 
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
@@ -648,13 +646,11 @@ def _get_bedrock(
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
     except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        # A time limit of the connect comes inside a URLError.
+        if isinstance(getattr(exc, "reason", None), TIMEOUTS):
+            raise ProviderError("request timed out", reason="timeout") from exc
         raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ProviderError(
-            "malformed response", reason="malformed_response", body=raw[:8000]
-        ) from exc
+    return json_answer(raw)
 
 
 def _auth_headers_for_request(
@@ -1038,7 +1034,7 @@ def _open_bedrock_event_stream(
     timeout: int,
 ):
     """POST ``body`` and return the raw streaming response for eventstream iteration."""
-    from puppetmaster.providers import ProviderError, retry_after_seconds
+    from puppetmaster.providers import TIMEOUTS, ProviderError, json_answer, retry_after_seconds
 
     payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
@@ -1066,6 +1062,9 @@ def _open_bedrock_event_stream(
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
     except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        # A time limit of the connect comes inside a URLError.
+        if isinstance(getattr(exc, "reason", None), TIMEOUTS):
+            raise ProviderError("request timed out", reason="timeout") from exc
         raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
 
 

@@ -582,6 +582,9 @@ class AssistantTurn:
     reasoning_content: Optional[str] = None
 
 
+TIMEOUTS = (socket.timeout, TimeoutError)
+
+
 class ProviderError(Exception):
     """A provider failure with both raw diagnostics and a canonical category."""
 
@@ -739,11 +742,22 @@ def _post_json(url: str, *, headers: dict, body: dict, timeout: int) -> dict:
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
     except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        # A time limit of the connect comes inside a URLError.
+        if isinstance(getattr(exc, "reason", None), TIMEOUTS):
+            raise ProviderError("request timed out", reason="timeout") from exc
         raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
+    return json_answer(raw)
+
+
+def json_answer(raw: str) -> dict:
+    """The JSON object of an answer; each other text is a malformed answer."""
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
+        answer = json.loads(raw)
+    except ValueError as exc:
         raise ProviderError("malformed response", reason="malformed_response", body=raw[:8000]) from exc
+    if not isinstance(answer, dict):
+        raise ProviderError("malformed response", reason="malformed_response", body=raw[:8000])
+    return answer
 
 
 def _http_error_message(status: int, body: str) -> str:
@@ -1260,6 +1274,9 @@ def _open_stream(url: str, *, headers: dict, body: dict, timeout: int):
     except (socket.timeout, TimeoutError) as exc:
         raise ProviderError("request timed out", reason="timeout") from exc
     except (OSError, http.client.HTTPException) as exc:  # a refused, dropped or cut connection
+        # A time limit of the connect comes inside a URLError.
+        if isinstance(getattr(exc, "reason", None), TIMEOUTS):
+            raise ProviderError("request timed out", reason="timeout") from exc
         raise ProviderError(str(exc) or type(exc).__name__, reason="network_error") from exc
 
 

@@ -262,7 +262,7 @@ class OpenAIAdapter:
             data = json.loads(raw_body)
             if not isinstance(data, dict):
                 raise ValueError("the answer is no JSON object")
-        except json.JSONDecodeError:
+        except ValueError:
             return [
                 verification_artifact(
                     task=task,

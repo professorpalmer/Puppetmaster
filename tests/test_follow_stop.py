@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from puppetmaster.models import AgentRun, Task, TaskStatus
+from puppetmaster.models import AgentRun, JobStatus, Task, TaskStatus
 from puppetmaster.store_contracts import _moved_forward, task_binding
 from puppetmaster.store_factory import create_store
 
@@ -85,6 +85,12 @@ class FollowStopTests(unittest.TestCase):
             self.assertEqual(store.cut_task(job.id, tasks[1].id, request_id="same")["outcome"], "conflict")
             self.assertEqual(store.cut_task(job.id, tasks[1].id)["outcome"], "observed")
             self.assertEqual(store.get_task_by_id(tasks[1].id).status, TaskStatus.SKIPPED)
+
+    def test_a_cut_in_a_job_that_ended_leaves_no_mark(self) -> None:
+        for store, job, _ref, tasks in self.each_store(1):
+            store.update_job_status(job.id, JobStatus.COMPLETE)
+            self.assertEqual(store.cut_task(job.id, tasks[0].id)["outcome"], "already_terminal")
+            self.assertNotIn("failure_cut", store.get_task_by_id(tasks[0].id).payload)
 
     def test_a_task_that_ended_and_was_reset_is_a_successor(self) -> None:
         for store, job, ref, tasks in self.each_store(1):

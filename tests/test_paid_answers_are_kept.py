@@ -94,9 +94,23 @@ class PaidAnswerTests(unittest.TestCase):
             list(providers._iter_sse_data(reads(None)))
         self.assertEqual(lost.exception.reason, "network_error")
 
+    def test_an_answer_that_is_no_object_and_a_slow_connect(self):
+        post = lambda module: (module._post_json if module is providers else module._post_bedrock)
+        slow = urllib.error.URLError(socket.timeout("timed out"))
+        for module in (providers, bedrock):
+            for given, reason in ((slow, "timeout"), (urllib.error.URLError("refused"), "network_error"),
+                                  (b"null", "malformed_response"), (b"[1]", "malformed_response"),
+                                  (b"{", "malformed_response")):
+                more = {"side_effect": given} if isinstance(given, Exception) else {
+                    "side_effect": lambda *_a, body=given, **_k: io.BytesIO(body)}
+                with self.subTest(module=module.__name__, reason=reason, given=given), \
+                        patch("urllib.request.urlopen", **more), self.assertRaises(ProviderError) as bad:
+                    post(module)("https://x.example", headers={}, body={}, timeout=1)
+                self.assertEqual(bad.exception.reason, reason)
+
     def test_a_limit_for_a_short_time_is_no_spent_quota(self):
         for text, spent in (("quota: 5 per 1.5 seconds", False), ("quota: 5 per 60s", False),
-                            ("quota per 5-minute window", False), ("quota: 2 per 1M tokens", True), ("quota exceeded for this month", True)):
+                            ("quota per 5-minute window", False), ("quota: 2 per 1M tokens", True), ("quota: 2 per 1m input tokens", True), ("quota exceeded for this month", True)):
             with self.subTest(text=text):
                 self.assertIs(_is_spent_quota(ProviderError("x", reason="r", status=429, body=text)), spent)
 
