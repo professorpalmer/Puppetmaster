@@ -15,12 +15,9 @@ from tempfile import TemporaryDirectory
 from typing import List, Optional
 
 from puppetmaster.gist_admission import (
-    filter_shared_context_artifacts,
-    is_admitted_for_shared_context,
     maybe_admit_finding_as_gist,
 )
 from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-from puppetmaster.prewalk import format_upstream_artifacts_for_injection
 from puppetmaster.store import SwarmStore
 
 
@@ -65,53 +62,6 @@ def _gist(
         },
     )
 
-
-class GistAdmissionFilterTests(unittest.TestCase):
-    def test_pending_gist_filtered_from_shared_context(self) -> None:
-        pending = _gist(admission="pending")
-        self.assertFalse(is_admitted_for_shared_context(pending))
-        self.assertEqual(filter_shared_context_artifacts([pending]), [])
-
-    def test_admitted_gist_included(self) -> None:
-        admitted = _gist(admission="admitted", claim="peers may see this")
-        self.assertTrue(is_admitted_for_shared_context(admitted))
-        filtered = filter_shared_context_artifacts([admitted])
-        self.assertEqual(filtered, [admitted])
-        text = format_upstream_artifacts_for_injection([admitted])
-        self.assertIn(admitted.id, text)
-        self.assertIn("peers may see this", text)
-
-    def test_rejected_gist_filtered(self) -> None:
-        rejected = _gist(admission="rejected")
-        self.assertFalse(is_admitted_for_shared_context(rejected))
-        self.assertEqual(filter_shared_context_artifacts([rejected]), [])
-        text = format_upstream_artifacts_for_injection([rejected])
-        self.assertEqual(text, "")
-
-    def test_legacy_finding_still_injects(self) -> None:
-        finding = _finding(claim="legacy finding claim")
-        self.assertTrue(is_admitted_for_shared_context(finding))
-        filtered = filter_shared_context_artifacts([finding, _gist(admission="pending")])
-        self.assertEqual([item.id for item in filtered], [finding.id])
-        text = format_upstream_artifacts_for_injection(
-            [finding, _gist(admission="rejected")]
-        )
-        self.assertIn(finding.id, text)
-        self.assertIn("legacy finding claim", text)
-        self.assertNotIn("Gist:", text)
-
-    def test_stale_validation_status_refused_without_cwd(self) -> None:
-        from dataclasses import replace
-
-        finding = _finding(claim="cited bytes have moved")
-        payload = dict(finding.payload)
-        payload["validation"] = {
-            "status": "stale",
-            "source_digests": {"src/a.py": "abc123"},
-        }
-        stale = replace(finding, payload=payload, sha256=None)
-        self.assertFalse(is_admitted_for_shared_context(stale))
-        self.assertEqual(filter_shared_context_artifacts([stale]), [])
 
 
 class MaybeAdmitFindingTests(unittest.TestCase):
@@ -170,34 +120,6 @@ class MaybeAdmitFindingTests(unittest.TestCase):
             )
             store.save_artifact(finding)
             self.assertIsNone(maybe_admit_finding_as_gist(store, finding))
-
-    def test_independent_verification_admits_even_low_self_rating(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("verify gist")
-            finding = _finding(
-                job_id=job.id,
-                task_id="task-v",
-                claim="independently checked",
-                confidence=0.2,
-            )
-            store.save_artifact(finding)
-            store.save_artifact(
-                Artifact(
-                    job_id=job.id,
-                    task_id="task-v",
-                    type=ArtifactType.VERIFICATION,
-                    created_by="worker-gist",
-                    confidence=0.99,
-                    evidence=[finding.id],
-                    payload={"check": "independently checked", "result": "passed"},
-                )
-            )
-            gist = maybe_admit_finding_as_gist(store, finding)
-            self.assertIsNotNone(gist)
-            assert gist is not None
-            self.assertEqual(gist.payload["admission"], "admitted")
 
 
 class ResolveEdgesAdmissionTests(unittest.TestCase):

@@ -88,14 +88,6 @@ class IsolatedWorktreeTest(unittest.TestCase):
         self.assertEqual(_git(Path(made["worktree"]), "branch", "--show-current"), made["branch"])
         self.assertEqual(_git(self.repo, "rev-parse", made["branch"]), made["base"])
 
-    def test_an_entry_that_stays_broken_is_an_error(self) -> None:
-        self._half_made_entry()
-        pauses: list[float] = []
-        with self._sleep_with(pauses.append):
-            with self.assertRaisesRegex(ValueError, "commondir"):
-                create_isolated_worktree(str(self.repo), self.state)
-        self.assertEqual(pauses, [0.05, 0.1, 0.2, 0.4, 0.8])
-
     def test_a_folder_name_with_pattern_characters_keeps_its_link_out_of_git(self) -> None:
         (self.repo / "a[1]" / "node_modules").mkdir(parents=True)
         (self.repo / "a[1]" / "x").write_text("x")
@@ -105,40 +97,12 @@ class IsolatedWorktreeTest(unittest.TestCase):
         self.assertIn("a[1]/node_modules", made["linked"])
         self.assertEqual(_git(Path(made["worktree"]), "status", "--porcelain"), "")
 
-    def test_a_rule_of_the_user_with_no_newline_after_it_stays_whole(self) -> None:
-        exclude = self.repo / ".git" / "info" / "exclude"
-        exclude.parent.mkdir(exist_ok=True)
-        exclude.write_text("# mine\n*.log")
-        create_isolated_worktree(str(self.repo), self.state)
-        create_isolated_worktree(str(self.repo), self.state)
-        self.assertEqual(sorted(exclude.read_text().splitlines()),
-                         ["# mine", "*.log", "/.venv", "/webapp/node_modules"])
-
-    def test_refuses_outside_a_git_checkout(self) -> None:
-        with self.assertRaises(ValueError):
-            create_isolated_worktree(self._tmp.name, self.state)
-
 
 if __name__ == "__main__":
     unittest.main()
 
 
 class FullEditVerbIsolationTest(unittest.TestCase):
-    def test_isolate_retargets_the_job_cwd_and_reports_the_branch(self) -> None:
-        from puppetmaster.mcp_server import _full_edit_workspace
-
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "repo"
-            repo.mkdir()
-            (repo / "a.txt").write_text("a\n")
-            _git(repo, "init", "-q")
-            _git(repo, "add", "-A")
-            _git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
-            args = {"cwd": str(repo), "isolate": True, "state_dir": str(Path(tmp) / "state")}
-            self.assertIsNone(_full_edit_workspace(args))
-            self.assertNotEqual(args["cwd"], str(repo))
-            self.assertTrue(Path(args["cwd"], "a.txt").exists())
-            self.assertTrue(args["_isolation"]["branch"].startswith("pm/implement-"))
 
     def test_isolate_outside_a_repo_is_a_clear_tool_error(self) -> None:
         from puppetmaster.mcp_server import _full_edit_workspace

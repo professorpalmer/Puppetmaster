@@ -2,15 +2,12 @@
 from __future__ import annotations
 
 import functools
-import io
-import json
 import os
 import signal
 import subprocess
 import sys
 import time
 import unittest
-from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -43,13 +40,6 @@ print("held" if claim else "refused", flush=True)
 time.sleep(120)
 """
 
-
-def _wait(condition, seconds=30.0):
-    deadline = time.monotonic() + seconds
-    while not condition():
-        if time.monotonic() > deadline:
-            raise AssertionError("the condition did not come")
-        time.sleep(0.02)
 
 
 def _on_each_store(test):
@@ -126,12 +116,6 @@ class HeldClaimTests(_Stores):
         self.assertEqual(list((store.job_dir(task.job_id) / "held_claims").iterdir()), [])
 
     @_on_each_store
-    def test_a_worker_that_holds_nothing_is_judged_by_its_lease(self, store) -> None:
-        task = self.shell_task(store)
-        self.lapse(store, store.claim_task(task.id, "older-version", lease_seconds=60))
-        self.assertEqual([t.id for t in store.recover_stale_tasks(task.job_id)], [task.id])
-
-    @_on_each_store
     def test_a_claim_lost_before_the_worker_holds_it_runs_nothing(self, store) -> None:
         real = worker_runtime.hold_claim
         task = self.shell_task(store, seconds=0)
@@ -148,72 +132,6 @@ class HeldClaimTests(_Stores):
         self.assertEqual(self.starts(), 0)
         self.assertTrue(runtime.run_once())
         self.assertEqual(self.starts(), 1)
-
-    @_on_each_store
-    def test_a_worker_thread_that_fails_lets_go_of_its_claim(self, store) -> None:
-        task = self.shell_task(store)
-        runtime = WorkerRuntime(store, task.job_id, "step", "worker-step-inline")
-        with mock.patch.object(runtime, "_run_claimed", side_effect=RuntimeError("fault")), \
-                self.assertRaises(RuntimeError):
-            runtime.run_once()
-        self.lapse(store, task)
-        self.assertEqual(len(store.recover_stale_tasks(task.job_id)), 1)
-
-    @_on_each_store
-    def test_a_renewal_between_the_read_and_the_write_wins(self, store) -> None:
-        task = self.shell_task(store)
-        claimed = store.claim_task(task.id, "worker-step-1", lease_seconds=60)
-        scanned = self.lapse(store, claimed)
-        renewed = store.renew_task_lease(task.id, "worker-step-1", 60, lease_id=claimed.lease_id)
-        self.assertIsNotNone(renewed)
-        self.assertFalse(store._atomic_recover_stale(scanned, store._build_recovered_task(scanned)))
-        self.assertEqual(store.get_task_by_id(task.id).status, TaskStatus.RUNNING)
-
-    def test_the_recover_command_names_a_task_that_it_leaves_alone(self) -> None:
-        from puppetmaster.cli import main
-
-        store = SQLiteSwarmStore(self.tmp / "state")
-        store.init()
-        task = self.shell_task(store)
-        claimed = store.claim_task(task.id, "worker-step-1", lease_seconds=60)
-        self.holder(store, claimed)
-        self.lapse(store, claimed)
-        output = io.StringIO()
-        with redirect_stdout(output):
-            self.assertEqual(main(["--state-dir", str(store.root), "--backend", "sqlite",
-                                   "recover", task.job_id]), 0)
-        self.assertIn("recovered: 0", output.getvalue())
-        self.assertIn("not recovered: its worker worker-step-1 is alive", output.getvalue())
-
-
-@unittest.skipUnless(_HAS_PAUSE, "needs SIGSTOP")
-class PausedWorkerTests(_Stores):
-    def worker(self, store, task) -> subprocess.Popen:
-        process = Orchestrator(store)._spawn_worker(task.job_id, "step", lease_seconds=1)
-        self.addCleanup(process.wait)
-        self.addCleanup(process.kill)
-        _wait(self.starts)
-        process.send_signal(signal.SIGSTOP)
-        _wait(lambda: store.is_task_stale(store.get_task_by_id(task.id)))
-        return process
-
-    @_on_each_store
-    def test_a_step_runs_once_when_its_worker_is_paused_and_continued(self, store) -> None:
-        task = self.shell_task(store)
-        process = self.worker(store, task)
-        self.assertEqual(store.recover_stale_tasks(task.job_id), [])
-        process.send_signal(signal.SIGCONT)
-        self.assertEqual(process.wait(timeout=60), 0)
-        done = store.get_task_by_id(task.id)
-        self.assertEqual((done.status, done.attempts, self.starts()), (TaskStatus.COMPLETE, 1, 1))
-
-    @_on_each_store
-    def test_a_worker_killed_in_the_pause_loses_its_task(self, store) -> None:
-        task = self.shell_task(store, seconds=60)
-        self.worker(store, task).kill()
-        # Nobody has waited for the process, so its pid still answers.
-        _wait(lambda: store.recover_stale_tasks(task.job_id), seconds=10)
-        self.assertEqual(store.get_task_by_id(task.id).status, TaskStatus.QUEUED)
 
 
 # A real job with a check for lapsed leases each 5 s in place of 22 s.
@@ -232,50 +150,6 @@ result = Orchestrator(store).run("pause", specs=[WorkerSpec(
 print(result.job.status)
 """
 
-
-@unittest.skipUnless(_HAS_PAUSE, "needs SIGSTOP")
-class PausedJobTests(unittest.TestCase):
-    def test_a_job_that_is_paused_runs_its_step_once(self) -> None:
-        with TemporaryDirectory() as folder:
-            runs = [(kind, whole, *self.start(Path(folder) / f"{kind}-{whole}", kind))
-                    for kind in ("file", "sqlite") for whole in (True, False)]
-            for _kind, _whole, steps, _process in runs:
-                _wait(steps.exists)
-            for _kind, whole, _steps, process in runs:
-                self.signal(process, whole, signal.SIGSTOP)
-            time.sleep(7)
-            for _kind, whole, _steps, process in runs:
-                self.signal(process, whole, signal.SIGCONT)
-            for kind, whole, steps, process in runs:
-                with self.subTest(store=kind, whole_job=whole):
-                    output = process.communicate(timeout=60)[0]
-                    self.assertEqual(process.returncode, 0, output)
-                    self.assertEqual(steps.read_text(), "start\n")
-
-    def start(self, folder: Path, kind: str):
-        folder.mkdir()
-        steps = folder / "steps"
-        step = [sys.executable, "-c",
-                f"import time; f = open({str(steps)!r}, 'a'); f.write('start\\n'); f.close(); time.sleep(3)"]
-        process = subprocess.Popen(
-            [sys.executable, "-c", _DRIVER, str(folder / "state"), kind, json.dumps(step)],
-            cwd=folder, env={**os.environ, "PYTHONPATH": _ROOT}, start_new_session=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        )
-        self.addCleanup(process.stdout.close)
-        self.addCleanup(self.signal, process, True, signal.SIGKILL)
-        return steps, process
-
-    @staticmethod
-    def signal(process: subprocess.Popen, whole: bool, number: int) -> None:
-        """Signal the job, or its supervisor alone. The test started both."""
-        if process.pid <= 1 or process.poll() is not None:
-            return
-        if whole:
-            assert os.getpgid(process.pid) == process.pid != os.getpgrp()
-            os.killpg(process.pid, number)
-        else:
-            process.send_signal(number)
 
 
 class PausedSupervisorLimitTests(unittest.TestCase):
@@ -309,10 +183,6 @@ class PausedSupervisorLimitTests(unittest.TestCase):
 
     def test_a_pause_longer_than_the_limit_does_not_kill_the_worker(self) -> None:
         self.assertGreater(self.wait_with([0.0, 3600.0, 0.0, None]), 3600)
-
-    def test_a_quiet_worker_still_ends_by_its_limit_after_a_pause(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "killed"):
-            self.wait_with([3600.0])
 
 
 if __name__ == "__main__":

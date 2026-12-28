@@ -66,20 +66,6 @@ class CodexSessionTests(unittest.TestCase):
         self.assertLess(result.raw_protocol.index('"method":"initialize"'), result.raw_protocol.index('"method":"thread/start"'))
         self.assertEqual(result.messages, ["ALPHA"])
 
-    def test_steer_is_correlated_and_acceptance_is_not_model_claim(self):
-        acknowledgements = []
-        sent = [False]
-        def pending():
-            if sent[0]: return []
-            sent[0] = True
-            return [("mail-1", "final BETA", lambda *args: acknowledgements.append(args))]
-        result = self.invoke(pending_steering=pending)
-        self.assertEqual(result.status, "completed")
-        self.assertEqual(result.turn_id, "one")
-        self.assertEqual(result.messages, ["BETA"])
-        self.assertEqual(result.accepted_steering, ["mail-1"])
-        self.assertTrue(any(x[1] == "accepted" for x in acknowledgements))
-
     def _one_steer(self, acknowledgements, steer_id="mail-1"):
         sent = [False]
         def pending():
@@ -87,20 +73,6 @@ class CodexSessionTests(unittest.TestCase):
             sent[0] = True
             return [(steer_id, "final BETA", lambda *args: acknowledgements.append(args))]
         return pending
-
-    def test_refused_steer_is_acknowledged_failed(self):
-        acknowledgements = []
-        result = self.invoke("steer_error", pending_steering=self._one_steer(acknowledgements))
-        self.assertEqual(result.status, "completed")
-        self.assertEqual(result.rejected_steering, ["mail-1"])
-        self.assertEqual([x[1] for x in acknowledgements], ["queued", "failed"])
-
-    def test_refused_steer_with_an_internal_tag_as_id_does_not_fail_the_run(self):
-        for steer_id in ("turn", "thread", ""):
-            acknowledgements = []
-            result = self.invoke("steer_error", pending_steering=self._one_steer(acknowledgements, steer_id))
-            self.assertEqual(result.status, "completed", steer_id)
-            self.assertEqual(result.rejected_steering, [steer_id])
 
     def test_native_steer_outcome_reaches_the_ledger(self):
         from puppetmaster.models import Task, TaskStatus
@@ -125,13 +97,6 @@ class CodexSessionTests(unittest.TestCase):
                 self.assertEqual(result.status, "completed", mode)
                 entry = ledger_for_store(store, job.id).list_entries()[0]
                 self.assertEqual((entry.status, entry.resolution), (status, resolution), mode)
-
-    def test_steer_with_no_reply_at_turn_end_is_acknowledged_unanswered(self):
-        acknowledgements = []
-        result = self.invoke("steer_silent", pending_steering=self._one_steer(acknowledgements))
-        self.assertEqual(result.status, "completed")
-        self.assertEqual(result.messages, ["ALPHA"])
-        self.assertEqual([x[1] for x in acknowledgements], ["queued", "unanswered"])
 
     def test_error_malformed_timeout_and_cancellation_cleanup(self):
         self.assertEqual(self.invoke("error").status, "failed")

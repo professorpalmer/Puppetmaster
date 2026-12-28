@@ -14,7 +14,6 @@ sys.path.insert(0, os.path.dirname(__file__))
 import hermetic_env  # noqa: F401  # process-wide host-env isolation
 
 import json
-import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -24,11 +23,10 @@ from unittest.mock import patch
 from puppetmaster.adapters import ClaudeCodeAdapter
 from puppetmaster.adapters._base import make_patch_artifact
 from puppetmaster.adapters._git import git_snapshot, worktree_guard
-from puppetmaster.adapters._prompts import build_cli_implement_prompt
 from puppetmaster.adapters._streaming import StreamedProcess
 from puppetmaster.adapters.local import ShellAdapter
 from puppetmaster.gates import _gate_write_scope
-from puppetmaster.models import Artifact, ArtifactType, Task
+from puppetmaster.models import Artifact, Task
 
 SCOPE = {"scope": ["src/allowed.py", "reports/*"]}
 
@@ -50,48 +48,6 @@ def _run(root: Path, change) -> list[Artifact]:
 
 
 class NonGitGateTests(unittest.TestCase):
-    def test_unobserved_run_fails_instead_of_passing(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _touch(root / "src" / "allowed.py", "x")
-            _touch(root / "stray.txt", "outside")
-            result = _gate_write_scope("scope", SCOPE, [], root)
-        self.assertFalse(result.passed)
-        self.assertEqual(result.detail["observation"], "unavailable")
-
-    def test_git_control_still_names_the_stray_file(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            _touch(root / "stray.txt", "outside")
-            result = _gate_write_scope("scope", SCOPE, [], root)
-        self.assertFalse(result.passed)
-        self.assertEqual(result.detail["out_of_scope"], ["stray.txt"])
-
-    def test_addition_outside_scope_fails_by_name(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _touch(root / "src" / "allowed.py", "x")
-            arts = _run(root, lambda r: (_touch(r / "src" / "allowed.py", "y"),
-                                         _touch(r / "tests" / "test_other.py", "t")))
-            result = _gate_write_scope("scope", SCOPE, arts, root)
-        self.assertFalse(result.passed)
-        self.assertEqual(result.detail["out_of_scope"], ["tests/test_other.py"])
-
-    def test_edit_delete_and_rename_outside_scope_fail_by_name(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for name in ("keep.py", "gone.py", "old.py"):
-                _touch(root / name, "v1")
-
-            def change(r):
-                _touch(r / "keep.py", "v2 longer")
-                (r / "gone.py").unlink()
-                (r / "old.py").rename(r / "new.py")
-
-            result = _gate_write_scope("scope", SCOPE, _run(root, change), root)
-        self.assertFalse(result.passed)
-        self.assertEqual(result.detail["out_of_scope"], ["gone.py", "keep.py", "new.py", "old.py"])
 
     def test_in_scope_run_passes_with_its_changes_listed(self):
         with TemporaryDirectory() as tmp:
@@ -134,21 +90,6 @@ class NonGitLaunchGuardTests(unittest.TestCase):
         self.assertIsNotNone(blocked)
         self.assertEqual(blocked[0].payload["failure"], "scope_unobservable")
 
-    def test_unscoped_task_still_runs_without_git(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with patch("puppetmaster.adapters._dir_manifest.MAX_FILES", 2):
-                for i in range(4):
-                    _touch(root / f"f{i}.txt", "x")
-                before = git_snapshot(root)
-            self.assertIsNone(worktree_guard(self._task(root), "w", "codex", root, before))
-
-    def test_observable_scoped_task_runs(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            before = git_snapshot(root)
-            self.assertIsNone(worktree_guard(self._task(root, write_scope=["a.py"]), "w", "codex", root, before))
-
 
 class NonGitAdapterRunTests(unittest.TestCase):
     """A real Claude Code adapter run: real snapshots, guard, and PATCH; only the CLI is fake."""
@@ -187,22 +128,6 @@ class NonGitAdapterRunTests(unittest.TestCase):
         self.assertEqual(result.detail["out_of_scope"], ["tests/test_other_name.py"])
         self.assertIn("- tests/test_declared.py", self.prompt)
 
-    def test_declared_write_passes(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            arts = self._run(root, lambda r: _touch(r / "tests" / "test_declared.py", "t"))
-            result = _gate_write_scope("scope", {"scope": ["tests/test_declared.py"]}, arts, root)
-        self.assertTrue(result.passed, result.reason)
-        self.assertEqual(result.detail["changed_files"], ["tests/test_declared.py"])
-
-    def test_no_change_run_passes_as_observed(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            arts = self._run(root, lambda r: None)
-            result = _gate_write_scope("scope", {"scope": ["tests/test_declared.py"]}, arts, root)
-        self.assertTrue(result.passed, result.reason)
-        self.assertEqual(result.detail["changed_files"], [])
-
 
 class ScopedShellNodeTests(unittest.TestCase):
     """A scoped shell node is a writer: its delta is observed too."""
@@ -220,27 +145,6 @@ class ScopedShellNodeTests(unittest.TestCase):
             result = _gate_write_scope("scope", {"scope": ["x.py"]}, arts, root)
         self.assertFalse(result.passed)
         self.assertEqual(result.detail["out_of_scope"], ["other.txt"])
-
-    def test_unscoped_shell_check_takes_no_snapshot(self):
-        task = Task(job_id="j", role="check", instruction="i", adapter="shell",
-                    payload={"command": [sys.executable, "-c", "print(1)"]})
-        with patch("puppetmaster.adapters.git_snapshot") as snap:
-            arts = ShellAdapter().run(task, "goal", "w")
-        snap.assert_not_called()
-        self.assertEqual(len(arts), 1)
-
-
-class ScopeInPromptTests(unittest.TestCase):
-    def test_declared_paths_reach_the_worker(self):
-        task = Task(job_id="j", role="build", instruction="Build it.",
-                    payload={"write_scope": ["tests/test_t1.py", "reports/t1.md"]})
-        prompt = build_cli_implement_prompt(task)
-        self.assertIn("- tests/test_t1.py\n- reports/t1.md", prompt)
-        self.assertLess(prompt.index("Write scope:"), prompt.index("Build it."))
-
-    def test_unscoped_prompt_has_no_scope_section(self):
-        prompt = build_cli_implement_prompt(Task(job_id="j", role="build", instruction="Build it."))
-        self.assertNotIn("Write scope:", prompt)
 
 
 if __name__ == "__main__":

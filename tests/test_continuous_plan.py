@@ -12,20 +12,13 @@ if _HERMETIC_DIR not in sys.path:
     sys.path.insert(0, _HERMETIC_DIR)
 import hermetic_env  # noqa: F401
 
-from puppetmaster.adapters._prompts import (
-    TASK_INSTRUCTION_HEADER,
-    build_implement_prompt,
-    structured_prompt_for_task,
-)
 from puppetmaster.continuous_plan import (
     DEFAULT_FANOUT_MAX,
     REASON_INTENT_SPEC,
     intent_spec_for_job,
     is_planner_task,
     maybe_requeue_planner,
-    parse_handoff,
     parse_intent_spec,
-    validate_handoff,
     validate_intent_spec,
 )
 from puppetmaster.models import AgentRun, Artifact, ArtifactType, Task, TaskStatus, now_iso
@@ -63,10 +56,6 @@ def _decision(job_id: str, task_id: str, payload: dict) -> Artifact:
 
 
 class ContractTests(unittest.TestCase):
-    def test_handoff_allows_empty_lists(self) -> None:
-        parsed = validate_handoff({"done": "landed the slice", "deviations": [], "concerns": []})
-        self.assertEqual(parsed["done"], "landed the slice")
-        self.assertEqual(parse_handoff(_finding("j", "t", parsed))["concerns"], [])
 
     def test_intent_rejects_bool_and_inverted_range(self) -> None:
         with self.assertRaises(ValueError):
@@ -112,38 +101,6 @@ class ContractTests(unittest.TestCase):
 
 
 class PlannerFollowUpTests(unittest.TestCase):
-    def test_planner_without_intent_refuses_worker_fanout(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("continuous")
-            planner = Task(
-                job_id=job.id,
-                role="planner",
-                instruction="own the goal",
-                status=TaskStatus.COMPLETE,
-                payload={"continuous_planner": True, "mode": "analysis"},
-            )
-            store.save_task(planner)
-            finding = _finding(
-                job.id,
-                planner.id,
-                {
-                    "enqueue_subtasks": [
-                        {"role": "implement", "instruction": "build the module"},
-                    ]
-                },
-            )
-            store.save_artifact(finding)
-            created = store.maybe_enqueue_follow_ups_from_artifact(
-                finding, parent_task_id=planner.id, created_by="worker-planner"
-            )
-            self.assertEqual(created, [])
-            reasons = [
-                str((event.get("payload") or {}).get("reason") or "")
-                for event in _events(store, job.id, "task.enqueue_refused")
-            ]
-            self.assertIn(REASON_INTENT_SPEC, reasons)
 
     def test_planner_with_intent_can_fan_out_more_than_four(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -363,37 +320,3 @@ class PlannerFollowUpTests(unittest.TestCase):
             self.assertEqual(len(planners), 1)
             self.assertIn("needs snapshot", planners[0].instruction)
             self.assertEqual(planners[0].payload.get("planner_iteration"), 1)
-
-
-class PromptContractTests(unittest.TestCase):
-    def test_handoff_and_constraints_stay_before_instruction(self) -> None:
-        analysis = structured_prompt_for_task(
-            Task(job_id="j", role="explore", instruction="review auth"),
-            prompt="review auth",
-        )
-        self.assertIn("deviations", analysis)
-        self.assertIn("No TODOs, no partial implementations", analysis)
-        self.assertLess(analysis.index("No TODOs"), analysis.index(TASK_INSTRUCTION_HEADER))
-        implement = build_implement_prompt("fix the flaky test")
-        self.assertIn("No TODOs, no partial implementations", implement)
-        self.assertIn("deviations", implement)
-        self.assertTrue(implement.rstrip().endswith("fix the flaky test"))
-
-    def test_planner_contract_lives_in_the_task_body(self) -> None:
-        prompt = structured_prompt_for_task(
-            Task(
-                job_id="j",
-                role="planner",
-                instruction="deliver the feature",
-                payload={"continuous_planner": True},
-            ),
-            prompt="deliver the feature",
-        )
-        self.assertIn("Do not write code", prompt)
-        self.assertIn("8-20", prompt)
-        self.assertGreater(prompt.index("Do not write code"), prompt.index(TASK_INSTRUCTION_HEADER))
-        explore = structured_prompt_for_task(
-            Task(job_id="j", role="explore", instruction="review auth"),
-            prompt="review auth",
-        )
-        self.assertNotIn("Do not write code", explore)

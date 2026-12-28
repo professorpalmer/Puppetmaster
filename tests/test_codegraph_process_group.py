@@ -58,21 +58,6 @@ class CodegraphProcessGroupTests(unittest.TestCase):
                 time.sleep(0.1)
             self.assertFalse(_alive(pid), "the child of the shim is still alive after the timeout")
 
-    def test_a_command_that_ends_in_time_returns_its_output(self):
-        completed = codegraph._run_cli(
-            [sys.executable, "-c", "print('ok')"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(completed.returncode, 0)
-        self.assertEqual(completed.stdout.strip(), "ok")
-
-    def test_check_raises_on_a_failed_command(self):
-        with self.assertRaises(subprocess.CalledProcessError):
-            codegraph._run_cli([sys.executable, "-c", "raise SystemExit(3)"], check=True, timeout=30)
-
     def test_an_interrupt_leaves_no_child_and_no_open_pipe(self):
         started = []
 

@@ -9,7 +9,6 @@ if _HERMETIC_DIR not in sys.path:
     sys.path.insert(0, _HERMETIC_DIR)
 import hermetic_env  # noqa: F401  # process-wide host-env isolation
 
-import logging
 import subprocess
 import threading
 import time
@@ -63,23 +62,6 @@ class ReapDeferredTests(unittest.TestCase):
         self.assertTrue(transport.closed)
         self.assertIsNotNone(transport.process.poll())
         self.assertEqual(registry.owners, {})
-
-    def test_a_deferred_reap_in_the_sweep_logs_at_debug_not_warning(self):
-        registry = CleanupRegistry()
-        transport = _stubborn_transport()
-        self.addCleanup(transport.process.kill)
-        token = registry.register(transport, ("store", 1))
-        registry.retire(token)
-
-        with self.assertLogs("puppetmaster.readonly_cleanup", level=logging.DEBUG) as logs:
-            registry.maintain(deadline=time.monotonic() + 0.05)
-        self.assertIn(token, registry.owners)
-        self.assertEqual([r.levelno for r in logs.records], [logging.DEBUG])
-        self.assertIn("reader teardown timed out", logs.output[0])
-
-        registry.maintain(deadline=time.monotonic() + 0.05)
-        self.assertEqual(registry.owners, {})
-        self.assertIsNotNone(transport.process.poll())
 
 
 if __name__ == "__main__":

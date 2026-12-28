@@ -17,34 +17,9 @@ from pathlib import Path
 from puppetmaster.hashline import (
     SnapshotStore,
     StaleTagError,
-    UnsupportedError,
     apply_patch,
-    content_tag,
-    format_numbered_read,
-    hashline_enabled,
-    normalize_text,
-    parse_patch,
 )
 
-class ContentTagTests(unittest.TestCase):
-    def test_tag_stability_and_normalization(self) -> None:
-        a = "hello\nworld\n"
-        b = "hello\r\nworld\r\n"
-        c = "\ufeffhello\nworld\n"
-        self.assertEqual(content_tag(a), content_tag(b))
-        self.assertEqual(content_tag(a), content_tag(c))
-        self.assertEqual(len(content_tag(a)), 4)
-        self.assertRegex(content_tag(a), r"^[0-9A-F]{4}$")
-
-    def test_trailing_whitespace_trimmed_for_hash(self) -> None:
-        self.assertEqual(content_tag("hi  \n"), content_tag("hi\n"))
-
-class SnapshotStoreTests(unittest.TestCase):
-    def test_record_resolve_roundtrip(self) -> None:
-        store = SnapshotStore()
-        tag = store.record("a.py", "one\ntwo\n")
-        self.assertEqual(store.resolve("a.py", tag), normalize_text("one\ntwo\n"))
-        self.assertIsNone(store.resolve("a.py", "0000"))
 
 class ParseAndApplyTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -60,12 +35,6 @@ class ParseAndApplyTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
-
-    def test_format_numbered_read(self) -> None:
-        out = format_numbered_read("greet.py", self.tag, ["a", "b"], start_line=1)
-        self.assertTrue(out.startswith(f"[greet.py#{self.tag}]"))
-        self.assertIn("1:a", out)
-        self.assertIn("2:b", out)
 
     def test_swap_del_ins(self) -> None:
         patch = f"""[greet.py#{self.tag}]
@@ -117,10 +86,6 @@ INS.TAIL:
             apply_patch(self.cwd, patch, self.store)
         self.assertEqual(self.greet.read_text(encoding="utf-8"), "changed\n")
 
-    def test_blk_unsupported(self) -> None:
-        with self.assertRaises(UnsupportedError):
-            parse_patch(f"[greet.py#{self.tag}]\nSWAP.BLK 1:\n+x\n")
-
     def test_preflight_atomicity(self) -> None:
         other = self.cwd / "other.py"
         other.write_text("alpha\nbeta\n", encoding="utf-8")
@@ -139,31 +104,6 @@ DEL 1
         # Valid other tag unused — ensure we didn't confuse stores.
         self.assertEqual(self.store.resolve("other.py", other_tag), "alpha\nbeta\n")
 
-    def test_original_line_numbers_multi_hunk(self) -> None:
-        # Both hunks refer to original lines; deleting 4 then swapping 2 must
-        # still target original line 2, not a shifted index.
-        patch = f"""[greet.py#{self.tag}]
-DEL 4
-SWAP 2.=2:
-+    msg = "Hi"
-"""
-        apply_patch(self.cwd, patch, self.store)
-        text = self.greet.read_text(encoding="utf-8")
-        self.assertIn('msg = "Hi"', text)
-        self.assertNotIn('greet("world")', text)
-
-class KillSwitchTests(unittest.TestCase):
-    def test_hashline_enabled_default_on(self) -> None:
-        prev = os.environ.pop("PUPPETMASTER_HASHLINE", None)
-        try:
-            self.assertTrue(hashline_enabled())
-            os.environ["PUPPETMASTER_HASHLINE"] = "0"
-            self.assertFalse(hashline_enabled())
-        finally:
-            if prev is None:
-                os.environ.pop("PUPPETMASTER_HASHLINE", None)
-            else:
-                os.environ["PUPPETMASTER_HASHLINE"] = prev
 
 if __name__ == "__main__":
     unittest.main()

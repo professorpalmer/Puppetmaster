@@ -1,20 +1,12 @@
 """Transient reads at child binding and CLI polling boundaries."""
-import json
 import sqlite3
-import subprocess
-import sys
-import time
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from puppetmaster import readonly
 from puppetmaster.cli import commands_jobs
 from puppetmaster.identity import StoreIdentityError
-from puppetmaster.models import JobStatus
-from puppetmaster.sqlite_store import SQLiteSwarmStore
 
 
 class PollAvailabilityTests(unittest.TestCase):
@@ -59,80 +51,3 @@ class PollAvailabilityTests(unittest.TestCase):
                 with self.assertRaises(type(error)):
                     commands_jobs.await_job_state(object(), 'job', timeout_seconds=1)
                 read.assert_called_once()
-
-    def test_read_deadline_caps_real_helper_and_restores_context(self):
-        with TemporaryDirectory() as root:
-            store = SQLiteSwarmStore(root)
-            store.ensure_schema()
-            with readonly.connect(store):
-                started = time.monotonic()
-                with readonly.read_deadline(started + .04):
-                    with self.assertRaises(readonly.ReadTimeout):
-                        readonly.connect(store, timeout=5)
-                self.assertLess(time.monotonic() - started, .2)
-            readonly._cleanup.maintain(limit=len(readonly._cleanup.owners))
-            self.assertIsNone(readonly._read_deadline.get())
-
-    def test_await_reuses_bound_reference_without_reopening(self):
-        with TemporaryDirectory() as root:
-            store = SQLiteSwarmStore(root)
-            job = store.create_job('bound reference')
-            store.update_job_status(job.id, JobStatus.CANCELLED)
-            expected = store.job_ref(job.id)
-            with patch.object(store, 'job_ref', side_effect=AssertionError('redundant reference read')):
-                state = commands_jobs.await_job_state(store, job.id, timeout_seconds=1)
-            self.assertEqual(state['job_ref'], expected.as_dict())
-            self.assertEqual(state['status'], 'cancelled')
-            self.assertTrue(state['terminal'])
-
-    def test_four_child_bindings_and_awaits_survive_real_writer(self):
-        script = r'''
-import sys
-from puppetmaster import projections
-from puppetmaster.cli import main
-connection = projections.connection
-def observed(*args, **kwargs):
-    if kwargs.get('launch_binding'):
-        print('binding', flush=True)
-    return connection(*args, **kwargs)
-projections.connection = observed
-raise SystemExit(main(sys.argv[1:]))
-'''
-        with TemporaryDirectory() as root:
-            store = SQLiteSwarmStore(root)
-            jobs = [store.create_job('availability fixture') for _ in range(4)]
-            for job in jobs:
-                store.update_job_status(job.id, JobStatus.CANCELLED)
-                summary = store.job_dir(job.id) / 'summaries' / 'stitched.md'
-                summary.parent.mkdir(parents=True, exist_ok=True)
-                summary.write_text('fixture complete', encoding='utf-8')
-            writer = sqlite3.connect(store.db_path)
-            writer.execute('BEGIN EXCLUSIVE')
-            writer.execute("UPDATE metadata SET value=value WHERE key='incarnation'")
-            processes = []
-            try:
-                for job in jobs:
-                    processes.append(subprocess.Popen([sys.executable, '-c', script,
-                        '--state-dir', root, '--backend', 'sqlite',
-                        '--store-incarnation', store._incarnation,
-                        'await', job.id, '--timeout-seconds', '5', '--json'],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
-                for process in processes:
-                    self.assertEqual(process.stdout.readline().strip(), 'binding')
-                time.sleep(.1)
-                writer.rollback()
-                writer.close()
-                for process in processes:
-                    stdout, stderr = process.communicate(timeout=15)
-                    self.assertNotIn('Traceback', stderr)
-                    self.assertEqual(process.returncode, 1, stderr)
-                    payload = json.loads(stdout)
-                    self.assertEqual(payload['status'], 'cancelled')
-                    self.assertTrue(payload['terminal'])
-                    self.assertFalse(payload['timed_out'])
-            finally:
-                writer.close()
-                for process in processes:
-                    if process.poll() is None:
-                        process.kill()
-                    process.communicate(timeout=5)

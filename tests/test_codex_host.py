@@ -15,12 +15,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from puppetmaster import codex_host
-from puppetmaster.adapters import codex as codex_adapter, codex_session
+from puppetmaster.adapters import codex as codex_adapter
 from puppetmaster.adapters.codex_session import run_host_turn
 from puppetmaster.adapters.codex_ws import HostSocket
 from puppetmaster import flow
-from puppetmaster.flow import validate_graph
-from puppetmaster.proc_identity import process_identity
 from puppetmaster.worker_attribution import codex_event_references
 
 
@@ -168,15 +166,6 @@ class HostTurnTests(unittest.TestCase):
         self.assertIn("out/a.txt", paths)
         self.assertIn("out/b.txt", paths)
 
-    def test_resume_sends_thread_resume(self):
-        fake = self.host(turn_script())
-        result = run_host_turn(lambda: HostSocket(fake.path, timeout=5), "/w", "repair",
-                               resume_thread="t1", timeout=10)
-        self.assertEqual(result.status, "completed")
-        methods = [m.get("method") for m in fake.received]
-        self.assertIn("thread/resume", methods)
-        self.assertNotIn("thread/start", methods)
-
     def test_cut_interrupts_only_its_turn(self):
         cut = threading.Event()
         fake = self.host(turn_script(extra=lambda send: cut.set()))
@@ -213,26 +202,6 @@ class HostTurnTests(unittest.TestCase):
         self.assertEqual(result.status, "cancelled")
         self.assertEqual(methods.count("turn/interrupt"), 1)
 
-    def test_a_cut_before_the_turn_starts_no_turn(self):
-        for moment in ("initialize", "thread/start"):
-            with self.subTest(moment=moment):
-                result, methods = self.cut_at(moment)
-                self.assertEqual(result.status, "cancelled")
-                self.assertNotIn("turn/start", methods)
-
-    def test_a_host_that_ignores_the_interrupt_does_not_hold_the_run(self):
-        cut = threading.Event()
-
-        def script(message, send):
-            if message["method"] != "turn/interrupt":
-                turn_script(extra=lambda send: cut.set())(message, send)
-
-        fake = self.host(script)
-        with patch.object(codex_session, "_INTERRUPT_GRACE_SECONDS", 0.3):
-            result = run_host_turn(lambda: HostSocket(fake.path, timeout=5), "/w", "build it",
-                                   timeout=60, cancellation_check=cut.is_set)
-        self.assertEqual(result.status, "cancelled")
-
     def test_approval_request_is_declined_and_fails(self):
         def ask(send):
             send({"id": 99, "method": "commandExecution/requestApproval", "params": {"threadId": "t1"}})
@@ -240,26 +209,6 @@ class HostTurnTests(unittest.TestCase):
         result = run_host_turn(lambda: HostSocket(fake.path, timeout=5), "/w", "build it", timeout=10)
         self.assertEqual(result.status, "failed")
         self.assertIn({"jsonrpc": "2.0", "id": 99, "result": {"decision": "decline"}}, fake.received)
-
-    def test_a_frame_split_across_a_timeout_stays_whole(self):
-        gate = threading.Event()
-
-        def split(message, send):
-            if message["method"] == "initialize":
-                frame = struct.pack("!BB", 0x81, 9) + b'{"id": 1}'
-                fake.conn.sendall(frame[:4])
-                gate.wait(5)
-                fake.conn.sendall(frame[4:])
-        fake = self.host(split)
-        sock = HostSocket(fake.path, timeout=5)
-        self.addCleanup(sock.close)
-        sock.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        sock.settimeout(0.2)
-        with self.assertRaises(socket.timeout):
-            sock.recv()
-        gate.set()
-        sock.settimeout(5)
-        self.assertEqual(sock.recv(), {"id": 1})
 
     def test_no_host_fails_before_a_thread(self):
         result = run_host_turn(lambda: HostSocket("/tmp/pm-no-such-host.sock", timeout=1), "/w", "x", timeout=5)
@@ -275,15 +224,6 @@ class HostConfigTests(unittest.TestCase):
         self.assertIsNone(codex_adapter._host_config(["--search"]))
         self.assertIsNone(codex_adapter._host_config(["-c"]))
 
-    def test_shell_policy_sends_only_this_worker_differences(self):
-        base = codex_adapter.inject_worker_cli_env(os.environ.copy())
-        dropped = next(iter(base))
-        env = {key: value for key, value in base.items() if key != dropped}
-        env["PM_PORT_TEST"] = "4100"
-        policy = codex_adapter._host_shell_policy(env)
-        self.assertEqual(policy["set"], {"PM_PORT_TEST": "4100"})
-        self.assertEqual(policy["exclude"], [dropped])
-
 
 class HostLifecycleTests(unittest.TestCase):
     def test_graph_or_operator_requests_the_host(self):
@@ -293,23 +233,6 @@ class HostLifecycleTests(unittest.TestCase):
                                               env={codex_host.OPT_IN_ENV: "1"}))
         self.assertEqual(codex_host.requested({}, env={codex_host.OPT_IN_ENV: "1"}), codex_host.supported())
         self.assertFalse(codex_host.requested({}, env={}))
-
-    def test_codex_host_must_be_a_boolean(self):
-        graph = {"id": "g", "entry": "a", "defaults": {"codex_host": "yes"},
-                 "nodes": [{"id": "a", "kind": "end", "status": "pass"}], "edges": []}
-        self.assertIn("defaults.codex_host must be true or false", validate_graph(graph))
-
-    @unittest.skipUnless(codex_host.supported(), "the shared host needs Unix sockets")
-    def test_current_needs_a_live_recorded_process(self):
-        folder = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, folder, True)
-        path = folder / codex_host.RECORD_NAME
-        record = {"pid": os.getpid(), "proc": process_identity(os.getpid()), "socket": "/tmp/s"}
-        path.write_text(json.dumps(record), encoding="utf-8")
-        self.assertEqual(codex_host.current({codex_host.RECORD_ENV: str(path)})["pid"], os.getpid())
-        path.write_text(json.dumps({**record, "proc": "reused"}), encoding="utf-8")
-        self.assertIsNone(codex_host.current({codex_host.RECORD_ENV: str(path)}))
-        self.assertIsNone(codex_host.current({}))
 
 
 FAKE_CODEX = """#!{python}

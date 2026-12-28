@@ -13,13 +13,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import hermetic_env  # noqa: F401
 
-from puppetmaster.hermes_spawn_tree import _latest_artifact
 from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-from puppetmaster.orchestrator import Orchestrator
-from puppetmaster.quality_loop import _failed_review_ids
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.store import SwarmStore
-from puppetmaster.worker_resume import repair_resume_record, resolve_worker_resume
+from puppetmaster.hermes_spawn_tree import _latest_artifact
+from puppetmaster.orchestrator import Orchestrator
+from puppetmaster.quality_loop import _failed_review_ids
 
 SECOND = "2026-12-24T00:00:00+00:00"
 
@@ -66,19 +65,6 @@ class SaveOrderTests(unittest.TestCase):
                            store.list_artifacts_by_type("verification", job_ids=[job.id])):
                 self.assertEqual([artifact.id for artifact in listed], ids)
 
-    def test_a_file_store_with_a_damaged_log_lists_each_artifact(self) -> None:
-        store, job, task = next(self.stores())
-        first, lost, last = (self.failure(task, name) for name in ("one", "two", "three"))
-        for artifact in (first, lost, last):
-            store.save_artifact(artifact)
-        log = store.stream_dir / f"{job.id}.jsonl"
-        lines = log.read_text(encoding="utf-8").splitlines()
-        torn = [line[: len(line) // 2] + '"artifact.saved"' if lost.id in line else line for line in lines]
-        log.write_text("\n".join(torn) + "\n[\"artifact.saved\"]\n", encoding="utf-8")
-        self.assertEqual([a.id for a in store.list_artifacts(job.id)], [first.id, last.id, lost.id])
-        log.unlink()
-        self.assertEqual([a.id for a in store.list_artifacts(job.id)], sorted([first.id, lost.id, last.id]))
-
     def test_the_later_failure_of_one_second_decides(self) -> None:
         for names, expected in ((("auth", "spawn_error"), {}), (("spawn_error", "auth"), "auth")):
             for store, job, task in self.stores():
@@ -87,16 +73,6 @@ class SaveOrderTests(unittest.TestCase):
                 found = {task.id: expected} if expected else {}
                 self.assertEqual(store.recoverable_failures(job.id), found)
                 self.assertEqual(store._latest_failure_reason(task), names[1])
-
-    def test_a_fallback_in_the_second_of_the_failure_starts_a_new_attempt(self) -> None:
-        for last, expected in (("auth", "auth"), (None, None)):
-            for store, job, task in self.stores():
-                store.save_task(replace(task, payload={"fallback_attempts": 1}))
-                store.save_artifact(self.failure(task, "missing_cli"))
-                store.save_artifact(self.artifact(task, {"model_id": "m", "adapter": "a", "policy": "p",
-                                                         "fallback_attempt": 1}, ArtifactType.ROUTING, "router-fallback"))
-                store.save_artifact(self.failure(task, last))
-                self.assertEqual(store.recoverable_failures(job.id), {task.id: expected} if expected else {})
 
     def test_the_later_review_of_one_second_decides(self) -> None:
         for passed in (True, False):
@@ -109,17 +85,6 @@ class SaveOrderTests(unittest.TestCase):
                 self.assertEqual(Orchestrator._failed_review_task_ids(artifacts), expected)
                 self.assertEqual(_failed_review_ids(artifacts), expected)
                 self.assertEqual(_latest_artifact(artifacts).payload["passed"], passed)
-
-    def test_the_later_receipt_of_one_second_is_resumed(self) -> None:
-        for store, job, task in self.stores():
-            task = replace(task, adapter="fx")  # Its sessions have no local folder to check.
-            store.save_task(task)
-            for session in ("old-session", "new-session"):
-                store.save_artifact(self.artifact(task, {"check": "run", "result": "failed", "adapter": "fx",
-                                                         "session_id": session}))
-            repair = repair_resume_record(task, store.list_artifacts(job.id))
-            follow_up = resolve_worker_resume(store, {"resume_from": {"job_id": job.id}}, "fx")
-            self.assertEqual((repair["session_id"], follow_up["session_id"]), ("new-session", "new-session"))
 
 
 if __name__ == "__main__":

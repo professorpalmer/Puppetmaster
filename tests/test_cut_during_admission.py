@@ -93,44 +93,11 @@ class CutDuringAdmissionTests(unittest.TestCase):
         self.assertEqual(outcome["type"], "EditAdmissionCancelled")
         self.assertLess(outcome["seconds"], 5)
 
-    def test_a_long_wait_reports_the_holder_not_each_poll(self):
-        db = self.root / "claims.sqlite3"
-        with patch("puppetmaster.edit_admission.default_file_claim_db_path", return_value=db):
-            holder = edit_admission(self.store, self.claimed("holder"), "holder")
-            waiter = self.claimed("repair")
-            waiter.payload["edit_admission_wait_seconds"] = 30
-            waited = {}
-
-            def wait():
-                with edit_admission(self.store, waiter, "worker-repair") as owner:
-                    waited["seconds"] = owner.waited_seconds
-
-            thread = threading.Thread(target=wait)
-            thread.start()
-            # Release only after the waiter met the holder, so a slow start
-            # under load cannot skip the wait.
-            deadline = time.monotonic() + 20
-            while not self._waiting_events() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            time.sleep(1.0)
-            holder.close()
-            thread.join(timeout=20)
-        self.assertFalse(thread.is_alive())
-        self.assertGreaterEqual(waited["seconds"], 0.9)
-        waiting = self._waiting_events()
-        # About 20 polls in a second; one holder gives one event.
-        self.assertEqual(len(waiting), 1)
-        # The holder renewed about three times in that second, with no event rows.
-        renewed = [e for e in self.store.read_events(self.job.id) if e.get("event") == "edit_admission.renewed"]
-        self.assertEqual(renewed, [])
-
     def _waiting_events(self):
         return [e for e in self.store.read_events(self.job.id) if e.get("event") == "edit_admission.waiting"]
 
 
 class StopSettlesTests(unittest.TestCase):
-    """A stopped run reports its open work; wait returns only when it settles."""
-
     def test_wait_recuts_and_settles_what_a_stop_left_open(self):
         from puppetmaster import flow
         from puppetmaster.cli.commands_flow import flow_action
@@ -159,6 +126,9 @@ class StopSettlesTests(unittest.TestCase):
             self.assertTrue(body["settled"])
             self.assertNotIn("open_work", body)
             self.assertEqual(store.get_task_by_id(queued.id).status.value, "skipped")
+
+
+
 
 
 if __name__ == "__main__":

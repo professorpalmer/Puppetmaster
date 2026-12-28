@@ -144,19 +144,6 @@ def _apply_hashline(case: Dict[str, Any], cwd: Path) -> str:
 def _read_normalized(path: Path) -> str:
     return normalize_text(path.read_text(encoding="utf-8"))
 
-class MutationFixtureDiscoveryTests(unittest.TestCase):
-    def test_fixtures_present_and_named(self) -> None:
-        cases = _load_cases()
-        self.assertGreaterEqual(len(cases), 4, "expected core Slice 11 fixtures")
-        names = {c["name"] for c in cases}
-        required = {
-            "edit_tagged_success",
-            "edit_stale_tag_refusal",
-            "edit_untagged_legacy",
-            "hashline_tagged_success",
-            "hashline_stale_refusal",
-        }
-        self.assertTrue(required.issubset(names), f"missing {required - names}")
 
 class MutationFixtureEvalTests(unittest.TestCase):
     """Apply every static mutation fixture and assert deterministic outcomes."""

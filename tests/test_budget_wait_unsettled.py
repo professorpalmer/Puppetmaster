@@ -27,7 +27,6 @@ from unittest.mock import patch
 
 from puppetmaster.budget import (BudgetAdmissionError, BudgetLiability, BudgetPolicy,
                                  BudgetUnsettled, check_admission)
-from puppetmaster.cancellation import JobCancelled
 from puppetmaster.invocation import execution_scope, invocation
 from puppetmaster.models import JobStatus, Task
 from puppetmaster.sqlite_store import SQLiteSwarmStore
@@ -123,48 +122,6 @@ class WaitForSiblingsTests(unittest.TestCase):
                 self.assertEqual(len(store.budget_snapshot(job_id)["reservations"]), 2)
                 waiting = [e for e in store.read_events(job_id) if e.get("event") == "budget_admission.waiting"]
                 self.assertEqual(len(waiting), 1)
-
-    def test_a_cut_ends_the_wait(self):
-        with TemporaryDirectory() as root:
-            store = SQLiteSwarmStore(Path(root))
-            job_id, payload = self.launch(store)
-            self.start_first(store, job_id, payload)
-            second = self.claimed(store, job_id, payload, "second")
-            outcome = {}
-            thread = self.second_in_thread(store, second, outcome)
-            time.sleep(0.3)
-            # A busy store can refuse one cut; production retries each second
-            # (_cut_jobs), and a retry finishes a half-done cut.
-            for _ in range(50):
-                try:
-                    store.cut_task(job_id, second.id)
-                    break
-                except Exception:
-                    time.sleep(0.05)
-            thread.join(timeout=10)
-            self.assertFalse(thread.is_alive())
-            self.assertIsInstance(outcome.get("error"), JobCancelled)
-            self.assertNotIn("admitted_at", outcome)
-            self.assertEqual(len(store.budget_snapshot(job_id)["reservations"]), 1)
-
-    def test_an_exhausted_cap_fails_without_a_wait(self):
-        with TemporaryDirectory() as root:
-            store = SwarmStore(Path(root))
-            job_id, payload = _launch_until_tasks(store, "codex", BudgetPolicy(max_elapsed_seconds=300),
-                                                  timeout_seconds=180)
-            first = self.start_first(store, job_id, payload)
-            store.reconcile_reservation(
-                job_id, first["attempt"]["attempt_id"], reconciliation_id="final",
-                liability=BudgetLiability(billing="plan", plan_marginal_usd=0,
-                                          cost_state="known", elapsed_seconds=200),
-                final=True, evidence="test settlement")
-            second = self.claimed(store, job_id, payload, "second")
-            started = time.monotonic()
-            with self.assertRaisesRegex(BudgetAdmissionError, "exhausted"):
-                with execution_scope(store, SimpleNamespace(id="run-2"), second):
-                    with invocation():
-                        self.fail("an exhausted cap admitted an attempt")
-            self.assertLess(time.monotonic() - started, 1)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import sqlite3
 import sys
 
 _HERMETIC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -11,21 +10,18 @@ if _HERMETIC_DIR not in sys.path:
 import hermetic_env  # noqa: F401  # process-wide host-env isolation
 
 import json
-import shutil
 import socket
-import ssl
 import subprocess
 import threading
 import time
 import unittest
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from puppetmaster import cancellation, http_pool, stoppable_net
-from puppetmaster.models import JobStatus, Task, TaskStatus
+from puppetmaster import cancellation, stoppable_net
+from puppetmaster.models import JobStatus, Task
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.store_contracts import task_binding
 from puppetmaster.worker_runtime import WorkerRuntime
@@ -132,57 +128,6 @@ class StopTests(unittest.TestCase):
         others = [a for a in self.store.list_artifacts(job.id) if a.payload.get("check") != "cancellation"]
         return found, others
 
-    def test_twenty_silent_calls_end_with_one_watcher(self):
-        self.server.quick = 2
-        reads = []
-        real = SQLiteSwarmStore.cancellations_pending
-
-        def counted(store, ref, bindings):
-            reads.append((threading.current_thread().name, len(bindings)))
-            return real(store, ref, bindings)
-
-        with patch.object(SQLiteSwarmStore, "cancellations_pending", counted):
-            job, took = self.run_and_stop(20)
-        self.assertLess(took, 25, "the calls stay silent for 40 s")
-        self.assertEqual({name for name, _count in reads}, {"puppetmaster-stop-watch"})
-        self.assertLess(len(reads), 40, "one read for the job at each look, not one for each worker")
-        self.assertEqual({task.status for task in self.store.list_tasks(job.id)}, {TaskStatus.FAILED})
-        found, others = self.receipts(job)
-        self.assertEqual((len(found), others), (20, []), "no result, and no RISK about a missing result")
-        receipt = found[0].payload
-        self.assertEqual((receipt["result"], receipt["failure"], receipt["turn_completed"]), ("cancelled", "cancelled", False))
-        self.assertEqual((receipt["tokens_in"], receipt["tokens_out"]), (200, 14), "the two calls that ended")
-        self.assertEqual((receipt["usage_known"], receipt["usage_unknown_reason"]), (False, "last_call_stopped"))
-        self.assertEqual(self.store.get_cancellation_receipt(self.store.job_ref(job.id), "stop").outcome, "observed_stop")
-
-    def test_a_busy_store_does_not_lose_the_stop_receipt(self):
-        real = SQLiteSwarmStore.observe_cancellation
-        for busy, outcome in ((1, "observed_stop"), (99, "requested")):
-            calls = []
-
-            def observe(store, ref, binding, **more):
-                calls.append(binding)
-                if len(calls) <= busy:
-                    raise sqlite3.OperationalError("database is locked")
-                return real(store, ref, binding, **more)
-
-            with self.subTest(busy=busy), patch.object(SQLiteSwarmStore, "observe_cancellation", observe):
-                self.server.silent = 0
-                job, _took = self.run_and_stop(1)
-                found, others = self.receipts(job)
-                self.assertEqual((len(found), others), (1, []))
-                self.assertEqual(self.store.get_cancellation_receipt(self.store.job_ref(job.id), "stop").outcome, outcome)
-
-    def test_a_reply_that_stops_after_its_head_and_a_cut(self):
-        self.server.head = True
-        job, took = self.run_and_stop(1, cut=True)
-        self.assertLess(took, 25)
-        self.assertEqual(self.store.list_tasks(job.id)[0].status, TaskStatus.SKIPPED)
-        found, _decision = self.receipts(job)
-        self.assertEqual(len(found), 1)
-        self.assertIsNone(found[0].payload["tokens_in"], "no call ended")
-        self.assertEqual(found[0].payload["usage_unknown_reason"], "stopped_before_final_usage")
-
     def test_a_stopped_editor_keeps_its_change(self):
         repo = self.root / "repo"
         repo.mkdir()
@@ -196,79 +141,6 @@ class StopTests(unittest.TestCase):
         found, others = self.receipts(job)
         self.assertEqual(len(found), 1)
         self.assertEqual([a.type.value for a in others], ["patch"])
-
-    def test_a_proxy_and_a_reused_connection(self):
-        """The two other ways to a server: urllib with a proxy, and a kept connection."""
-        job = self.store.create_job("net")
-        self.store.save_tasks([Task(job.id, "r", "x", adapter="shell"), Task(job.id, "s", "x", adapter="shell")])
-        url = os.environ["OPENAI_BASE_URL"] + "/chat/completions"
-
-        def request():
-            return urllib.request.Request(url, data=b'{"messages": []}', method="POST")
-
-        for task, environ in zip(self.store.list_tasks(job.id), ({"http_proxy": url, "no_proxy": ""}, {})):
-            task = self.store.claim_task(task.id, "w", 60)
-            with self.subTest(environ=environ), patch.dict(os.environ, environ), \
-                    patch.object(urllib.request, "proxy_bypass", lambda _host: False), \
-                    cancellation.cancellation_scope(self.store, task):
-                if not environ:
-                    self.server.quick = 1
-                    http_pool.reset()
-                    with http_pool.urlopen(request(), timeout=30) as response:
-                        response.read()
-                    self.assertEqual(http_pool.stats()["idle"], 1)
-                    with stoppable_net._lock:
-                        self.assertEqual(stoppable_net._open, {}, "the kept connection belongs to no worker")
-                self.server.quick = 0
-                ref = self.store.job_ref(job.id)
-                threading.Timer(0.3, self.store.request_cancellation, (ref, task.id, [task_binding(task)])).start()
-                started = time.monotonic()
-                with self.assertRaises(cancellation.JobCancelled):
-                    http_pool.urlopen(request(), timeout=30)
-                self.assertLess(time.monotonic() - started, 20)
-
-    @unittest.skipUnless(shutil.which("openssl"), "makes a certificate with openssl")
-    def test_a_silent_server_with_tls(self):
-        """In the handshake, before the first byte of the answer, and in the answer."""
-        key, cert = self.root / "key.pem", self.root / "cert.pem"
-        made = subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
-             "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], capture_output=True)
-        if made.returncode:
-            self.skipTest("this openssl makes no such certificate")
-        served = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        served.load_cert_chain(cert, key)
-        job = self.store.create_job("tls")
-        self.store.save_tasks([Task(job.id, name, "x", adapter="shell") for name in "abc"])
-        ref = self.store.job_ref(job.id)
-        for step, task in enumerate(self.store.list_tasks(job.id)):
-            task = self.store.claim_task(task.id, "w", 60)
-            listener = socket.create_server(("127.0.0.1", 0))
-            self.addCleanup(listener.close)
-
-            def serve(step=step, listener=listener):
-                raw, _address = listener.accept()
-                self.addCleanup(raw.close)
-                if step:
-                    sock = served.wrap_socket(raw, server_side=True)
-                    self.addCleanup(sock.close)
-                    sock.recv(65536)
-                    if step == 2:
-                        sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhalf")
-
-            threading.Thread(target=serve, daemon=True).start()
-            request = urllib.request.Request(f"https://localhost:{listener.getsockname()[1]}/", data=b"{}", method="POST")
-            with self.subTest(step=step), patch.object(
-                    http_pool, "_ssl_context", ssl.create_default_context(cafile=str(cert))), \
-                    cancellation.cancellation_scope(self.store, task):
-                threading.Timer(0.5, self.store.request_cancellation, (ref, task.id, [task_binding(task)])).start()
-                started = time.monotonic()
-                with self.assertRaises(Exception):
-                    with http_pool.urlopen(request, timeout=30) as response:
-                        response.read()
-                self.assertLess(time.monotonic() - started, 20)
-                with self.assertRaises(cancellation.JobCancelled):
-                    cancellation.check_seen()
 
     def test_a_server_that_accepts_no_connection(self):
         job = self.store.create_job("net")

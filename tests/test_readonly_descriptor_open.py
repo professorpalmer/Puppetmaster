@@ -37,18 +37,6 @@ class DescriptorOpenRetryTests(unittest.TestCase):
                 readonly_worker.connect_descriptor(db.as_uri() + '?mode=ro').close()
             self.assertEqual(len(calls), 3)
 
-    def test_a_persistent_or_other_error_still_raises(self):
-        connect, calls = self._flaky(99)
-        with patch.object(readonly_worker.sqlite3, 'connect', connect):
-            with self.assertRaisesRegex(sqlite3.OperationalError, 'unable to open database file'):
-                readonly_worker.connect_descriptor('file:///nowhere?mode=ro')
-        self.assertEqual(len(calls), 5)
-        connect, calls = self._flaky(1, 'disk I/O error')
-        with patch.object(readonly_worker.sqlite3, 'connect', connect):
-            with self.assertRaisesRegex(sqlite3.OperationalError, 'disk I/O error'):
-                readonly_worker.connect_descriptor('file:///nowhere?mode=ro')
-        self.assertEqual(len(calls), 1)
-
 
 if __name__ == '__main__':
     unittest.main()

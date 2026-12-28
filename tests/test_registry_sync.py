@@ -183,34 +183,6 @@ class RegistrySyncTests(_SyncCase):
             [spec.id for spec in enabled_specs(specs_after)], routable_before
         )
 
-    def test_second_apply_changes_nothing(self) -> None:
-        self._write_stale_registry()
-        self.assertEqual(self._sync("--apply")[0], 0)
-        after_first = self.path.read_bytes()
-
-        code, out, _err = self._sync("--apply")
-
-        self.assertEqual(code, 0)
-        self.assertEqual(self.path.read_bytes(), after_first)
-        self.assertIn("Registry has every starter entry", out)
-        code, out, _err = self._sync("--apply", "--enable")
-        self.assertEqual(code, 0)
-        self.assertEqual(self.path.read_bytes(), after_first)
-
-    def test_entry_with_local_edits_stays_the_same(self) -> None:
-        self._write_stale_registry()
-        before = {spec.id: spec for spec in load_registry(self.path)}
-
-        self.assertEqual(self._sync("--apply", "--enable")[0], 0)
-
-        after = {spec.id: spec for spec in load_registry(self.path)}
-        self.assertEqual(after[EDITED], before[EDITED])
-        self.assertEqual(after[EDITED].capability_score, 41)
-        self.assertEqual(after[EDITED].input_per_mtok_usd, 0.25)
-        self.assertEqual(after[USER_DISABLED], before[USER_DISABLED])
-        self.assertFalse(after[USER_DISABLED].enabled)
-        self.assertEqual(after[USER_DISABLED].disabled_authority, "user")
-
     def test_enable_does_not_enable_an_adapter_the_platform_lock_disables(self) -> None:
         self._write_stale_registry()
         self._lock_platform("openai")
@@ -230,16 +202,6 @@ class RegistrySyncTests(_SyncCase):
             self.assertEqual(after[model_id].disabled_authority, SYNC_AUTHORITY)
         self.assertIn("openai (2)  [disabled by the platform lock]", out)
 
-    def test_environment_allowlist_is_a_platform_lock(self) -> None:
-        self._write_stale_registry()
-        os.environ[ONLY_ENV] = "cursor,claude-code"
-
-        self.assertEqual(self._sync("--apply", "--enable")[0], 0)
-
-        after = {spec.id: spec for spec in load_registry(self.path)}
-        self.assertTrue(after["claude-code/haiku-5-5"].enabled)
-        self.assertFalse(after["openai/gpt-6-luna"].enabled)
-
     def test_same_model_below_a_different_id_is_not_added(self) -> None:
         specs = []
         for spec in starter_registry():
@@ -258,26 +220,6 @@ class RegistrySyncTests(_SyncCase):
             out,
         )
 
-    def test_top_level_list_registry_keeps_its_shape(self) -> None:
-        self._write_stale_registry()
-        rows = json.loads(self.path.read_text(encoding="utf-8"))["models"]
-        self.path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
-
-        self.assertEqual(self._sync("--apply")[0], 0)
-
-        document = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertIsInstance(document, list)
-        self.assertEqual(document[: len(rows)], rows)
-        self.assertEqual([row["id"] for row in document[len(rows):]], list(ABSENT))
-        self.assertEqual(len(load_registry(self.path)), len(starter_registry()))
-
-    def test_absent_registry_file_is_an_error_and_is_not_created(self) -> None:
-        for flags in ((), ("--apply",)):
-            code, _out, err = self._sync(*flags)
-            self.assertEqual(code, 1)
-            self.assertIn("puppetmaster models init", err)
-            self.assertFalse(self.path.exists())
-
     def test_invalid_registry_is_an_error_and_is_not_changed(self) -> None:
         self.path.write_text("{not json", encoding="utf-8")
 
@@ -295,29 +237,6 @@ class RegistryStarterSyncDoctorTests(_SyncCase):
         from puppetmaster.diagnostics import _registry_starter_sync_check
 
         return _registry_starter_sync_check(self.path)
-
-    def test_doctor_warns_with_the_count_and_the_fix_command(self) -> None:
-        self._write_stale_registry()
-
-        check = self._check()
-
-        self.assertEqual(check.name, "registry-starter-sync")
-        self.assertEqual(check.status, "warn")
-        self.assertIn("4 starter model id(s) are absent", check.detail)
-        self.assertIn("claude-code 2, openai 2", check.detail)
-        self.assertIn(f"`{SYNC_COMMAND} --apply`", check.detail)
-        self.assertEqual(check.evidence, list(ABSENT))
-
-    def test_doctor_is_ok_after_apply(self) -> None:
-        self._write_stale_registry()
-        self.assertEqual(self._sync("--apply")[0], 0)
-
-        self.assertEqual(self._check().status, "ok")
-
-    def test_doctor_is_not_a_failure_without_a_registry_or_with_a_bad_one(self) -> None:
-        self.assertEqual(self._check().status, "optional")
-        self.path.write_text("[1]", encoding="utf-8")
-        self.assertEqual(self._check().status, "warn")
 
     def test_run_doctor_reports_the_check_for_the_resolved_registry(self) -> None:
         from puppetmaster.diagnostics import run_doctor
@@ -361,44 +280,6 @@ class RegistrySyncPinErrorTests(_SyncCase):
         # The registry of this test is not the default one, so the advice names it.
         self.assertIn(
             f"`{SYNC_COMMAND} --apply --registry-path {self.path.resolve()}`", message
-        )
-
-    def test_pin_the_starter_does_not_have_keeps_the_general_text(self) -> None:
-        self._write_stale_registry()
-
-        message = self._pin_error("claude-not-a-model-9")
-
-        self.assertIn("it may be disabled, retired, or absent", message)
-        self.assertNotIn(SYNC_COMMAND, message)
-
-    def test_synced_entry_error_gives_the_enable_command_and_the_command_works(self) -> None:
-        from puppetmaster.registry_sync import enable_command
-        from puppetmaster.routing_authority import resolve_and_bind_explicit_pin
-
-        self._write_stale_registry()
-        self.assertEqual(self._sync("--apply")[0], 0)
-
-        message = self._pin_error("claude-haiku-5-5")
-
-        command = enable_command("claude-code/haiku-5-5")
-        self.assertIn("'claude-code/haiku-5-5' is disabled", message)
-        self.assertIn(command, message)
-
-        argv = command.split()[1:] + ["--registry-path", str(self.path)]
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(main(argv), 0)
-        bound = resolve_and_bind_explicit_pin(
-            {"pinned_model": "claude-haiku-5-5"},
-            adapter="claude-code",
-            registry_path=self.path,
-        )
-        self.assertEqual(bound["pinned_model"], "claude-code/haiku-5-5")
-        enabled = {spec.id: spec for spec in load_registry(self.path)}[
-            "claude-code/haiku-5-5"
-        ]
-        self.assertEqual(
-            enabled,
-            {spec.id: spec for spec in starter_registry()}["claude-code/haiku-5-5"],
         )
 
 

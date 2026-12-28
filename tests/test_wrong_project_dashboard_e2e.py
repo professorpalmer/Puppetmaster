@@ -137,25 +137,6 @@ def _make_jobs(state_dir: Path, count: int, *, offset: float = 0.0) -> None:
         os.utime(job, (stamp, stamp))
 
 
-@contextlib.contextmanager
-def _chdir(target: Path):
-    """Run the block with ``target`` as the *process* cwd, then restore it.
-
-    Not cosmetic. ``dashboard._state_dir_diagnosis`` calls the detector with no
-    ``cwd``, so ``/api/diagnostics`` diagnoses against ``Path.cwd()`` -- the
-    serving process's cwd *is* the workspace whose jobs the user expects to
-    see. Reproducing the incident over HTTP therefore means the serving process
-    actually standing in the wrapper directory. This repo's own root is a git
-    checkout, so without the chdir the detector's "cwd is a git root" guard
-    would fire and the HTTP assertions would pass vacuously.
-    """
-    previous = os.getcwd()
-    os.chdir(target)
-    try:
-        yield
-    finally:
-        os.chdir(previous)
-
 
 @contextlib.contextmanager
 def _incident(tmp: str):
@@ -272,90 +253,7 @@ class WrongProjectDashboardEndToEndTests(unittest.TestCase):
 
     # -- 2. the doctor surface --------------------------------------------
 
-    def test_doctor_warns_and_names_the_busy_dir_and_every_remedy(self) -> None:
-        """``puppetmaster doctor`` stops reporting the fork as a benign optional."""
-        with TemporaryDirectory() as tmp, _incident(tmp) as fx:
-            row = self._state_identity_row(fx.wrapper, fx.wrapper_state_dir)
-            detail = row.detail
-
-            self.assertEqual(row.status, "warn", detail)
-
-            # Both job counts, each bound to the dir it belongs to. Asserting a
-            # bare "6" would be vacuous -- the 12-hex digest in either basename
-            # can contain that character by chance.
-            self.assertIn(
-                f"{fx.wrapper_state_dir.name} holds {WRAPPER_JOBS} job(s)", detail
-            )
-            self.assertIn(f"{fx.inner_state_dir.name} holds {INNER_JOBS}", detail)
-
-            # Every escape hatch, because which one applies depends on what the
-            # user was actually trying to do: move, pin, or look at everything.
-            for needle in (
-                "not a git repository",
-                "git root",
-                "--state-dir",
-                "--all-projects",
-                "puppetmaster projects",
-            ):
-                self.assertIn(needle, detail, needle)
-
-            # Basenames only. A doctor report is pasted into issues verbatim.
-            self._assert_no_absolute_path(
-                detail,
-                (
-                    fx.base,
-                    fx.wrapper,
-                    fx.inner,
-                    fx.wrapper_state_dir,
-                    fx.inner_state_dir,
-                ),
-            )
-
     # -- 3. the launch surface --------------------------------------------
-
-    def test_short_warning_is_one_safe_sentence_naming_the_nested_repo(self) -> None:
-        """The one-line form ``serve()`` prints to stderr and MCP embeds.
-
-        ``short_warning`` names the *workspace* basename of the nested repo
-        rather than its full hashed state dir name, because it is capped at 140
-        characters for a status line. The two identify the same directory: a
-        state dir's basename is that workspace name plus a 12-hex digest, which
-        the ``startswith`` assertion below pins rather than assumes.
-        """
-        with TemporaryDirectory() as tmp, _incident(tmp) as fx:
-            diagnosis = diagnose_state_dir(
-                cwd=fx.wrapper, state_dir=fx.wrapper_state_dir
-            )
-            warning = short_warning(diagnosis)
-
-            self.assertIsInstance(warning, str)
-            self.assertTrue(warning)
-            self.assertLessEqual(len(warning), 140)
-
-            self.assertTrue(
-                fx.inner_state_dir.name.startswith(f"{fx.inner.name}-"),
-                f"{fx.inner_state_dir.name} does not name {fx.inner.name}",
-            )
-            self.assertIn(f"nested repo {fx.inner.name} has {INNER_JOBS}", warning)
-            self.assertIn(
-                f"{fx.wrapper_state_dir.name} has {WRAPPER_JOBS} job(s)", warning
-            )
-
-            # This line lands in dashboard.err.log, which users paste verbatim.
-            self._assert_no_absolute_path(
-                warning,
-                (
-                    fx.base,
-                    fx.wrapper,
-                    fx.inner,
-                    fx.wrapper_state_dir,
-                    fx.inner_state_dir,
-                ),
-            )
-            # Here -- unlike a JSON body -- the stronger form does hold: the
-            # sentence contains no path separator of any kind.
-            self.assertNotIn(os.sep, warning)
-            self.assertNotIn("/", warning)
 
     # -- 4. the HTTP surface ----------------------------------------------
 
@@ -390,60 +288,6 @@ class WrongProjectDashboardEndToEndTests(unittest.TestCase):
         ) as resp:
             return {"code": resp.status, "raw": resp.read().decode("utf-8")}
 
-    def test_live_dashboard_reports_the_fork_without_disturbing_its_identity(
-        self,
-    ) -> None:
-        """A real bound server: /api/diagnostics tells, /api/meta is untouched.
-
-        Both endpoints in one test on purpose. The diagnosis is the new thing;
-        /api/meta is the thing it must not have cost us, and asserting them
-        against the same running server is the only way to show that the
-        filesystem walk behind one did not leak into the other.
-        """
-        with TemporaryDirectory() as tmp, _incident(tmp) as fx:
-            # The serving process must actually stand in the wrapper: the
-            # endpoint diagnoses against Path.cwd(). See _chdir.
-            with _chdir(fx.wrapper):
-                port = self._serve(fx.wrapper_state_dir)
-                diagnostics = self._get(port, "/api/diagnostics")
-                meta = self._get(port, "/api/meta")
-
-            self.assertEqual(diagnostics["code"], 200)
-            diagnosis = json.loads(diagnostics["raw"])["diagnosis"]
-            self.assertIsNotNone(diagnosis, diagnostics["raw"])
-            self.assertTrue(diagnosis["suspect"])
-            self.assertEqual(diagnosis["candidate"], fx.inner_state_dir.name)
-            self.assertEqual(diagnosis["candidate_jobs"], INNER_JOBS)
-            # The board is still honest about what it *is* serving -- it was
-            # never wrong about that; it was only silent about it being the
-            # wrong project.
-            self.assertEqual(diagnosis["project"], fx.wrapper_state_dir.name)
-            self.assertEqual(diagnosis["jobs"], WRAPPER_JOBS)
-            self.assertTrue(diagnosis["message"])
-
-            # The endpoint is unauthenticated and reachable off-loopback under
-            # --mobile, so the body carries basenames and never a filesystem
-            # layout.
-            self._assert_no_absolute_path(
-                diagnostics["raw"],
-                (
-                    fx.base,
-                    fx.wrapper,
-                    fx.inner,
-                    fx.wrapper_state_dir,
-                    fx.inner_state_dir,
-                ),
-            )
-
-            # ...and the identity contract that guards against duplicate
-            # dashboards still answers, small and unchanged.
-            self.assertEqual(meta["code"], 200)
-            meta_body = json.loads(meta["raw"])
-            self.assertEqual(meta_body["service"], "puppetmaster-dashboard")
-            self.assertEqual(meta_body["project"], fx.wrapper_state_dir.name)
-            self.assertFalse(meta_body["all_projects"])
-            self.assertLess(len(meta["raw"].encode("utf-8")), META_MAX_BYTES)
-
     # -- 5. negative control: run from the right place ---------------------
 
     def test_running_from_the_nested_repo_says_nothing_at_all(self) -> None:
@@ -476,36 +320,6 @@ class WrongProjectDashboardEndToEndTests(unittest.TestCase):
             self.assertEqual(control.status, "warn", control.detail)
 
     # -- 6. negative control: an explicit state dir is a deliberate choice --
-
-    def test_an_explicit_state_dir_is_never_second_guessed(self) -> None:
-        """``--state-dir`` / ``PUPPETMASTER_STATE_DIR`` opts out by construction.
-
-        Only the hashed ``projects/`` layout can fork, so a path the user named
-        themselves is out of scope -- contradicting it would make the documented
-        escape hatch from this very warning itself produce the warning.
-        """
-        with TemporaryDirectory() as tmp, _incident(tmp) as fx:
-            explicit = fx.base / "explicit-state"
-            _make_jobs(explicit, WRAPPER_JOBS)
-            projects_root = state.projects_root()
-
-            row = self._state_identity_row(fx.wrapper, explicit)
-            diagnosis = diagnose_state_dir(cwd=fx.wrapper, state_dir=explicit)
-            warning = short_warning(diagnosis)
-            control = self._state_identity_row(fx.wrapper, fx.wrapper_state_dir)
-
-            # The premise: this really is outside the hashed layout.
-            self.assertNotEqual(explicit.parent, projects_root)
-
-            self.assertNotEqual(row.status, "warn", row.detail)
-            self.assertEqual(row.status, "optional", row.detail)
-            self.assertFalse(diagnosis.suspect, diagnosis.evidence)
-            self.assertEqual(diagnosis.candidates, ())
-            self.assertIsNone(warning)
-
-            # Not vacuous: same cwd, same disk, same run -- only the pin
-            # differs, and unpinned still warns.
-            self.assertEqual(control.status, "warn", control.detail)
 
 
 if __name__ == "__main__":

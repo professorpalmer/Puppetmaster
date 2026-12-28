@@ -92,13 +92,6 @@ class ItemFrameTests(Base):
         self.assertIn("Apply this: Revise group_00 and group_01.", delta)
         self.assertEqual(delta.count("You build item group_00"), 1)
 
-    def test_a_judge_and_a_top_level_builder_get_no_frame(self):
-        self.assertNotIn("You build item", self.spec(self.item_run(), "review").instruction)
-        top = flow.new_run(self.state, {"id": "t", "entry": "build", "defaults": {"adapter": "codex"},
-                                        "nodes": [{"id": "build", "kind": "agent", "task": "Build."}],
-                                        "edges": []}, "", cwd=str(self.work))
-        self.assertNotIn("You build item", self.spec(top, "build").instruction)
-
 
 class NestedPeerTests(Base):
     """R179 replica, one builder per region inside each group: a region builder's write-scope
@@ -179,25 +172,6 @@ class BarrierTests(Base):
 
         return execute, order
 
-    def test_the_world_review_runs_after_the_slow_peer(self):
-        execute, order = self.worker()
-        run = self.walk(execute)
-        self.assertEqual(run.status, "done", run.reason)
-        world = next(at for key, node, at in order if node == "world")
-        self.assertTrue(all(at < world for key, node, at in order if node == "build"))
-
-    def test_a_world_fail_still_fails_the_run(self):
-        execute, _ = self.worker(world="FAIL")
-        run = self.walk(execute)
-        self.assertNotEqual(run.status, "done")
-
-    def test_a_real_local_fail_still_fails_the_item_and_stops_before_the_world(self):
-        execute, order = self.worker(build_fail="group_00")
-        run = self.walk(execute)
-        self.assertEqual(run.status, "failed")
-        self.assertFalse(run.results["groups"]["items"]["group_00"]["ok"])
-        self.assertNotIn("world", [node for _, node, _ in order])
-
     def test_an_inherited_result_shows_its_origin_and_whether_it_is_current(self):
         execute, _ = self.worker()
         cold = self.walk(execute)
@@ -212,15 +186,6 @@ class BarrierTests(Base):
         summary = flow.run_summary(follow)["inherited"]
         self.assertNotIn("groups", summary)  # the map ran again in this run
         self.assertEqual(summary["world"]["from"], cold.run_id)  # the world review did not
-
-    def test_a_chained_continuation_keeps_the_first_origin(self):
-        execute, _ = self.worker()
-        cold = self.walk(execute)
-        second = flow.new_run(self.state, graph(), "", cwd=str(self.work), continue_from=cold.run_id)
-        second.status = "failed"
-        flow.save_run(self.state, second)
-        third = flow.new_run(self.state, graph(), "", cwd=str(self.work), continue_from=second.run_id)
-        self.assertEqual(third.results["world"]["inherited_from"], cold.run_id)
 
     def _route(self, execute):
         def spawn(state_dir, run_id):

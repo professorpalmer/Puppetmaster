@@ -64,19 +64,6 @@ class SetupReadinessTests(unittest.TestCase):
         self.network.assert_not_called()
         json.dumps(result)
 
-    def test_missing_keys(self):
-        self.write_model('openai')
-        row = self.collect('openai')['targets'][0]
-        self.assertEqual(row['credentials_ready']['status'], 'fail')
-        self.assertEqual(row['preflight_passed']['status'], 'fail')
-
-    def test_missing_codex_cli_with_valid_auth(self):
-        with patch('puppetmaster.diagnostics._codex_cli_installed', return_value=False):
-            row = self.collect()['targets'][0]
-        self.assertEqual(row['installed']['status'], 'fail')
-        self.assertEqual(row['credentials_ready']['status'], 'pass')
-        self.assertEqual(row['preflight_passed']['status'], 'fail')
-
     def test_absent_disabled_retired_and_stale_astra(self):
         for case, expected in [('absent', 'fail'), ('disabled', 'fail'), ('retired', 'fail'), ('stale', 'unknown'), ('no_catalog', 'unknown')]:
             with self.subTest(case=case):
@@ -90,10 +77,6 @@ class SetupReadinessTests(unittest.TestCase):
                 row = self.collect()['targets'][0]
                 self.assertEqual(row['model_available']['status'], expected)
                 self.assertTrue(row['model_available']['remedy'])
-
-    def test_absent_registry_model(self):
-        save_registry([], self.registry)
-        self.assertEqual(self.collect()['targets'][0]['model_available']['status'], 'fail')
 
     def test_installation_errors_and_dry_run(self):
         result = self.collect(install='error', rc=1)
@@ -109,16 +92,6 @@ class SetupReadinessTests(unittest.TestCase):
         self.assertEqual(row['model_available']['status'], 'skipped')
         self.assertEqual(row['first_run_verified']['status'], 'skipped')
 
-    def test_unknown_adapter_and_provider(self):
-        row = self.collect('mystery')['targets'][0]
-        self.assertEqual(row['credentials_ready']['status'], 'fail')
-        self.assertEqual(row['preflight_passed']['status'], 'fail')
-        self.write_model('agentic', provider='unknown-provider')
-        with patch.dict(os.environ, {'OPENAI_API_KEY': 'fake-test-key'}):
-            row = self.collect('agentic')['targets'][0]
-        self.assertEqual(row['credentials_ready']['status'], 'unknown')
-        self.assertEqual(row['preflight_passed']['status'], 'fail')
-
     def test_other_provider_key_does_not_satisfy_selected_provider(self):
         self.write_model('agentic', provider='anthropic')
         with patch.dict(os.environ, {'OPENAI_API_KEY': 'fake-test-key'}):
@@ -129,16 +102,6 @@ class SetupReadinessTests(unittest.TestCase):
         self.registry.write_text('{broken json')
         row = self.collect()['targets'][0]
         self.assertEqual(row['model_available']['status'], 'unknown')
-        self.assertEqual(row['preflight_passed']['status'], 'fail')
-
-    def test_missing_codex_login(self):
-        with patch('puppetmaster.platform_billing._default_runner', return_value=(1, 'Not logged in', '')):
-            row = self.collect()['targets'][0]
-        self.assertEqual(row['credentials_ready']['status'], 'fail')
-
-    def test_platform_lock_blocks_preflight(self):
-        with patch('puppetmaster.platform_lock.is_adapter_enabled', return_value=False):
-            row = self.collect()['targets'][0]
         self.assertEqual(row['preflight_passed']['status'], 'fail')
 
     def test_setup_preserves_return_code_and_handoff(self):

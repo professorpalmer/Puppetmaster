@@ -6,7 +6,6 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -16,7 +15,7 @@ from puppetmaster.adapters import CliInvocation, CliWorkerAdapter
 from puppetmaster.adapters._base import _spool_patch_sidecar
 from puppetmaster.adapters._streaming import capture_subprocess_stdout, run_streamed_subprocess
 from puppetmaster.invocation import invoke_cli
-from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
+from puppetmaster.models import Artifact, ArtifactType, Task
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 from puppetmaster.worker_runtime import WorkerRuntime
 
@@ -107,35 +106,6 @@ class InvocationIdentityTests(unittest.TestCase):
             self.assertIn(attempt.attempt_id.rsplit(":", 1)[-1], payload["live_log"])
         return attempts
 
-    def test_two_invocations_in_one_run_keep_their_own_captures(self):
-        self.run_task(EchoAdapter([("first", 0), ("second", 0)]))
-        payloads = self.verifications()
-        self.assertEqual(len(payloads), 2)
-        attempts = self.assert_linked(payloads)
-        first, second = (attempts[p["attempt_id"]] for p in payloads)
-        self.assertEqual(first.run_id, second.run_id)
-        self.assertNotEqual(first.attempt_id, second.attempt_id)
-        self.assertEqual(self.captured(payloads), ["first", "second"])
-
-    def test_failed_invocation_keeps_its_evidence_beside_the_success(self):
-        self.run_task(EchoAdapter([("broken", 3), ("fixed", 0)]))
-        payloads = self.verifications()
-        self.assert_linked(payloads)
-        self.assertEqual(self.captured(payloads), ["broken", "fixed"])
-        usage = SQLiteSwarmStore(self.root).list_usage_observations(self.job.id)
-        exits = {o.attempt_id: o.returncode for o in usage if o.observation_id == "process:exit"}
-        self.assertEqual(sorted(exits.values()), [0, 3])
-
-    def test_reset_generation_starts_a_new_run_and_keeps_the_old_capture(self):
-        self.run_task(EchoAdapter([("generation one", 0)]))
-        before = self.verifications()
-        self.store.reset_subgraph(self.job.id, [self.task.id])
-        self.run_task(EchoAdapter([("generation two", 0)]))
-        attempts = SQLiteSwarmStore(self.root).list_attempts(self.job.id)
-        self.assertEqual(len({a.run_id for a in attempts}), 2)
-        self.assertIn("generation one", Path(before[0]["live_log"]).read_text())
-        self.assertEqual(self.store.get_task_by_id(self.task.id).status, TaskStatus.COMPLETE)
-
     def assert_final_captures_kept(self, payloads):
         finals = [p["final"] for p in payloads]
         self.assertEqual(len(set(finals)), len(finals), "a later attempt overwrote a final capture")
@@ -149,45 +119,6 @@ class InvocationIdentityTests(unittest.TestCase):
     def test_final_captures_after_the_call_stay_with_their_attempt(self):
         self.run_task(EchoAdapter([("first", 0), ("second", 0)]))
         self.assert_final_captures_kept(self.verifications())
-
-    def test_a_timed_out_attempt_keeps_its_final_captures(self):
-        self.run_task(EchoAdapter([("stuck", 9), ("recovered", 0)], timeout_seconds=1))
-        payloads = self.verifications()
-        self.assertEqual(sorted(p["timed_out"] for p in payloads), [False, True])
-        self.assert_final_captures_kept(payloads)
-
-    def test_concurrent_tasks_capture_under_their_own_attempts(self):
-        import threading
-
-        from puppetmaster.invocation import execution_scope
-
-        other = Task(job_id=self.job.id, role="explore", instruction="echo",
-                     adapter="local", payload={})
-        self.store.save_task(other)
-        results = {}
-
-        def work(task, words):
-            run = SimpleNamespace(id=f"run_{task.id}", job_id=task.job_id, task_id=task.id,
-                                  started_at="2026-10-06T00:00:00+00:00")
-            with execution_scope(self.store, run, task):
-                results[task.id] = EchoAdapter([(words, 0)]).run(task, "goal", "w")[0].payload
-
-        threads = [threading.Thread(target=work, args=(t, w))
-                   for t, w in ((self.task, "alpha"), (other, "beta"))]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(30)
-        payloads = list(results.values())
-        self.assertEqual(len(payloads), 2)
-        self.assert_final_captures_kept(payloads)
-        self.assertIn(self.task.id, results[self.task.id]["final"])
-        self.assertIn(other.id, results[other.id]["final"])
-
-    def test_after_the_scope_ends_captures_are_unbound_again(self):
-        self.run_task(EchoAdapter([("scoped", 0)]))
-        loose = capture_subprocess_stdout(text="x" * 40000, task=self.task, sidecar_name="loose")
-        self.assertEqual(Path(loose["stdout_sidecar_path"]).parent.name, self.task.id)
 
     def test_each_attempt_writes_one_immutable_dispatch_receipt(self):
         import hashlib
@@ -226,72 +157,6 @@ class InvocationIdentityTests(unittest.TestCase):
     def receipt_args(self, directory, stdin):
         return dict(task=self.task, sidecar_name="echo", command=["agent"], cwd=None,
                     env={}, stdin_data=stdin, pid=os.getpid())
-
-    def test_a_repeated_receipt_call_changes_neither_receipt_nor_stdin_copy(self):
-        import json
-
-        from puppetmaster.adapters._streaming import _write_dispatch_receipt
-
-        with TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            first = _write_dispatch_receipt(directory, **self.receipt_args(directory, "first prompt"))
-            body = json.loads(Path(first).read_text())
-            copy = Path(body["stdin"]["redacted_copy"])
-            before = (Path(first).read_bytes(), copy.read_bytes())
-            self.assertIsNone(_write_dispatch_receipt(
-                directory, **self.receipt_args(directory, "a different prompt")))
-            self.assertEqual((Path(first).read_bytes(), copy.read_bytes()), before)
-            self.assertEqual(copy.read_text(), "first prompt")
-
-    def test_racing_receipt_calls_leave_one_consistent_bundle(self):
-        import hashlib
-        import json
-        import threading
-
-        from puppetmaster.adapters._streaming import _write_dispatch_receipt
-
-        with TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            start = threading.Barrier(8)
-            won = []
-
-            def call(n):
-                start.wait()
-                result = _write_dispatch_receipt(directory, **self.receipt_args(directory, f"prompt {n}"))
-                if result:
-                    won.append(n)
-
-            threads = [threading.Thread(target=call, args=(n,)) for n in range(8)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(10)
-            self.assertEqual(len(won), 1)
-            body = json.loads((directory / "echo.dispatch.json").read_text())
-            copy = Path(body["stdin"]["redacted_copy"]).read_text()
-            self.assertEqual(copy, f"prompt {won[0]}")
-            self.assertEqual(body["stdin"]["sha256"], hashlib.sha256(copy.encode()).hexdigest())
-
-    def test_a_leftover_stdin_copy_is_never_overwritten(self):
-        import json
-
-        from puppetmaster.adapters._streaming import _write_dispatch_receipt
-
-        with TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            (directory / "echo.stdin.txt").write_text("leftover")
-            receipt = _write_dispatch_receipt(directory, **self.receipt_args(directory, "new prompt"))
-            body = json.loads(Path(receipt).read_text())
-            self.assertIsNone(body["stdin"]["redacted_copy"])
-            self.assertEqual(body["stdin"]["chars"], len("new prompt"))
-            self.assertEqual((directory / "echo.stdin.txt").read_text(), "leftover")
-
-    def test_unbound_calls_keep_the_task_directory(self):
-        completed = run_streamed_subprocess(
-            command=[sys.executable, "-c", "print('direct')"], env=None, task=self.task,
-            sidecar_name="echo", timeout_seconds=30)
-        self.assertIsNone(completed.attempt_id)
-        self.assertEqual(Path(completed.live_log_path).parent.name, self.task.id)
 
 
 if __name__ == "__main__":

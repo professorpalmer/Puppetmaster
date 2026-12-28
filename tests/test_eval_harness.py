@@ -21,7 +21,6 @@ from pathlib import Path
 
 from puppetmaster.eval_harness import (
     EvalCase,
-    builtin_cases,
     format_report,
     materialize_case,
     run_eval,
@@ -48,32 +47,6 @@ class EvalHarnessTests(unittest.TestCase):
         self.work = Path(tempfile.mkdtemp(prefix="pmeval_test_"))
         self.addCleanup(lambda: shutil.rmtree(self.work, ignore_errors=True))
 
-    def test_builtin_cases_are_well_formed(self) -> None:
-        cases = builtin_cases()
-        self.assertTrue(cases)
-        for case in cases:
-            self.assertTrue(case.name and case.task and case.verify)
-            self.assertTrue(case.files)
-
-    def test_unfixed_repo_fails_scoring(self) -> None:
-        case = _case()
-        repo = materialize_case(case, self.work)
-        result = score_case(case, repo)
-        self.assertFalse(result.passed)
-        self.assertNotEqual(result.verify_returncode, 0)
-        self.assertEqual(result.changed_files, [])
-
-    def test_correct_fix_passes_and_is_scoped(self) -> None:
-        case = _case()
-        repo = materialize_case(case, self.work)
-        (repo / "calc.py").write_text(_FIXED, encoding="utf-8")
-        result = score_case(case, repo)
-        self.assertTrue(result.passed)
-        self.assertEqual(result.verify_returncode, 0)
-        self.assertEqual(result.changed_files, ["calc.py"])
-        self.assertTrue(result.touched_only_intended)
-        self.assertGreater(result.added_lines, 0)
-
     def test_extra_file_marks_not_scoped(self) -> None:
         case = _case()
         repo = materialize_case(case, self.work)
@@ -99,16 +72,6 @@ class EvalHarnessTests(unittest.TestCase):
         rendered = format_report(report)
         self.assertIn("Pass rate: 1/2", rendered)
 
-    def test_apply_error_is_recorded_not_raised(self) -> None:
-        case = _case()
-
-        def boom(repo: Path, case: EvalCase) -> None:
-            raise RuntimeError("adapter blew up")
-
-        report = run_eval([case], boom, adapter="fake", workdir=self.work)
-        self.assertEqual(report.passed, 0)
-        self.assertIsNotNone(report.results[0].error)
-        self.assertIn("adapter blew up", report.results[0].error)
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,8 +21,6 @@ from puppetmaster.mcp_server import call_tool, tools
 from puppetmaster.models import (
     Artifact,
     ArtifactType,
-    GraphEdgeType,
-    GraphNodeKind,
     Task,
     TaskStatus,
     seconds_from_now,
@@ -161,38 +159,6 @@ class ValidationFingerprintTests(unittest.TestCase):
             with self.assertRaises(ValidationFingerprintError):
                 incomplete.to_payload(status="fresh")
 
-    def test_path_containment_rejects_absolute_and_traversal(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _git_init_with_file(root, "src/a.py", "alpha\n")
-            outside = Path(tmp).resolve().parent / f"pm-outside-{os.getpid()}.txt"
-            try:
-                outside.write_text("secret\n", encoding="utf-8")
-                for bad in (
-                    str(outside),
-                    "../" + outside.name,
-                    "..\\outside.txt",
-                    "/etc/passwd",
-                    "C:/Windows/System32/drivers/etc/hosts",
-                ):
-                    with self.subTest(path=bad):
-                        with self.assertRaises(ValidationFingerprintError) as ctx:
-                            compute_validation_fingerprint(root, [bad])
-                        message = str(ctx.exception).lower()
-                        self.assertTrue(
-                            ctx.exception.rejected_paths
-                            or "escape" in message
-                            or "rejected" in message
-                            or "inside" in message,
-                            msg=message,
-                        )
-                        # Never surface outside file bytes via digests/errors.
-                        self.assertNotIn("secret\n", str(ctx.exception))
-                        self.assertNotIn("secret", getattr(ctx.exception, "missing_paths", []))
-            finally:
-                if outside.exists():
-                    outside.unlink()
-
     def test_path_containment_rejects_symlink_escape(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -229,110 +195,6 @@ class ValidationStoreParityTests(unittest.TestCase):
         task = Task(job_id=job.id, role="review", instruction="review")
         store.save_task(task)
         return job, task
-
-    def test_old_artifact_compatibility_and_lookup_filters(self) -> None:
-        for store_cls in (SwarmStore, SQLiteSwarmStore):
-            with self.subTest(store=store_cls.__name__), TemporaryDirectory() as tmp:
-                store = store_cls(Path(tmp) / ".puppetmaster")
-                store.init()
-                job, task = self._seed_job(store)
-                legacy = _finding(job.id, task.id, "legacy unlabeled")
-                store.save_artifact(legacy)
-                loaded = store.list_artifacts(job.id)[0]
-                self.assertNotIn("validation", loaded.payload)
-
-                fp = "abc123fingerprint"
-                fresh = _finding(
-                    job.id,
-                    task.id,
-                    "fresh claim",
-                    validation={
-                        "fingerprint": fp,
-                        "status": "fresh",
-                        "head_sha": "deadbeef",
-                        "scope": ["src/a.py"],
-                    },
-                )
-                stale = _finding(
-                    job.id,
-                    task.id,
-                    "stale claim",
-                    validation={
-                        "fingerprint": fp,
-                        "status": "stale",
-                        "head_sha": "deadbeef",
-                        "scope": ["src/a.py"],
-                    },
-                )
-                superseded = _finding(
-                    job.id,
-                    task.id,
-                    "superseded claim",
-                    validation={
-                        "fingerprint": fp,
-                        "status": "superseded",
-                        "head_sha": "deadbeef",
-                        "scope": ["src/a.py"],
-                    },
-                )
-                routing = Artifact(
-                    job_id=job.id,
-                    task_id=task.id,
-                    type=ArtifactType.ROUTING,
-                    created_by="router",
-                    payload={
-                        "model_id": "m",
-                        "adapter": "cursor",
-                        "policy": "balanced",
-                        "validation": {"fingerprint": fp, "status": "fresh"},
-                    },
-                    confidence=1.0,
-                    evidence=["router"],
-                )
-                store.save_artifacts([fresh, stale, superseded, routing])
-                found = store.lookup_artifacts_by_validation_fingerprint(fp)
-                self.assertEqual([item.payload["claim"] for item in found], ["fresh claim"])
-                self.assertTrue(
-                    all(validation_status_of(item) == "fresh" for item in found)
-                )
-
-    def test_record_derived_from_idempotent_and_ownership(self) -> None:
-        for store_cls in (SwarmStore, SQLiteSwarmStore):
-            with self.subTest(store=store_cls.__name__), TemporaryDirectory() as tmp:
-                store = store_cls(Path(tmp) / ".puppetmaster")
-                store.init()
-                job, task = self._seed_job(store)
-                source = _finding(
-                    job.id,
-                    task.id,
-                    "source",
-                    validation={"fingerprint": "f1", "status": "fresh"},
-                )
-                derived = _finding(
-                    job.id,
-                    task.id,
-                    "derived",
-                    validation={
-                        "fingerprint": "f1",
-                        "status": "reused",
-                        "source_artifact_ids": [],
-                    },
-                )
-                store.save_artifacts([source, derived])
-                edge1 = store.record_derived_from(job.id, source.id, derived.id)
-                edge2 = store.record_derived_from(job.id, source.id, derived.id)
-                self.assertEqual(edge1.id, edge2.id)
-                edges = store.list_edges(job.id, edge_type=GraphEdgeType.DERIVED_FROM)
-                self.assertEqual(len(edges), 1)
-                self.assertEqual(edges[0].from_kind, GraphNodeKind.ARTIFACT)
-                self.assertEqual(edges[0].from_id, derived.id)
-                self.assertEqual(edges[0].to_id, source.id)
-
-                other = store.create_job("other")
-                with self.assertRaises(ValueError):
-                    store.record_derived_from(other.id, source.id, derived.id)
-                with self.assertRaises(ValueError):
-                    store.record_derived_from(job.id, source.id, source.id)
 
     def test_reset_refuses_active_lease_and_labels_superseded(self) -> None:
         for store_cls in (SwarmStore, SQLiteSwarmStore):

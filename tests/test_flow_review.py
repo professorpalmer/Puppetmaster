@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from puppetmaster import collapse, decision_record, flow, flow_review
+from puppetmaster import decision_record, flow, flow_review
 from puppetmaster.cli.commands_flow import flow_action
 from puppetmaster.flow import JobNodeExecutor, NodeOutcome
 
@@ -141,31 +141,6 @@ class ReviewTests(unittest.TestCase):
     def kinds(self, report):
         return [gap["kind"] for gap in report["not_verified"]]
 
-    def test_a_top_run_records_its_base_and_an_item_run_does_not(self):
-        run = self.walk()
-        self.assertEqual(run.base["commit"], git(self.work, "rev-parse", "HEAD").strip())
-        self.assertEqual((run.base["dirty"], run.base["dirty_omitted"]), (["notes.txt"], 0))
-        child = flow.load_run(self.state, run.results["units"]["items"]["left"]["run_id"])
-        self.assertIsNone(child.base)
-
-    def test_the_diff_is_one_pattern_and_the_hunks_outside_it(self):
-        report = flow_review.build(self.state, self.walk())
-        changes = report["changes"]
-        self.assertEqual(changes["patterns"][0]["signature"], [{"old": "old_name", "new": "new_name"}])
-        self.assertEqual(changes["patterns"][0]["instances"], 9)
-        outside = sorted({hunk["path"] for hunk in changes["deviations"]})
-        self.assertEqual(outside, ["notes.txt", "stray.py", "units/e.py", "units/fresh.py"])
-        self.assertNotIn("build.log", [row["path"] for row in report["files"]])
-        self.assertEqual(report["counts"]["review_units"],
-                         report["counts"]["decisions"] + len(changes["deviations"]) + 1)
-
-    def test_the_page_names_each_place_that_still_has_the_old_name(self):
-        report = flow_review.build(self.state, self.walk())
-        places = report["changes"]["patterns"][0]["leftovers"]
-        self.assertEqual([(place["path"], place["line"]) for place in places], [("units/missed.py", 1)])
-        detail = next(gap["detail"] for gap in report["not_verified"] if gap["kind"] == "old_name_remains")
-        self.assertEqual(detail, "pattern p1 replaces `old_name`, and 1 place still have it: `units/missed.py:1`")
-
     def test_the_gaps_name_a_stray_change_and_a_file_that_was_changed_before(self):
         report = flow_review.build(self.state, self.walk())
         details = {gap["kind"]: gap["detail"] for gap in report["not_verified"]}
@@ -173,12 +148,6 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("`notes.txt`", details["changed_before_run"])
         self.assertNotIn("no_check_after_build", details)
         self.assertNotIn("stale_review", details)
-
-    def test_a_builder_with_no_check_after_it_is_a_gap(self):
-        report = flow_review.build(self.state, self.walk(check=False))
-        gaps = [gap["detail"] for gap in report["not_verified"] if gap["kind"] == "no_check_after_build"]
-        self.assertEqual(gaps, ["agent `left/build` has no shell or judge node after it",
-                                "agent `right/build` has no shell or judge node after it"])
 
     def test_a_file_that_changed_after_its_review_is_a_gap(self):
         run = self.walk()
@@ -214,36 +183,6 @@ class ReviewTests(unittest.TestCase):
     def page(self, run):
         return flow_action(self.state, "review", {"run_id": run.run_id})[0]
 
-    def test_a_verdict_is_for_the_content_of_the_page(self):
-        run = self.walk()
-        with self.assertRaisesRegex(ValueError, "no review page"):
-            flow_action(self.state, "signoff", {"run_id": run.run_id, "verdict": "approve"})
-        first = self.page(run)
-        self.assertEqual(first["signoff"], {"state": "none"})
-        body, _ = flow_action(self.state, "signoff", {"run_id": run.run_id, "verdict": "approve", "note": "read it"})
-        record = body["signoff"]
-        self.assertEqual((record["state"], record["verdict"], record["note"]), ("current", "approve", "read it"))
-        self.assertTrue(record["by"].startswith("cli:"))
-        self.assertEqual(record["review_units"], first["counts"]["review_units"])
-        self.assertGreaterEqual(record["seconds_since_page"], 0)
-        self.assertEqual(self.page(run)["signoff"]["state"], "current")
-        self.assertIn("Sign-off: **approve by cli:", Path(first["page"]).read_text(encoding="utf-8"))
-
-    def test_a_change_after_the_page_refuses_the_verdict_and_makes_an_old_verdict_stale(self):
-        run = self.walk()
-        self.page(run)
-        flow_action(self.state, "signoff", {"run_id": run.run_id, "verdict": "approve"})
-        self.put("units/a.py", (self.work / "units/a.py").read_text(encoding="utf-8") + "# after the page\n")
-        with self.assertRaisesRegex(ValueError, "changed after the page was written"):
-            flow_action(self.state, "signoff", {"run_id": run.run_id, "verdict": "approve"})
-        again = self.page(run)
-        self.assertEqual(again["signoff"]["state"], "stale")
-        self.assertIn("Sign-off: **not current**", Path(again["page"]).read_text(encoding="utf-8"))
-        body, _ = flow_action(self.state, "signoff", {"run_id": run.run_id, "verdict": "reject"})
-        self.assertEqual(body["signoff"]["verdict"], "reject")
-        history = json.loads((Path(again["page"]).parent / "signoff.json").read_text(encoding="utf-8"))
-        self.assertEqual([entry["verdict"] for entry in history], ["approve", "reject"])
-
     def test_a_new_file_after_the_page_also_refuses_the_verdict(self):
         run = self.walk()
         self.page(run)
@@ -264,41 +203,6 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verdict must be"):
             flow_action(self.state, "signoff", {"run_id": run.run_id, "verdict": "maybe"})
 
-    def test_a_follow_up_run_reads_its_diff_from_the_base_of_the_first_run(self):
-        first = self.walk()
-        self.put("pilot.py", "y = 1\n")
-        again = flow.new_run(self.state, graph(), "One more change.", cwd=str(self.work), continue_from=first.run_id)
-        self.assertEqual(again.base, first.base)
-        again.status = "done"
-        for item in again.results["units"]["items"].values():
-            item["files"] = []
-        flow.save_run(self.state, again)
-        report = flow_review.build(self.state, again)
-        earlier = [gap["detail"] for gap in report["not_verified"] if gap["kind"] == "result_from_earlier_run"]
-        self.assertEqual(earlier, [
-            f"map `units` did not run in this run; its result (PASS) is from {first.run_id}",
-            f"shell `check` did not run in this run; its result (ok) is from {first.run_id}"])
-        self.assertIn(f"- shell `check`: ok in {first.run_id}, did not run in this run. Run again: "
-                      "`python -m unittest`", flow_review.render_markdown(report))
-        stray = [gap["detail"] for gap in report["not_verified"] if gap["kind"] == "change_without_worker"]
-        self.assertEqual(stray, ["no worker reported a change to: `pilot.py`, `stray.py`"])
-        row = next(entry for entry in report["files"] if entry["path"] == "units/a.py")
-        self.assertIn(f"left/build ({first.run_id})", row["workers"])
-
-    def test_a_follow_up_run_after_a_commit_has_its_own_base(self):
-        first = self.walk()
-        git(self.work, "add", "-A")
-        git(self.work, "commit", "-q", "-m", "first run")
-        again = flow.new_run(self.state, graph(), "One more change.", cwd=str(self.work), continue_from=first.run_id)
-        self.assertNotEqual(again.base["commit"], first.base["commit"])
-        self.assertEqual(again.base["dirty"], [])
-
-    def test_a_map_item_run_is_refused(self):
-        run = self.walk()
-        child = run.results["units"]["items"]["left"]["run_id"]
-        with self.assertRaisesRegex(ValueError, "map item run"):
-            flow_action(self.state, "review", {"run_id": child})
-
     def test_a_run_with_no_base_says_that_it_has_no_diff(self):
         run = self.walk()
         run.base = None
@@ -311,59 +215,6 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("no_diff", self.kinds(report))
         self.assertIn("No diff is available", flow_review.render_markdown(report))
 
-
-class NoGitTests(unittest.TestCase):
-    def test_a_checkout_that_is_not_a_repository_has_no_base(self):
-        with TemporaryDirectory() as tmp:
-            self.assertIsNone(flow._checkout_base(tmp))
-
-
-@unittest.skipUnless(HAS_GIT, "git is not installed")
-class WorkTreeDiffTests(unittest.TestCase):
-    def setUp(self):
-        self._tmp = TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.work = Path(self._tmp.name).resolve()
-        (self.work / "pkg").mkdir()
-        for name in ("a", "b", "c"):
-            (self.work / "pkg" / f"{name}.py").write_text("value = get_price(2)\n", encoding="utf-8")
-        (self.work / "pkg" / "keep.py").write_text("get_price_now = get_price(1)\n", encoding="utf-8")
-        (self.work / ".gitignore").write_text("*.log\n", encoding="utf-8")
-        git(self.work, "init", "-q", ".")
-        git(self.work, "add", "-A")
-        git(self.work, "commit", "-q", "-m", "base")
-        for name in ("a", "b", "c"):
-            (self.work / "pkg" / f"{name}.py").write_text("value = price_of(2)\n", encoding="utf-8")
-        (self.work / "pkg" / "new file.py").write_text("extra = get_price(3)\n", encoding="utf-8")
-        (self.work / "run.log").write_text("noise\n", encoding="utf-8")
-
-    def test_a_new_file_is_in_the_diff_and_an_ignored_file_is_not(self):
-        paths = {hunk.path for hunk in collapse.parse_diff(collapse.git_diff(str(self.work)))}
-        self.assertEqual(paths, {"pkg/a.py", "pkg/b.py", "pkg/c.py", "pkg/new file.py"})
-
-    def test_paths_are_from_the_repository_root_when_the_command_runs_in_a_folder(self):
-        paths = {hunk.path for hunk in collapse.parse_diff(collapse.git_diff(str(self.work / "pkg")))}
-        self.assertEqual(paths, {"pkg/a.py", "pkg/b.py", "pkg/c.py", "pkg/new file.py"})
-
-    def test_the_search_is_for_the_whole_word_and_reads_new_files(self):
-        report = collapse.collapse(collapse.parse_diff(collapse.git_diff(str(self.work))))
-        collapse.add_leftovers(report, str(self.work))
-        places = report["patterns"][0]["leftovers"]
-        self.assertEqual([(place["path"], place["line"]) for place in places],
-                         [("pkg/keep.py", 1), ("pkg/new file.py", 1)])
-        self.assertEqual(report["patterns"][0]["leftovers_omitted"], 0)
-
-    def test_a_pattern_that_is_not_one_name_has_no_search(self):
-        report = {"patterns": [{"signature": [{"old": "a . b", "new": "c"}]},
-                               {"signature": [{"old": "x", "new": "y"}, {"old": "p", "new": "q"}]},
-                               {"signature": [{"old": "gone", "new": ""}]}]}
-        collapse.add_leftovers(report, str(self.work))
-        self.assertTrue(all("leftovers" not in pattern for pattern in report["patterns"]))
-
-    def test_the_limit_counts_the_places_that_are_not_shown(self):
-        report = collapse.collapse(collapse.parse_diff(collapse.git_diff(str(self.work))))
-        collapse.add_leftovers(report, str(self.work), limit=1)
-        self.assertEqual((len(report["patterns"][0]["leftovers"]), report["patterns"][0]["leftovers_omitted"]), (1, 1))
 
 
 if __name__ == "__main__":

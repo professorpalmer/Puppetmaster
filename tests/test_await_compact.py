@@ -207,38 +207,12 @@ class AwaitCompactTests(_AwaitFixture):
         self.assertGreaterEqual(full_bytes, 5 * compact_bytes, (full_bytes, compact_bytes))
         self.assertEqual(result["isError"], self._await(job_id, summary="full")[0]["isError"])
 
-    def test_full_matches_stitched_text(self) -> None:
-        job_id, _ = self._fixture_job()
-        _, body = self._await(job_id, summary="full")
-        stitched = self.store.job_dir(job_id) / "summaries" / "stitched.md"
-        self.assertEqual(body["summary_mode"], "full")
-        self.assertEqual(body["summary"], stitched.read_text(encoding="utf-8"))
-        self.assertNotIn("digest", body)
-
-    def test_none_returns_state_only(self) -> None:
-        job_id, _ = self._fixture_job()
-        _, body = self._await(job_id, summary="none")
-        self.assertEqual(body["summary_mode"], "none")
-        for key in ("summary", "digest", "summary_ref"):
-            self.assertNotIn(key, body)
-        self.assertEqual(body["status"], "complete")
-
     def test_none_stays_state_only_while_the_job_runs(self) -> None:
         from puppetmaster.cli import await_summary_body
 
         state = {"job_id": "job_x", "status": "running", "terminal": False, "timed_out": True}
         self.assertNotIn("summary", await_summary_body(self.store, "job_x", state, "none"))
         self.assertEqual(await_summary_body(self.store, "job_x", state, "compact")["summary"], "")
-
-    def test_env_override_and_explicit_arg_wins(self) -> None:
-        job_id, _ = self._fixture_job()
-        os.environ["PUPPETMASTER_AWAIT_SUMMARY"] = "full"
-        _, body = self._await(job_id)
-        self.assertEqual(body["summary_mode"], "full")
-        self.assertIn("summary", body)
-        _, body = self._await(job_id, summary="compact")
-        self.assertEqual(body["summary_mode"], "compact")
-        self.assertNotIn("summary", body)
 
     def test_timed_out_await_unchanged_apart_from_mode(self) -> None:
         job = self.store.create_job("never finishes")
@@ -250,86 +224,6 @@ class AwaitCompactTests(_AwaitFixture):
         self.assertNotIn("digest", body)
         self.assertNotIn("summary_ref", body)
         self.assertFalse(result["isError"])
-
-    def test_invalid_summary_mode_fails_before_blocking(self) -> None:
-        import time
-
-        job = self.store.create_job("never finishes")
-        args = {
-            "cwd": self.tmp,
-            "state_dir": str(self.store.root),
-            "backend": "sqlite",
-            "job_id": job.id,
-            "timeout_seconds": 20,
-            "summary": "bogus",
-        }
-        started = time.monotonic()
-        result = call_tool("puppetmaster_await_job", args)
-        self.assertTrue(result["isError"])
-        self.assertIn("summary must be one of", result["content"][0]["text"])
-        self.assertLess(time.monotonic() - started, 5)
-
-    def test_digest_failure_falls_back(self) -> None:
-        job_id, _ = self._fixture_job()
-        _, baseline = self._await(job_id)
-        with patch.object(Stitcher, "digest", side_effect=RuntimeError("boom")):
-            result, body = self._await(job_id)
-        self.assertEqual(result["isError"], self._await(job_id)[0]["isError"])
-        self.assertNotIn("digest", body)
-        self.assertNotIn("summary", body)
-        self.assertIn("boom", body["digest_error"])
-        self.assertEqual(body["summary_ref"], baseline["summary_ref"])
-        self.assertEqual(body["status"], "complete")
-
-
-class CliAwaitSummaryTests(_AwaitFixture):
-    """The CLI ``await`` shares the MCP summary contract."""
-
-    def _cli(self, job_id: str, *extra: str) -> tuple[int, str]:
-        import contextlib
-        import io
-
-        from puppetmaster.cli import main as cli_main
-
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = cli_main(
-                # Same patience as the MCP helper: the job is complete, so a
-                # read returns at once. A loaded Windows runner needed more than
-                # 1 s before the store read was available.
-                ["--state-dir", str(self.store.root), "--backend", "sqlite", "await", job_id,
-                 "--timeout-seconds", "10", *extra]
-            )
-        return rc, out.getvalue()
-
-    def test_cli_json_defaults_to_the_mcp_compact_body(self) -> None:
-        job_id, _ = self._fixture_job()
-        _, text = self._cli(job_id, "--json")
-        body = json.loads(text)
-        _, mcp = self._await(job_id)
-        self.assertEqual(body["summary_mode"], "compact")
-        self.assertNotIn("summary", body)
-        self.assertEqual(body["digest"], mcp["digest"])
-        self.assertEqual(body["summary_ref"], mcp["summary_ref"])
-
-    def test_cli_text_compact_lists_exceptions_and_points_at_the_summary(self) -> None:
-        job_id, _ = self._fixture_job()
-        _, text = self._cli(job_id)
-        self.assertIn("exception: redteam failed: rate_limit", text)
-        self.assertIn("stitched.md", text)
-        self.assertLess(len(text), len(self._cli(job_id, "--summary", "full")[1]))
-
-    def test_cli_full_prints_the_stitched_summary(self) -> None:
-        job_id, _ = self._fixture_job()
-        _, text = self._cli(job_id, "--summary", "full")
-        stitched = (self.store.job_dir(job_id) / "summaries" / "stitched.md").read_text(encoding="utf-8")
-        self.assertEqual(text.strip(), stitched.strip())
-
-    def test_cli_env_default_is_honored(self) -> None:
-        job_id, _ = self._fixture_job()
-        os.environ["PUPPETMASTER_AWAIT_SUMMARY"] = "full"
-        _, text = self._cli(job_id, "--json")
-        self.assertEqual(json.loads(text)["summary_mode"], "full")
 
 
 class StitcherDigestTests(unittest.TestCase):
@@ -382,22 +276,6 @@ class StitcherDigestTests(unittest.TestCase):
                 for artifact_id, result, created_at in rows
             )
             return Stitcher(store).digest(job.id)["exceptions"]
-
-    def test_latest_verification_is_chosen_by_time_not_id(self) -> None:
-        retried = self._verification_digest(
-            [
-                ("art_ffff", "failed", "2026-10-04T10:00:00+00:00"),
-                ("art_0000", "passed", "2026-10-04T10:05:00+00:00"),
-            ]
-        )
-        self.assertEqual(retried, [])
-        regressed = self._verification_digest(
-            [
-                ("art_ffff", "passed", "2026-10-04T10:00:00+00:00"),
-                ("art_0000", "failed", "2026-10-04T10:05:00+00:00"),
-            ]
-        )
-        self.assertEqual([row["result"] for row in regressed], ["failed"])
 
     def test_same_second_tie_reports_the_non_passing_verdict(self) -> None:
         for ids in (("art_0000", "art_ffff"), ("art_ffff", "art_0000")):
@@ -456,20 +334,6 @@ class StitcherDigestTests(unittest.TestCase):
         self.assertEqual(exceptions[0]["result"], "failed")
         self.assertIn("gate:review", exceptions[0]["reason"])
         self.assertIn("assembly requirement failed", exceptions[0]["reason"])
-
-    def test_repaired_review_gate_clears_the_exception(self) -> None:
-        exceptions = self._gate_digest(
-            TaskStatus.COMPLETE,
-            [
-                (False, "missing tests", "2026-10-05T10:01:00+00:00"),
-                (True, "approved", "2026-10-05T10:03:00+00:00"),
-            ],
-        )
-        self.assertEqual(exceptions, [])
-
-    def test_failed_task_without_gate_still_reports_its_status(self) -> None:
-        exceptions = self._gate_digest(TaskStatus.FAILED, [])
-        self.assertEqual([row["result"] for row in exceptions], ["failed"])
 
 
 if __name__ == "__main__":

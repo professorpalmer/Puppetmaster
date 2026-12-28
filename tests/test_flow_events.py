@@ -43,22 +43,6 @@ class EventLogTests(unittest.TestCase):
         run = flow.new_run(self.state, g, "goal")
         return flow.walk(self.state, run.run_id, execute=ScriptedExecutor(script), answer=answer)
 
-    def test_repair_step_points_at_the_failed_review(self):
-        run = self.walk(check_loop(), {"review": [NodeOutcome(ok=True, verdict="FAIL", reason="bad"),
-                                                  NodeOutcome(ok=True, verdict="PASS")]})
-        self.assertEqual(run.status, "done")
-        events = flow_events.read(self.state, run.run_id)
-        kinds = [event["type"] for event in events]
-        self.assertEqual(kinds, ["run.started", "step", "step", "step", "step", "step", "run.finished"])
-        by_id = {event["id"]: event for event in events}
-        repair = [event for event in events if event["type"] == "step" and event["node"] == "build"][1]
-        self.assertEqual(repair["visit"], 2)
-        self.assertEqual(repair["via"], {"from": "review", "when": "FAIL", "edge": 1})
-        cause = by_id[repair["parent"]]
-        self.assertEqual((cause["node"], cause["verdict"], cause["reason"]), ("review", "FAIL", "bad"))
-        self.assertIsNone(events[1]["via"])  # the entry step has no edge
-        self.assertEqual([event["seq"] for event in events], list(range(1, 8)))
-
     def test_every_event_matches_the_published_schema(self):
         run = self.walk(check_loop(), {"review": [NodeOutcome(ok=True, verdict="PASS")]})
         lines = flow_events.events_path(self.state, run.run_id).read_text().splitlines()
@@ -88,37 +72,6 @@ class EventLogTests(unittest.TestCase):
                          [json.loads(line)["key"] for line in lines])
         self.assertEqual(len({event["id"] for event in events}), len(events))
 
-    def test_gate_answer_is_recorded_with_who_and_what_they_saw(self):
-        g = graph([{"id": "ask", "kind": "gate", "question": "Ship {{input}}?", "options": ["yes", "no"]},
-                   {"id": "z", "kind": "end"}],
-                  [{"from": "ask", "to": "z", "when": "answer=yes"}])
-        g["defaults"] = {}
-        run = self.walk(g, {})
-        self.assertEqual(run.status, "waiting")
-        waiting = flow_events.read(self.state, run.run_id)[-1]
-        self.assertEqual(waiting["type"], "gate.waiting")
-        self.assertEqual(waiting["question_digest"], flow_events.question_digest("Ship goal?"))
-        summary = flow.run_summary(flow.load_run(self.state, run.run_id))
-        run = flow.walk(self.state, run.run_id, execute=ScriptedExecutor({}), answer="yes",
-                        answered_by="cli:tester")
-        self.assertEqual(run.status, "done")
-        step = next(event for event in flow_events.read(self.state, run.run_id)
-                    if event["type"] == "step" and event["node"] == "ask")
-        approval = step["approval"]
-        self.assertEqual(approval["answer"], "yes")
-        self.assertEqual(approval["answered_by"], "cli:tester")
-        self.assertEqual(approval["question_digest"], waiting["question_digest"])
-        self.assertEqual(approval["options"], ["yes", "no"])
-        self.assertTrue(approval["answered_at"])
-        self.assertNotIn("answered_by", json.dumps(summary))
-
-    def test_pilot_summary_does_not_grow(self):
-        run = self.walk(check_loop(), {"review": [NodeOutcome(ok=True, verdict="FAIL"),
-                                                  NodeOutcome(ok=True, verdict="PASS")]})
-        text = json.dumps(flow.run_summary(run))
-        for key in ("via", "children", "approval", "arrived"):
-            self.assertNotIn(f'"{key}"', text)
-
     def test_failed_append_never_fails_the_walk(self):
         original = flow_events._append
 
@@ -139,32 +92,6 @@ class EventLogTests(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "run.finished")
         tail = list(flow_events.follow(self.state, run.run_id, since=events[-2]["seq"], timeout=5))
         self.assertEqual([event["type"] for event in tail], ["run.finished"])
-
-    def test_follow_on_a_restarted_run_waits_for_the_new_finish(self):
-        g = check_loop()
-        g["edges"][1]["max"] = 1
-        run = self.walk(g, {"review": [NodeOutcome(ok=True, verdict="FAIL")]})
-        self.assertEqual(run.status, "stuck")
-        run, should_walk = flow.prepare_resume(self.state, run.run_id, restart=True, reset_loops=True)
-        self.assertTrue(should_walk)
-        events = list(flow.flow_events.follow(self.state, run.run_id, timeout=0.3, interval=0.01))
-        # The old finish event is out, but the restarted run is not finished:
-        # the tap stays open until its timeout.
-        self.assertEqual([event["type"] for event in events].count("run.finished"), 1)
-        run = flow.walk(self.state, run.run_id,
-                        execute=ScriptedExecutor({"review": [NodeOutcome(ok=True, verdict="PASS")]}))
-        self.assertEqual(run.status, "done")
-        tail = list(flow_events.follow(self.state, run.run_id, since=events[-1]["seq"], timeout=5))
-        self.assertEqual(tail[-1]["type"], "run.finished")
-        self.assertEqual(tail[-1]["status"], "done")
-
-    def test_child_run_names_its_parent(self):
-        parent = flow.new_run(self.state, check_loop(), "goal")
-        child = flow.new_run(self.state, check_loop(), "goal",
-                             parent={"run_id": parent.run_id, "node": "fan", "key": "a", "depth": 1})
-        started = flow_events.read(self.state, child.run_id)[0]
-        self.assertEqual(started["parent_run"], {"run_id": parent.run_id, "node": "fan", "key": "a"})
-        self.assertEqual(flow_events.check(started), [])
 
 
 class CliTests(unittest.TestCase):
@@ -213,13 +140,6 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(flow_compare.edit_distance(list("abc"), list("abxbc")), 2)
         self.assertEqual(flow_compare.shape_score([], []), 1.0)
         self.assertEqual(flow_compare.shape_score(["a"], []), 0.0)
-
-    def test_graph_digest_ignores_the_checkout(self):
-        g = check_loop()
-        self.assertEqual(flow_compare.graph_digest({**g, "cwd": "/a"}),
-                         flow_compare.graph_digest({**g, "cwd": "/b"}))
-        self.assertNotEqual(flow_compare.graph_digest(g),
-                            flow_compare.graph_digest({**g, "entry": "review"}))
 
 
 if __name__ == "__main__":

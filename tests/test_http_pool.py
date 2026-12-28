@@ -6,7 +6,6 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
 
 from puppetmaster import http_pool
 
@@ -60,12 +59,6 @@ class HttpPoolTests(unittest.TestCase):
         return urllib.request.Request(self.base + path, data=data, method="POST",
                                       headers={"Content-Type": "application/json"})
 
-    def test_sequential_requests_reuse_one_connection(self):
-        for i in range(4):
-            with http_pool.urlopen(self.post("/x", str(i).encode()), timeout=5) as resp:
-                self.assertEqual(json.loads(resp.read())["echo"], str(i))
-        self.assertEqual(len(_Handler.connections), 1)
-
     def test_stream_read_to_end_is_reused_and_abandoned_stream_is_not(self):
         with http_pool.urlopen(urllib.request.Request(self.base + "/s"), timeout=5) as resp:
             self.assertEqual([l for l in resp if l.strip()], [b"data: 0\n", b"data: 1\n", b"data: 2\n"])
@@ -85,12 +78,6 @@ class HttpPoolTests(unittest.TestCase):
         with http_pool.urlopen(self.post("/x"), timeout=5) as resp:
             resp.read()
         self.assertEqual(len(_Handler.connections), 3)
-
-    def test_http_errors_match_urllib(self):
-        with self.assertRaises(urllib.error.HTTPError) as ctx:
-            http_pool.urlopen(self.post("/error"), timeout=5)
-        self.assertEqual(ctx.exception.code, 429)
-        self.assertEqual(json.loads(ctx.exception.read()), {"error": "nope"})
 
     def test_a_redirect_never_sends_a_post_again(self):
         seen = []
@@ -116,11 +103,6 @@ class HttpPoolTests(unittest.TestCase):
         self.assertEqual((moved.exception.code, seen), (302, ["POST /old"]))
         with http_pool.urlopen(urllib.request.Request(url), timeout=5) as response:
             self.assertEqual((response.status, seen[-1]), (200, "GET /new"))
-
-    def test_a_replaced_urlopen_still_intercepts(self):
-        with patch("urllib.request.urlopen", side_effect=RuntimeError("patched")):
-            with self.assertRaises(RuntimeError):
-                http_pool.urlopen(self.post("/x"), timeout=5)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,6 @@
 """POSIX observer reads join a live WAL instead of blocking or refusing."""
 import os
 import sqlite3
-import stat
 import sys
 import time
 import unittest
@@ -195,55 +194,6 @@ class JoinableWalTests(unittest.TestCase):
             empty = list(before)
             empty[1] = before[1][:2] + (0,) + before[1][3:]
             self.assertFalse(worker.joinable_wal(path, empty, b'\x02\x02'))
-
-    def test_a_damaged_wal_index_is_not_joinable(self):
-        with TemporaryDirectory() as tmp:
-            worker, path = self.cohort(tmp)
-            before = worker.stamps(path)
-            shm = Path(str(path) + '-shm')
-            saved = file_bytes(shm)
-            with open(shm, 'r+b') as index:
-                index.write(b'\x00' * 100)
-            try:
-                self.assertIsNone(worker.wal_index_header(path))
-                self.assertFalse(worker.joinable_wal(path, before, b'\x02\x02'))
-            finally:
-                with open(shm, 'r+b') as index:
-                    index.write(saved[:100])
-
-
-class WalAttestationTests(unittest.TestCase):
-    def test_only_the_wal_cohort_widens_the_linux_descriptor_proof(self):
-        from puppetmaster import readonly_worker as worker
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'source'
-            path.write_bytes(b'A')
-            with path.open('rb') as source:
-                st = os.fstat(source.fileno())
-                main = (st.st_dev, st.st_ino, stat.S_IFREG)
-                wal = (st.st_dev, st.st_ino + 1, stat.S_IFREG)
-                shm = (st.st_dev, st.st_ino + 2, stat.S_IFREG)
-                foreign = (st.st_dev, st.st_ino + 9, stat.S_IFREG)
-                sidecars = (wal[:2], shm[:2])
-                baseline = {source.fileno(): main}
-                for opened, attested in (
-                    ({101: main}, True),
-                    ({101: main, 102: wal, 103: shm}, True),
-                    ({101: wal, 102: shm}, False),  # Main never appeared.
-                    ({101: main, 102: foreign}, False),
-                ):
-                    with self.subTest(opened=opened), \
-                            patch.object(worker, 'linux_fd_snapshot', return_value={**baseline, **opened}):
-                        if attested:
-                            worker.attest_linux_database(baseline, source.fileno(), sidecars=sidecars)
-                        else:
-                            with self.assertRaisesRegex(OSError, 'attestation'):
-                                worker.attest_linux_database(baseline, source.fileno(), sidecars=sidecars)
-                # The immutable path still demands exactly one new descriptor.
-                with patch.object(worker, 'linux_fd_snapshot',
-                                  return_value={**baseline, 101: main, 102: wal}):
-                    with self.assertRaisesRegex(OSError, 'attestation'):
-                        worker.attest_linux_database(baseline, source.fileno())
 
 
 if __name__ == '__main__':

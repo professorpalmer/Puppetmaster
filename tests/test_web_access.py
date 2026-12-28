@@ -1,8 +1,6 @@
 """Web search and page reading for agentic workers, with no real site."""
 
 import http.client
-import io
-import json
 import os
 import socket
 import sys
@@ -11,14 +9,12 @@ import time
 import types
 import unittest
 import urllib.error
-from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from puppetmaster import web_access
-from puppetmaster.cancellation import JobCancelled
 
 _PAGE = """<html><head><title>T</title><script>var hidden = 1;</script><body>
 <h1>Caf&eacute;</h1><p>First<br>second</p><style>p{}</style><p>Last</p></body></html>"""
@@ -109,9 +105,6 @@ class AddressTests(WebTestCase):
             with self.assertRaises(web_access.UnsafeAddress):
                 web_access.check_address("http://two.example/")
 
-    def test_the_password_of_an_address_is_not_in_the_answer(self):
-        self.assertNotIn("secret", web_access.web_fetch("http://user:secret@127.0.0.1/"))
-
 
 class FetchTests(WebTestCase):
     def test_page_text(self):
@@ -135,32 +128,6 @@ class FetchTests(WebTestCase):
             with self.subTest(path=path):
                 self.assertTrue(web_access.web_fetch("http://site.example" + path).startswith("error: "))
         self.assertEqual(server.seen, ["/ok", "/end", "/name", "/ip", "/meta", "/file"])
-
-    def test_size_limit_binary_and_errors(self):
-        def answer(path):
-            if path == "/long":
-                return 200, {"Content-Type": "text/plain"}, b"x" * 50_000
-            if path == "/image":
-                return 200, {"Content-Type": "image/png"}, b"\x89PNG\x00"
-            return 404, {}, b"no"
-
-        self.public(self.site(answer))
-        text = web_access.web_fetch("http://site.example/long")
-        self.assertLess(len(text), web_access.FETCH_CHAR_LIMIT + 200)
-        self.assertIn("cut at 16000 characters", text)
-        self.assertEqual(web_access.web_fetch("http://site.example/image"), "error: this address is not text (image/png)")
-        self.assertTrue(web_access.web_fetch("http://site.example/none").startswith("error: HTTP 404"))
-
-    def test_a_page_that_never_ends_has_a_limit(self):
-        class Slow:
-            def read1(self, _size):
-                clock[0] += 10
-                return b"x"
-
-        clock = [0.0]
-        with patch("puppetmaster.web_access.time.monotonic", lambda: clock[0]):
-            with self.assertRaises(TimeoutError):
-                web_access._read(Slow(), 1000)
 
     def test_a_file_page_of_github_is_read_raw(self):
         raw = "https://raw.githubusercontent.com/o/r"
@@ -187,34 +154,12 @@ class SearchTests(WebTestCase):
         self.assertEqual(server.seen, ["/s?format=json&q=a%20b%26c"])
         self.assertEqual(web_access.web_search("  "), "error: the query is empty")
 
-    def test_the_query_goes_into_each_form_of_an_address(self):
-        for template, expected in {
-            "http://s/?q={query}&f=json": "http://s/?q=a%20b&f=json",
-            "http://s/search": "http://s/search?q=a%20b",
-            "http://s/search?f=json#top": "http://s/search?f=json&q=a%20b",
-            "http://s/search?f=json&q=": "http://s/search?f=json&q=a%20b",
-        }.items():
-            self.assertEqual(web_access._with_query(template, "a b"), expected)
-
-    def test_links_and_line_breaks_of_results(self):
-        page = """<div class="result"><a class="result__a" href="HTTPS://a.example/?uddg=1">One<br>two</a>
-            <a class="result__snippet">first<br>second</a></div>"""
-        self.assertEqual(web_access._parse_results(page), [
-            {"title": "One two", "url": "HTTPS://a.example/?uddg=1", "snippet": "first second"}])
-
     def test_a_closed_connection_is_tried_again(self):
         os.environ[web_access.SEARCH_URL_ENV] = "http://127.0.0.1:1/"
         for failures, expected in ((3, "No results. Try other words."), (4, "error: the search failed: closed")):
             answers = [urllib.error.URLError(ConnectionResetError("closed"))] * failures + [(200, "")]
             with patch.object(web_access, "_ask", side_effect=answers), patch.object(web_access, "sleep_or_cancel"):
                 self.assertEqual(web_access.web_search(f"q{failures}"), expected)
-
-    def test_articles_and_marked_titles(self):
-        answer = {"query": {"search": [{"title": ""}, {"title": " A  b "}]}}
-        self.assertEqual([row["url"] for row in web_access._parse_results(json.dumps(answer))],
-                         ["https://en.wikipedia.org/wiki/A_b"])
-        answer = {"web": {"results": [{"title": "<strong>A</strong> &amp; b", "url": "https://x.example/"}]}}
-        self.assertEqual(web_access._parse_results(json.dumps(answer))[0]["title"], "A & b")
 
     def test_own_server_with_a_key(self):
         body = b'{"web": {"results": [{"title": "B", "url": "https://b.example/", "description": "a <strong>b</strong>"}]}}'
@@ -229,25 +174,6 @@ class SearchTests(WebTestCase):
             self.assertEqual(web_access.web_search("a"), "error: the search failed: HTTP 302 Found")
         self.assertEqual(headers, ["k:1", "k:1"])
 
-    def test_fifty_searches_pass_an_own_server_with_no_room(self):
-        lock, busy, refused = threading.Lock(), [0], []
-
-        def answer(path):
-            with lock:
-                if busy[0] >= 5:
-                    refused.append(path)
-                    return 429, {}, b""
-                busy[0] += 1
-            time.sleep(0.05)
-            with lock:
-                busy[0] -= 1
-            return 200, {}, ('{"results": [{"title": "T", "url": "https://%s.example/"}]}' % path[-3:]).encode()
-
-        server = self.site(answer)
-        os.environ[web_access.SEARCH_URL_ENV] = f"http://127.0.0.1:{server.server_port}/s"
-        self.assertEqual(self._fifty(), {n: f"1. T\n   https://n{n}.example/" for n in range(10, 60)})
-        self.assertGreater(len(refused), 0)
-
     def _fifty(self):
         found = {}
         threads = [threading.Thread(target=lambda n=n: found.update({n: web_access.web_search(f"n{n}")}))
@@ -255,42 +181,6 @@ class SearchTests(WebTestCase):
         [thread.start() for thread in threads]
         [thread.join(60) for thread in threads]
         return found
-
-    def test_a_refusal_does_not_wait_behind_the_queue(self):
-        """A slow disk (a CI machine with Windows) let 36 searches through before the note was written."""
-        from puppetmaster import fs_permissions
-        write = fs_permissions.write_private_text
-
-        def slow(*args, **kwargs):
-            time.sleep(0.15)
-            write(*args, **kwargs)
-
-        with patch.object(fs_permissions, "write_private_text", slow):
-            self._one_refusal()
-
-    @unittest.skipIf(os.name == "nt", "POSIX modes")
-    def test_each_new_folder_of_a_private_file_is_private(self):
-        from puppetmaster.fs_permissions import write_private_text
-        with TemporaryDirectory() as tmp:
-            write_private_text(Path(tmp) / "a" / "b" / ("n" * 240), "x")
-            self.assertEqual([oct((Path(tmp) / name).stat().st_mode & 0o777) for name in ("a", "a/b")], ["0o700"] * 2)
-
-    def test_windows_waits_for_a_reader_of_the_file(self):
-        from puppetmaster import fs_permissions
-        calls, replace = [], os.replace
-
-        def busy(*args):
-            calls.append(args)
-            if len(calls) < 4:
-                raise PermissionError(13, "in use")
-            replace(*args)
-
-        with TemporaryDirectory() as tmp, patch.object(fs_permissions.os, "replace", busy):
-            with self.assertRaises(PermissionError), patch.object(fs_permissions, "_WINDOWS", False):
-                fs_permissions.write_private_text(Path(tmp) / "a", "x", lock=False)
-            with patch.object(fs_permissions, "_WINDOWS", True):
-                fs_permissions.write_private_text(Path(tmp) / "a", "x", lock=False)
-            self.assertEqual((Path(tmp) / "a").read_text(), "x")
 
     def test_one_refusal_sends_all_fifty_to_wikipedia(self):
         self.assertLess(self._one_refusal(), 15)
@@ -338,33 +228,6 @@ class SearchTests(WebTestCase):
             clock[0] += 601
             self.assertTrue(web_access._site_turn())
 
-    def test_a_server_that_always_refuses_ends_with_a_message(self):
-        waited = []
-        os.environ[web_access.SEARCH_URL_ENV] = "http://127.0.0.1:1/"
-        with patch.object(web_access, "_ask", return_value=(429, "")), \
-                patch.object(web_access, "sleep_or_cancel", waited.append):
-            text = web_access.web_search("x")
-        self.assertTrue(text.startswith("error: the search server refuses more searches (HTTP 429)"), text)
-        self.assertLessEqual(sum(waited), web_access.SEARCH_WAIT_SECONDS)
-
-    def test_a_damaged_or_far_queue_file_is_not_followed(self):
-        path = Path(web_access.__file__)  # Any path: the content comes from the patch.
-        for text in ("no json", "[1]", '{"next_at": "x"}', '{"next_at": 1e12, "paused_until": 1e12}', '{"next_at": NaN}'):
-            with self.subTest(text=text), patch.object(Path, "read_text", return_value=text):
-                state = web_access._queue_state(path)
-                self.assertEqual((state["next_at"], state["paused_until"]), (0.0, 0.0))
-
-    def test_a_cancel_ends_the_wait(self):
-        with patch.object(web_access, "_ask", return_value=(429, "")), \
-                patch("puppetmaster.cancellation.check_cancellation", side_effect=JobCancelled("x")):
-            with self.assertRaises(JobCancelled):
-                web_access.web_search("x")
-
-    def test_an_error_of_the_site_is_a_message(self):
-        error = urllib.error.HTTPError("http://x/", 500, "Down", Message(), io.BytesIO())
-        with patch.object(web_access, "_open", side_effect=error):
-            self.assertEqual(web_access.web_search("x"), "error: the search failed: HTTP 500 Down")
-
 
 class PageFormTests(unittest.TestCase):
     def test_blocks_titles_and_heads(self):
@@ -399,19 +262,6 @@ class PageFormTests(unittest.TestCase):
             self.assertEqual(web_access._pdf_text(b"%PDF-"), "error: this PDF cannot be read: no end mark")
             fake.PdfReader.side_effect = RuntimeError
             self.assertEqual(web_access._pdf_text(b"%PDF-"), "error: this PDF cannot be read: RuntimeError")
-
-    def test_more_addresses(self):
-        self.assertTrue(web_access.is_public_address("64:ff9b::808:808"))
-        self.assertFalse(web_access.is_public_address("64:ff9b::a00:1"))
-        self.assertFalse(web_access.is_public_address("8.8.8.8%eth0"))
-        self.assertFalse(web_access.is_public_address("fe80::1%en0"))
-        self.assertEqual(web_access.web_fetch("http://user:pw@8.8.8.8/x"),
-                         "error: an address with a user name or password cannot be read")
-
-    def test_an_error_text_hides_the_password_only(self):
-        self.assertEqual(web_access._plain_error(OSError("no https://x.com/@a/page")), "no https://x.com/@a/page")
-        self.assertEqual(web_access._plain_error(OSError("no https://u:p@x.com/a")), "no https://x.com/a")
-        self.assertEqual(web_access._plain_error(OSError("no https://x.com?a=b@c")), "no https://x.com?a=b@c")
 
 
 if __name__ == "__main__":

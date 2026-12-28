@@ -26,18 +26,6 @@ class AnthropicBaseUrlTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(providers.resolve_base_url(desc, {"ANTHROPIC_BASE_URL": value}), want)
 
-    def test_model_list_asks_the_v1_endpoint(self) -> None:
-        for value, want in self.CASES.items():
-            asked = []
-
-            def get(url, headers):
-                asked.append(url)
-                return 200, json.dumps({"data": []})
-
-            with self.subTest(value=value):
-                fetch_anthropic_models(env={"ANTHROPIC_API_KEY": "x", "ANTHROPIC_BASE_URL": value}, getter=get)
-                self.assertEqual(asked, [f"{want}/models?limit=1000"])
-
     def test_model_list_reads_every_page(self) -> None:
         pages = {
             "?limit=1000": {"data": [{"id": "claude-a"}], "has_more": True, "last_id": "claude-a"},

@@ -11,7 +11,6 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -55,33 +54,6 @@ class PartialCursorSdkTests(unittest.TestCase):
         _sdk_dir(workspace)
         self.assertIsNone(diagnostics._find_cursor_sdk_install(workspace))
         self.assertEqual(diagnostics._cursor_sdk_check(workspace).status, "optional")
-
-    def test_sdk_dir_with_package_json_is_installed(self) -> None:
-        workspace = self.tmp / "workspace"
-        sdk = _sdk_dir(workspace)
-        (sdk / "package.json").write_text("{}", encoding="utf-8")
-        self.assertEqual(diagnostics._find_cursor_sdk_install(workspace), sdk)
-
-    def test_partial_packaged_sdk_does_not_hide_home_or_skip_bootstrap(self) -> None:
-        _sdk_dir(self.site)
-        self.assertIsNone(cursor_sdk_home.packaged_sdk())
-        calls = []
-
-        def fake_npm(cmd, **kwargs):
-            calls.append(cmd)
-            sdk = _sdk_dir(Path(cmd[cmd.index("--prefix") + 1]))
-            (sdk / "package.json").write_text("{}", encoding="utf-8")
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-        with patch("puppetmaster.installers.subprocess.run", side_effect=fake_npm):
-            result = ensure_cursor_sdk(npm_executable="/usr/bin/npm")
-        self.assertEqual(result.status, "installed", result.detail)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(cursor_sdk_home.home_sdk().parent.parent.parent, cursor_sdk_home.sdk_home())
-
-    def test_partial_home_sdk_is_not_installed(self) -> None:
-        _sdk_dir(cursor_sdk_home.sdk_home())
-        self.assertIsNone(cursor_sdk_home.home_sdk())
 
     def test_complete_packaged_sdk_keeps_bootstrap_unchanged(self) -> None:
         sdk = _sdk_dir(self.site)

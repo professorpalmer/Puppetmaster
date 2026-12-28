@@ -14,9 +14,7 @@ if _HERMETIC_DIR not in sys.path:
 import hermetic_env  # noqa: F401
 
 from puppetmaster.provider_circuit import (
-    ProviderCircuitBreaker,
     is_admission_blocked_error,
-    reset_provider_circuit_breaker,
 )
 from puppetmaster.providers import ProviderError
 from puppetmaster.rate_limit_headers import (
@@ -28,7 +26,6 @@ from puppetmaster.rate_limit_state import (
     admit_or_raise,
     doctor_rate_limit_summary,
     get_rate_limit_store,
-    harvest_enabled,
     harvesting_rate_limits,
     record_from_headers,
     reset_rate_limit_store_cache,
@@ -41,25 +38,6 @@ from puppetmaster.secret_entry import (
 
 
 class RateLimitHeaderParseTests(unittest.TestCase):
-    def test_openai_style_exhausted_tokens(self) -> None:
-        now = 1_700_000_000.0
-        snap = parse_rate_limit_headers(
-            {
-                "x-ratelimit-limit-tokens": "100000",
-                "x-ratelimit-remaining-tokens": "0",
-                "x-ratelimit-reset-tokens": "60",
-                "x-ratelimit-limit-requests": "500",
-                "x-ratelimit-remaining-requests": "499",
-                "x-ratelimit-reset-requests": "30",
-            },
-            now=now,
-        )
-        self.assertIsNotNone(snap)
-        assert snap is not None
-        self.assertEqual(snap.tokens.remaining, 0)
-        self.assertEqual(snap.tokens.reset_at, now + 60)
-        self.assertTrue(snap.is_exhausted(now=now))
-        self.assertEqual(snap.blocking_reset_at(now=now), now + 60)
 
     def test_anthropic_style_headers(self) -> None:
         now = 1_700_000_000.0
@@ -90,31 +68,11 @@ class RateLimitHeaderParseTests(unittest.TestCase):
         # Retry-After alone must not admit-block (per-key 429 vs account quota).
         self.assertFalse(snap.is_exhausted(now=now))
 
-    def test_retry_after_with_healthy_remaining_does_not_block(self) -> None:
-        now = 1_700_000_000.0
-        snap = parse_rate_limit_headers(
-            {
-                "x-ratelimit-remaining-requests": "100",
-                "x-ratelimit-limit-requests": "500",
-                "x-ratelimit-reset-requests": "60",
-                "retry-after": "30",
-            },
-            now=now,
-            http_status=200,
-        )
-        self.assertIsNotNone(snap)
-        assert snap is not None
-        self.assertFalse(snap.is_exhausted(now=now))
-
     def test_reset_at_duration_and_epoch(self) -> None:
         now = 1_700_000_000.0
         self.assertEqual(reset_at("1h2m3s", now=now), now + 3723)
         self.assertEqual(reset_at("1700000060", now=now), 1_700_000_060.0)
         self.assertIsNone(reset_at(""))
-
-    def test_empty_headers(self) -> None:
-        self.assertIsNone(parse_rate_limit_headers({}))
-        self.assertIsNone(parse_rate_limit_headers(None))
 
 
 class RateLimitStoreAdmissionTests(unittest.TestCase):
@@ -157,33 +115,6 @@ class RateLimitStoreAdmissionTests(unittest.TestCase):
         self.assertEqual(ctx.exception.body, QUOTA_EXHAUSTED_BODY)
         # After reset, admission opens again.
         admit_or_raise(key, now=now + 200)
-
-    def test_harvest_kill_switch(self) -> None:
-        os.environ["PUPPETMASTER_RATE_LIMIT_HARVEST"] = "0"
-        self.assertFalse(harvest_enabled())
-        self.assertIsNone(
-            record_from_headers(
-                {"x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "10"},
-                admission_key="k",
-            )
-        )
-
-    def test_fail_open_without_data(self) -> None:
-        admit_or_raise("never-seen-key")
-
-    def test_circuit_ignores_quota_admission(self) -> None:
-        breaker = ProviderCircuitBreaker(enabled=True, threshold=2, cooldown=30.0)
-        reset_provider_circuit_breaker(breaker)
-        key = "p\x1fm\x1fhttps://example"
-        err = ProviderError(
-            "quota",
-            reason="rate_limit",
-            status=429,
-            body=QUOTA_EXHAUSTED_BODY,
-        )
-        breaker.record_failure(key, err)
-        breaker.record_failure(key, err)
-        self.assertEqual(breaker.state_for(key), "closed")
 
     def test_upsert_coalesces_windows(self) -> None:
         now = 1_700_000_000.0

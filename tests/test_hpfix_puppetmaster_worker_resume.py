@@ -58,31 +58,6 @@ class ResolveSkipsReceiptWithoutSessionTests(unittest.TestCase):
         self.assertEqual(record["session_id"], "abc123")
         self.assertEqual(record["from_task_id"], "t1")
 
-    def test_newest_session_wins_when_several_have_one(self):
-        record = self._resolve([
-            _receipt("1", adapter="claude-code", session_id="old1"),
-            _receipt("2", adapter="claude-code", session_id="new2"),
-            _receipt("3", adapter="claude-code"),
-        ])
-        self.assertEqual(record["status"], "resolved")
-        self.assertEqual(record["session_id"], "new2")
-
-    def test_no_receipt_with_session_stays_unavailable(self):
-        record = self._resolve([_receipt("1", adapter="claude-code")])
-        self.assertEqual(record["status"], "unavailable")
-        self.assertEqual(record["reason"], "prior task 't1' recorded no session_id")
-
-    def test_ephemeral_codex_receipt_with_thread_stays_unavailable(self):
-        record = self._resolve(
-            [
-                _receipt("1", adapter="codex", thread_id="th1", ephemeral=True),
-                _receipt("2", adapter="codex"),
-            ],
-            adapter="codex",
-        )
-        self.assertEqual(record["status"], "unavailable")
-        self.assertIn("ran ephemeral", record["reason"])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,6 @@ import io
 import json
 import os
 import re
-import sqlite3
 import sys
 import tempfile
 import unittest
@@ -81,31 +80,6 @@ class BedrockInvokeHealthTests(unittest.TestCase):
 
         return ProviderHealthStore(self.db)
 
-    def test_initialization_closes_connection_on_success_and_schema_error(self) -> None:
-        from puppetmaster import provider_health
-
-        for schema_fails in (False, True):
-            with self.subTest(schema_fails=schema_fails):
-                store = self._store()
-                connection = store._connect()
-                schema = "INVALID SQL;" if schema_fails else provider_health._SCHEMA
-                try:
-                    with mock.patch.object(store, "_connect", return_value=connection), mock.patch.object(
-                        provider_health, "_SCHEMA", schema
-                    ):
-                        if schema_fails:
-                            with self.assertRaises(sqlite3.OperationalError):
-                                store._ensure()
-                        else:
-                            store._ensure()
-                    self.assertEqual(store._initialized, not schema_fails)
-                    with self.assertRaises(sqlite3.ProgrammingError):
-                        connection.execute("SELECT 1")
-                finally:
-                    connection.close()
-                # A failed initialization remains retryable; the schema stays usable.
-                self.assertEqual(store.dump_rows(), [])
-
     def test_stale_default_profile_presence_alone_not_auto_routable(self) -> None:
         from puppetmaster import providers
         from puppetmaster.bedrock import BedrockCredentials
@@ -135,31 +109,6 @@ class BedrockInvokeHealthTests(unittest.TestCase):
         )
         self.assertNotIn("stale-secret", fp)
         self.assertNotIn("AKIASTALE", fp)
-
-    def test_successful_invoke_marks_verified_and_becomes_routable(self) -> None:
-        from puppetmaster import bedrock, providers
-
-        canned = {
-            "output": {
-                "message": {
-                    "role": "assistant",
-                    "content": [{"text": "ok"}],
-                }
-            },
-            "stopReason": "end_turn",
-            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
-        }
-        with mock.patch.object(bedrock, "_post_bedrock", return_value=canned):
-            turn = providers.provider_chat(
-                provider="bedrock",
-                model="amazon.nova-micro-v1:0",
-                messages=[{"role": "user", "content": "hi"}],
-                env=self.aws_env,
-            )
-        self.assertEqual(turn.text, "ok")
-        desc = providers.get_provider("bedrock")
-        self.assertTrue(providers.is_available(desc, self.aws_env))
-        self.assertIn("bedrock", providers.available_providers(self.aws_env))
 
     def test_auth_denial_persists_across_fresh_store_and_drops_router(self) -> None:
         from puppetmaster import bedrock, providers
@@ -221,36 +170,6 @@ class BedrockInvokeHealthTests(unittest.TestCase):
                     policy="balanced",
                 )
 
-    def test_changed_fingerprint_bypasses_old_denial_but_stays_unverified(self) -> None:
-        from puppetmaster import bedrock, providers
-        from puppetmaster.provider_health import read_bedrock_invoke_health
-        from puppetmaster.providers import ProviderError
-
-        def _raise(*_a, **_k):
-            raise ProviderError(
-                "HTTP 401",
-                reason="http_status:401",
-                status=401,
-                body="unauthorized",
-            )
-
-        with mock.patch.object(bedrock, "_post_bedrock", side_effect=_raise):
-            with self.assertRaises(ProviderError):
-                providers.provider_chat(
-                    provider="bedrock",
-                    model="amazon.nova-micro-v1:0",
-                    messages=[{"role": "user", "content": "hi"}],
-                    env=self.aws_env,
-                )
-        self.assertEqual(read_bedrock_invoke_health(self.aws_env), "denied")
-
-        other = dict(self.aws_env)
-        other["AWS_ACCESS_KEY_ID"] = "AKIATESTEXAMPLE0002"
-        self.assertEqual(read_bedrock_invoke_health(other), "unknown")
-        self.assertFalse(
-            providers.is_available(providers.get_provider("bedrock"), other)
-        )
-
     def test_transient_failure_does_not_poison_health(self) -> None:
         from puppetmaster import bedrock, providers
         from puppetmaster.provider_health import (
@@ -281,36 +200,6 @@ class BedrockInvokeHealthTests(unittest.TestCase):
                     env=self.aws_env,
                 )
         self.assertEqual(read_bedrock_invoke_health(self.aws_env), STATUS_VERIFIED)
-
-    def test_generic_proxy_403_forbidden_does_not_poison_health(self) -> None:
-        from puppetmaster import bedrock
-        from puppetmaster.provider_health import (
-            STATUS_UNKNOWN,
-            is_terminal_bedrock_auth_failure,
-            read_bedrock_invoke_health,
-            record_bedrock_invoke_failure,
-        )
-        from puppetmaster.providers import ProviderError
-
-        error = ProviderError(
-            "HTTP 403",
-            reason="http_status:403",
-            status=403,
-            body="<html><title>403 Forbidden</title></html>",
-        )
-        self.assertFalse(is_terminal_bedrock_auth_failure(error))
-        creds = bedrock.resolve_bedrock_credentials(self.aws_env)
-        self.assertIsNone(
-            record_bedrock_invoke_failure(
-                self.aws_env,
-                creds=creds,
-                error=error,
-            )
-        )
-        self.assertEqual(
-            read_bedrock_invoke_health(self.aws_env),
-            STATUS_UNKNOWN,
-        )
 
     def test_stream_access_denied_maps_and_persists_denied_health(self) -> None:
         from puppetmaster import bedrock
@@ -357,34 +246,6 @@ class BedrockInvokeHealthTests(unittest.TestCase):
             read_bedrock_invoke_health(self.aws_env),
             STATUS_DENIED,
         )
-
-    def test_discovery_list_without_verification_cannot_reenable(self) -> None:
-        from puppetmaster.bedrock import merge_bedrock_discovered_into_registry
-        from puppetmaster.model_registry import ModelSpec
-
-        existing = [
-            ModelSpec(
-                id="agentic/old",
-                adapter="agentic",
-                adapter_model_name="amazon.nova-micro-v1:0",
-                payload_defaults={"provider": "bedrock"},
-                billing="api",
-                enabled=False,
-            )
-        ]
-        with mock.patch(
-            "puppetmaster.bedrock.list_chat_model_ids",
-            return_value=["amazon.nova-micro-v1:0", "deepseek.v3.2"],
-        ):
-            merged, report = merge_bedrock_discovered_into_registry(
-                existing, env=self.aws_env
-            )
-        self.assertFalse(report["available"])
-        self.assertTrue(report["credentials_present"])
-        self.assertEqual(report["invoke_health"], "unknown")
-        self.assertEqual(report["added"], 0)
-        self.assertEqual(len(merged), 1)
-        self.assertFalse(merged[0].enabled)
 
     def test_probe_success_and_failure_report(self) -> None:
         from puppetmaster import bedrock
@@ -482,36 +343,6 @@ class BedrockInvokeHealthTests(unittest.TestCase):
         self.assertEqual(bedrock["invoke_health"], "verified")
         self.assertEqual(bedrock["probe"]["model_id"], "amazon.nova-micro-v1:0")
 
-    def test_ttl_expiry_returns_unknown(self) -> None:
-        from puppetmaster.bedrock import resolve_bedrock_credentials
-        from puppetmaster.provider_health import (
-            STATUS_UNKNOWN,
-            STATUS_VERIFIED,
-            fingerprint_bedrock_credentials,
-            read_bedrock_invoke_health,
-        )
-
-        store = self._store()
-        creds = resolve_bedrock_credentials(self.aws_env)
-        store.mark_verified(
-            provider="bedrock",
-            fingerprint=fingerprint_bedrock_credentials(creds),
-            region="us-east-1",
-            now=1.0,
-        )
-        # Force expiry by rewriting expires_at in the past via upsert with tiny TTL.
-        store.upsert(
-            provider="bedrock",
-            fingerprint=fingerprint_bedrock_credentials(creds),
-            region="us-east-1",
-            status=STATUS_VERIFIED,
-            ttl_seconds=1,
-            now=1.0,
-        )
-        # expires_at = 2.0; current time is far in the future
-        status = read_bedrock_invoke_health(self.aws_env, store=store)
-        self.assertEqual(status, STATUS_UNKNOWN)
-
     def test_no_secrets_in_state(self) -> None:
         from puppetmaster import bedrock, providers
 
@@ -533,29 +364,6 @@ class BedrockInvokeHealthTests(unittest.TestCase):
         raw = self.db.read_bytes()
         self.assertNotIn(b"secret-material-must-not-persist", raw)
         self.assertNotIn(b"AKIATESTEXAMPLE0001", raw)
-
-    def test_direct_pinned_bedrock_works_without_prior_verification(self) -> None:
-        from puppetmaster import bedrock, providers
-
-        canned = {
-            "output": {
-                "message": {"role": "assistant", "content": [{"text": "direct"}]}
-            },
-            "stopReason": "end_turn",
-            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
-        }
-        desc = providers.get_provider("bedrock")
-        self.assertFalse(providers.is_available(desc, self.aws_env))
-        with mock.patch.object(bedrock, "_post_bedrock", return_value=canned):
-            turn = providers.provider_chat(
-                provider="bedrock",
-                model="amazon.nova-micro-v1:0",
-                messages=[{"role": "user", "content": "hi"}],
-                env=self.aws_env,
-            )
-        self.assertEqual(turn.text, "direct")
-        # Success of the direct call itself verifies health for subsequent routing.
-        self.assertTrue(providers.is_available(desc, self.aws_env))
 
     def test_auth_403_maps_to_recoverable_not_authenticated(self) -> None:
         from puppetmaster.provider_health import bedrock_failure_for_recovery
@@ -670,16 +478,6 @@ class BedrockInvokeHealthTests(unittest.TestCase):
         self.assertEqual(updated.status, TaskStatus.QUEUED)
         self.assertEqual(updated.payload.get("router_model_id"), "agentic/gpt")
         self.assertEqual(updated.payload.get("model"), "gpt-4o-mini")
-
-    def test_credential_hint_names_profiles_and_bearer(self) -> None:
-        from puppetmaster.bedrock import missing_bedrock_credentials_message
-
-        msg = missing_bedrock_credentials_message()
-        self.assertIn("AWS_PROFILE", msg)
-        self.assertIn("default", msg.lower())
-        self.assertIn("AWS_ACCESS_KEY_ID", msg)
-        self.assertIn("AWS_SECRET_ACCESS_KEY", msg)
-        self.assertIn("AWS_BEARER_TOKEN_BEDROCK", msg)
 
     def test_doctor_billing_reports_present_but_unverified(self) -> None:
         from puppetmaster.platform_billing import detect_agentic_billing

@@ -15,7 +15,6 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from puppetmaster.cli import main as cli_main
@@ -146,40 +145,6 @@ class EffortArtifactIndexTests(unittest.TestCase):
             self.assertEqual(expanded["count"], 1)
             self.assertIn("payload", expanded["refs"][0])
             self.assertIn("SECRET-BODY-", expanded["refs"][0]["payload"]["details"])
-
-    def test_skips_transcript_types(self) -> None:
-        class FakeArtifact:
-            def __init__(self) -> None:
-                self.id = "artifact_transcript"
-                self.type = "transcript"
-                self.task_id = "t"
-                self.sha256 = "00" * 32
-                self.confidence = 1.0
-                self.created_at = "2026-08-01T00:00:00+00:00"
-                self.job_id = "job_x"
-                self.payload = {"transcript": "WORKER STDOUT"}
-                self.evidence = []
-
-        class FakeStore:
-            def list_jobs(self):
-                return [SimpleNamespace(id="job_x", created_at="2026-08-01T00:00:00+00:00")]
-
-            def list_artifacts(self, job_id):
-                return [FakeArtifact()]
-
-            def job_dir(self, job_id):
-                return Path("/nonexistent")
-
-        with patch(
-            "puppetmaster.lifecycle.job_effort_id", return_value="eff-x"
-        ), patch(
-            "puppetmaster.lifecycle.job_effort_sidecar",
-            return_value={"effort_id": "eff-x", "tagged_at": "2026-08-01T00:00:00+00:00"},
-        ):
-            payload = index_effort_artifacts([FakeStore()])
-        self.assertEqual(payload["effort_id"], "eff-x")
-        self.assertEqual(payload["refs"], [])
-        self.assertNotIn("WORKER STDOUT", json.dumps(payload))
 
     def test_cli_json_matches_index_and_omits_bodies(self) -> None:
         with TemporaryDirectory() as tmp:

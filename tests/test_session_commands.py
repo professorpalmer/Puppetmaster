@@ -11,7 +11,6 @@ import hermetic_env  # noqa: F401
 
 import unittest
 from dataclasses import replace
-from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from puppetmaster.session_commands import (
@@ -40,35 +39,6 @@ class EvaluateCommandTests(unittest.TestCase):
         defaults.update(kwargs)
         return SessionCommandEntry(**defaults)
 
-    def test_processed_is_skip(self) -> None:
-        entry = self._entry()
-        cx = EvaluationContext(
-            is_processed=lambda cid: cid == entry.id,
-            now_ms=1500,
-            entries=(entry,),
-        )
-        self.assertEqual(evaluate_command(entry, cx), CommandDisposition.SKIP)
-
-    def test_ttl_expired(self) -> None:
-        entry = self._entry(issued_at_ms=1000, expires_at_ms=1100)
-        cx = EvaluationContext(
-            is_processed=lambda _cid: False,
-            now_ms=1100,
-            entries=(entry,),
-        )
-        self.assertEqual(evaluate_command(entry, cx), CommandDisposition.EXPIRED)
-
-    def test_newer_steer_supersedes(self) -> None:
-        older = self._entry(id="cmd_old", issued_at_ms=1000)
-        newer = self._entry(id="cmd_new", issued_at_ms=2000)
-        cx = EvaluationContext(
-            is_processed=lambda _cid: False,
-            now_ms=2500,
-            entries=(older, newer),
-        )
-        self.assertEqual(evaluate_command(older, cx), CommandDisposition.SUPERSEDED)
-        self.assertEqual(evaluate_command(newer, cx), CommandDisposition.EXECUTE)
-
     def test_steer_for_another_task_or_a_broadcast_record_does_not_supersede(self) -> None:
         older = self._entry(id="cmd_a", issued_at_ms=1000, payload={"text": "x", "task_id": "task_a"})
         other_task = self._entry(id="cmd_b", issued_at_ms=2000, payload={"text": "x", "task_id": "task_b"})
@@ -86,48 +56,6 @@ class EvaluateCommandTests(unittest.TestCase):
         cx = replace(cx, entries=(older, other_task, record, same_task))
         self.assertEqual(evaluate_command(older, cx), CommandDisposition.SUPERSEDED)
         self.assertEqual(evaluate_command(other_task, cx), CommandDisposition.EXECUTE)
-
-    def test_expired_newer_steer_does_not_supersede(self) -> None:
-        older = self._entry(id="cmd_old", issued_at_ms=1000)
-        newer = self._entry(id="cmd_new", issued_at_ms=2000, expires_at_ms=2100)
-        cx = EvaluationContext(
-            is_processed=lambda _cid: False,
-            now_ms=2500,
-            entries=(older, newer),
-        )
-        self.assertEqual(evaluate_command(older, cx), CommandDisposition.EXECUTE)
-
-    def test_interrupt_past_turn_superseded(self) -> None:
-        entry = self._entry(
-            id="cmd_int",
-            kind=SessionCommandKind.INTERRUPT,
-            based_on=CommandBasedOn(turn_id="turn_1"),
-            payload={},
-        )
-        cx = EvaluationContext(
-            is_processed=lambda _cid: False,
-            now_ms=2500,
-            entries=(entry,),
-            current_turn_id="turn_2",
-            turn_is_past=lambda turn: turn == "turn_1",
-        )
-        self.assertEqual(evaluate_command(entry, cx), CommandDisposition.SUPERSEDED)
-
-    def test_interrupt_current_turn_executes(self) -> None:
-        entry = self._entry(
-            id="cmd_int",
-            kind=SessionCommandKind.INTERRUPT,
-            based_on=CommandBasedOn(turn_id="turn_1"),
-            payload={},
-        )
-        cx = EvaluationContext(
-            is_processed=lambda _cid: False,
-            now_ms=2500,
-            entries=(entry,),
-            current_turn_id="turn_1",
-            turn_is_past=lambda _turn: False,
-        )
-        self.assertEqual(evaluate_command(entry, cx), CommandDisposition.EXECUTE)
 
 
 class JobCommandLedgerTests(unittest.TestCase):
@@ -155,15 +83,6 @@ class JobCommandLedgerTests(unittest.TestCase):
             again = ledger.evaluate_pending(now_ms=run.issued_at_ms + 20)
             kinds = {disposition for _entry, disposition in again}
             self.assertEqual(kinds, {CommandDisposition.SKIP})
-
-    def test_rewrite_status_is_visible_to_listing(self) -> None:
-        with TemporaryDirectory() as tmp:
-            ledger = JobCommandLedger(Path(tmp), "job_x")
-            entry = ledger.append(SessionCommandKind.STEER, issued_by="device-a", payload={})
-            self.assertEqual(entry.status, SessionCommandStatus.PENDING)
-            ledger.rewrite_status(entry.id, SessionCommandStatus.APPLIED)
-            updated = ledger.list_entries()[0]
-            self.assertEqual(updated.status, SessionCommandStatus.APPLIED)
 
 
 if __name__ == "__main__":

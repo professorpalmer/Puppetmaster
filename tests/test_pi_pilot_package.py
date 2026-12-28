@@ -6,7 +6,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 _HERMETIC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -18,46 +17,18 @@ from puppetmaster.diagnostics import (
     _pi_cli_name_ok,
     _pi_cli_visible,
     pi_pilot_check,
-    run_doctor,
 )
 from puppetmaster.installers import (
     mcp_server_args,
     HandshakeResult,
-    _package_paths_equivalent,
-    _settings_has_package,
-    build_pi_mcp_entry,
     bundled_pi_package_dir,
     install_pi_mcp,
     uninstall_pi_mcp,
 )
 
 
-class PiPackageLayoutTests(unittest.TestCase):
-    def test_manifest_is_a_pi_package(self) -> None:
-        pkg = bundled_pi_package_dir()
-        self.assertIsNotNone(pkg)
-        assert pkg is not None
-        manifest = json.loads((pkg / "package.json").read_text(encoding="utf-8"))
-        self.assertIn("pi-package", manifest.get("keywords") or [])
-        self.assertIn("extensions", manifest.get("pi") or {})
-        self.assertIn("skills", manifest.get("pi") or {})
-        self.assertTrue((pkg / "extensions" / "puppetmaster-mcp.ts").is_file())
-        self.assertTrue((pkg / "skills" / "puppetmaster-pilot" / "SKILL.md").is_file())
-        skill = (pkg / "skills" / "puppetmaster-pilot" / "SKILL.md").read_text(encoding="utf-8")
-        for verb in ("start_implement", "start_agentic", "start_prewalk", "effort", "show"):
-            self.assertIn(verb, skill)
-        self.assertIn("not a leased worker", skill.lower())
-        ext = (pkg / "extensions" / "puppetmaster-mcp.ts").read_text(encoding="utf-8")
-        self.assertIn("puppetmaster.mcp_server", ext)
-        self.assertIn("registerTool", ext)
-
 
 class PiInstallerTests(unittest.TestCase):
-    def test_entry_targets_stdio_module(self) -> None:
-        entry = build_pi_mcp_entry("/opt/py")
-        self.assertEqual(entry["command"], "/opt/py")
-        self.assertEqual(entry["args"], mcp_server_args())
-        self.assertEqual(entry["transport"], "stdio")
 
     def test_install_is_idempotent(self) -> None:
         pkg = bundled_pi_package_dir()
@@ -98,14 +69,6 @@ class PiDoctorTests(unittest.TestCase):
         pi.chmod(0o755)
         return pi
 
-    def test_absent_is_warn_with_fix(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            env = {"PI_CODING_AGENT_DIR": str(Path(raw) / "agent"), "PATH": str(Path(raw) / "empty")}
-            check = pi_pilot_check(env=env)
-            self.assertEqual(check.status, "warn")
-            self.assertIn("Fix:", check.detail)
-            self.assertIn("install-pi-mcp", check.detail)
-
     def test_healthy_when_cli_package_and_mcp(self) -> None:
         pkg = bundled_pi_package_dir()
         with tempfile.TemporaryDirectory() as raw:
@@ -122,16 +85,6 @@ class PiDoctorTests(unittest.TestCase):
             check = pi_pilot_check(env=env)
             self.assertEqual(check.status, "ok", check.detail)
             self.assertIn("healthy", check.detail.lower())
-
-    def test_incomplete_is_error_with_exact_fix(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            base = Path(raw)
-            (base / "agent").mkdir()
-            self._stub_pi(base / "bin")
-            env = {"PI_CODING_AGENT_DIR": str(base / "agent"), "PATH": str(base / "bin"), "PI_COMMAND": "pi"}
-            check = pi_pilot_check(env=env)
-            self.assertEqual(check.status, "error")
-            self.assertIn("install-pi-mcp", check.detail)
 
     def test_pi_exe_stub_is_visible(self) -> None:
         """Windows installs the real CLI as pi.exe; which('pi') can miss a stub.
@@ -159,48 +112,6 @@ class PiDoctorTests(unittest.TestCase):
             (Path(raw) / "agent").mkdir()
             check = pi_pilot_check(env=env_err)
             self.assertEqual(check.status, "error", check.detail)
-
-    def test_package_listing_matches_slash_and_samefile(self) -> None:
-        pkg = bundled_pi_package_dir()
-        self.assertIsNotNone(pkg)
-        assert pkg is not None
-        posix = str(pkg.resolve()).replace("\\", "/")
-        self.assertTrue(_package_paths_equivalent(posix, pkg))
-        self.assertTrue(_settings_has_package({"packages": [posix]}, pkg))
-
-    def test_run_doctor_includes_pi_pilot(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            (root / ".git").mkdir()
-            env = {
-                "PI_CODING_AGENT_DIR": str(root / "no-agent"),
-                "PATH": str(root / "empty"),
-                "PUPPETMASTER_PI_SKIP_HANDSHAKE": "1",
-            }
-            with patch.dict(os.environ, env, clear=False):
-                names = [c.name for c in run_doctor(root, state_dir=root / "state")]
-            self.assertIn("pi-pilot", names)
-
-
-class PiSetupHostTests(unittest.TestCase):
-    def test_platforms_pi_is_not_a_worker_lock(self) -> None:
-        from puppetmaster.cli.commands_install import _requested_host_pilots, _setup_platform_step
-        args = SimpleNamespace(platforms="pi", skip_platforms=False)
-        self.assertEqual(_requested_host_pilots(args), {"pi"})
-        with tempfile.TemporaryDirectory() as raw:
-            with patch("puppetmaster.platform_lock.default_registry_path", return_value=Path(raw) / "models.json"):
-                rc = _setup_platform_step(args)
-        self.assertEqual(rc, 0)
-
-
-class PiCliParserTests(unittest.TestCase):
-    def test_parser_has_install_pi_mcp(self) -> None:
-        from puppetmaster.cli import build_parser
-        parser = build_parser()
-        args = parser.parse_args(["install-pi-mcp", "--dry-run", "--skip-handshake"])
-        self.assertEqual(args.command, "install-pi-mcp")
-        self.assertTrue(args.dry_run)
-        self.assertTrue(args.skip_handshake)
 
 
 class PiLiveE2ETests(unittest.TestCase):

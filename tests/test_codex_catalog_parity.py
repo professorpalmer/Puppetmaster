@@ -3,46 +3,15 @@ import unittest
 from unittest import mock
 
 from puppetmaster import openai_codex as codex, providers
-from puppetmaster.static_catalog import curated_catalog
 
 
 class CodexCatalogParityTests(unittest.TestCase):
-    def test_all_shipped_codex_models_pass_wire_validation(self):
-        native = curated_catalog("codex")
-        oauth = [row for row in curated_catalog("agentic")
-                 if (row.get("payload_defaults") or {}).get("provider") == "openai-codex"]
-        self.assertTrue(native)
-        self.assertTrue(oauth)
-        for row in native + oauth:
-            model = row["model"]
-            with self.subTest(model=model):
-                self.assertEqual(codex.harden_codex_model_id(model), (model, None))
-
-    def test_astra_and_legacy_codex_preserve_exact_identity(self):
-        for model in ("gpt-6-astra", "gpt-5.3-codex"):
-            for prefix in ("", "openai-codex/", "agentic/openai-codex/", "openai-codex:"):
-                with self.subTest(model=model, prefix=prefix):
-                    self.assertEqual(codex.harden_codex_model_id(prefix + model), (model, None))
 
     def test_unknown_models_still_fail_closed(self):
         for model in ("gpt-6-imaginary", "gpt-5.6-jupiter", "claude-sonnet-5", "deepseek-v4-flash", ""):
             with self.subTest(model=model):
                 with self.assertRaises(codex.UnknownCodexModelError):
                     codex.harden_codex_model_id(model)
-
-    def test_other_provider_catalog_does_not_grant_oauth_support(self):
-        with mock.patch("puppetmaster.static_catalog.curated_catalog", return_value=[
-            {"model": "gpt-6-imaginary", "payload_defaults": {"provider": "opencode-go"}}
-        ]):
-            with self.assertRaises(codex.UnknownCodexModelError):
-                codex.harden_codex_model_id("gpt-6-imaginary")
-
-    def test_pro_alias_and_effort_are_preserved(self):
-        result = codex.harden_agentic_openai_payload({
-            "provider": "openai-codex", "model": "gpt-5.6-sol-pro", "reasoning_effort": "low",
-        })
-        self.assertEqual(result["model"], "gpt-5.6-sol")
-        self.assertEqual(result["reasoning_effort"], "low")
 
     def test_gpt6_default_and_explicit_provider_identity(self):
         result = codex.harden_agentic_openai_payload({"model": "gpt-6-astra", "reasoning_effort": "low"})

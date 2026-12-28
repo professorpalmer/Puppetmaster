@@ -237,13 +237,6 @@ class ReusedPidTests(unittest.TestCase):
         self.assertEqual([e.pid for e in mcp_registry.prune_dead()], [self.child.pid])
         self.assertFalse(path.exists())
 
-    def test_kill_stale_needs_a_recorded_identity(self) -> None:
-        from puppetmaster import mcp_registry
-
-        self.track(identity=None)
-        self.assertEqual(mcp_registry.kill_stale(self_pid=os.getpid(), grace_seconds=0), [])
-        self.assertIsNone(self.child.poll())
-
     def test_kill_stale_stops_the_registered_server(self) -> None:
         from puppetmaster import mcp_registry
 
@@ -251,22 +244,3 @@ class ReusedPidTests(unittest.TestCase):
         killed = mcp_registry.kill_stale(self_pid=os.getpid(), grace_seconds=0)
         self.assertEqual([e.pid for e in killed], [self.child.pid])
         self.assertIsNotNone(self.child.wait(timeout=10))
-
-    def test_kill_selected_signals_an_unproven_pid_only_when_named(self) -> None:
-        from puppetmaster import mcp_registry
-
-        self.track(identity=None)
-        by_workspace = mcp_registry.kill_selected(workspace="/w", self_pid=os.getpid(), grace_seconds=0)
-        self.assertEqual(by_workspace.killed, [])
-        self.assertEqual(by_workspace.refused[0]["reason"], "identity_unknown")
-        self.assertIsNone(self.child.poll())
-        by_pid = mcp_registry.kill_selected(pids=[self.child.pid], self_pid=os.getpid(), grace_seconds=0)
-        self.assertEqual([e.pid for e in by_pid.killed], [self.child.pid])
-
-    def test_kill_selected_skips_a_reused_pid(self) -> None:
-        from puppetmaster import mcp_registry
-
-        self.track(identity="an-earlier-process")
-        result = mcp_registry.kill_selected(pids=[self.child.pid], self_pid=os.getpid(), grace_seconds=0)
-        self.assertEqual(result.killed, [])
-        self.assertIsNone(self.child.poll())

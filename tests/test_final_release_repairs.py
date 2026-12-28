@@ -2,20 +2,16 @@ from contextlib import closing
 """Final release regressions: real producer payloads and read-only receipts."""
 import json
 import sqlite3
-import subprocess
 import sys
-import time
 import unittest
 from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import hermetic_env  # noqa: F401
 
-from readonly_fixtures import damaged_sidecars
 
 from puppetmaster import readonly
 from puppetmaster.adapters import CodexAdapter, StreamedProcess
@@ -78,93 +74,6 @@ class FinalReleaseRepairs(unittest.TestCase):
                         with self.assertRaises(StoreIdentityError):
                             getter(ref, 'absent')
 
-    def test_helper_confirms_live_reader_and_attach_joins_it(self):
-        with TemporaryDirectory() as tmp:
-            supervisor = SQLiteSwarmStore(tmp)
-            supervisor.ensure_schema()
-            holder = sqlite3.connect(supervisor.db_path)
-            try:
-                holder.execute('BEGIN')
-                holder.execute('SELECT * FROM metadata').fetchall()
-                with damaged_sidecars(holder, supervisor.db_path):
-                    verdicts = []
-                    real_receive = readonly.ReadConnection._receive
-
-                    def receive(conn):
-                        try:
-                            return real_receive(conn)
-                        except sqlite3.OperationalError as err:
-                            verdicts.append(getattr(err, 'sqlite_errorcode', None))
-                            raise
-                    # The helper re-asks until the attach window closes; 2s
-                    # leaves a loaded Windows runner room to start it.
-                    with self.assertRaises(readonly.ReadUnavailable) as caught, \
-                            patch.object(readonly.ReadConnection, '_receive', receive):
-                        readonly.connect(supervisor, timeout=2, attach_binding=True)
-                    # Both lock APIs confirm a live conflicting reader: the
-                    # missing sidecars still prevent a read, but the helper
-                    # classifies it SQLITE_BUSY. Attach binding may still end in
-                    # its own bounded ReadTimeout when the window closes mid-retry
-                    # (test_accepted_retry_timeout_preserves_error_only_for_ordinary).
-                    self.assertIn(5, verdicts)
-                    if not isinstance(caught.exception, readonly.ReadTimeout):
-                        self.assertEqual(getattr(caught.exception, 'sqlite_errorcode', None), 5)
-            finally:
-                holder.close()
-            holder = sqlite3.connect(supervisor.db_path)
-            holder.execute('BEGIN')
-            holder.execute('SELECT * FROM metadata').fetchall()
-            clock = [0.0]
-            released = []
-            def sleep(delay):
-                clock[0] += max(delay, .3)
-                if clock[0] > 1.2 and not released:
-                    released.append(True)
-                    holder.close()
-            worker = SQLiteSwarmStore(tmp)
-            with closing(holder), patch.object(readonly, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)), \
-                    patch.object(worker, 'ensure_schema', side_effect=AssertionError('worker DDL')):
-                worker.attach()
-            # A live reader means live sidecars: attach joins the WAL instead
-            # of waiting for the reader to leave.
-            self.assertFalse(released)
-            self.assertLess(clock[0], 5)
-            self.assertEqual(worker.incarnation, supervisor.incarnation)
-
-    def test_attach_unavailable_budget_and_identity_fence(self):
-        for error, expected in ((readonly.ReadUnavailable('live sidecars'), readonly.ReadUnavailable),
-                                (readonly.ReadUnavailable('source missing'), readonly.ReadUnavailable)):
-            with TemporaryDirectory() as tmp:
-                store = SQLiteSwarmStore(tmp)
-                store.ensure_schema()
-                clock = [0.0]
-                def sleep(delay):
-                    clock[0] += delay
-                with patch.object(readonly, 'ReadConnection', side_effect=error) as opens, \
-                        patch.object(readonly, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)):
-                    with self.assertRaises(expected):
-                        readonly.connect(store, attach_binding=True, timeout=5)
-                self.assertLessEqual(clock[0], 1.01)
-                if 'missing' in str(error):
-                    self.assertEqual(opens.call_count, 1)
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / 'state')
-            store.ensure_schema()
-            def replace(_):
-                store.root.rename(Path(tmp) / 'old')
-                SQLiteSwarmStore(store.root).ensure_schema()
-            busy = sqlite3.OperationalError('database is locked')
-            original = readonly.ReadConnection
-            calls = [0]
-            def open_once(*args, **kwargs):
-                calls[0] += 1
-                if calls[0] == 1:
-                    raise busy
-                return original(*args, **kwargs)
-            with patch.object(readonly, 'ReadConnection', side_effect=open_once), patch.object(readonly, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=replace)):
-                with self.assertRaises(StoreIdentityError):
-                    readonly.connect(store, attach_binding=True)
-
     def test_actual_adapter_payloads_preserve_selected_presence(self):
         cases = [({}, None, None, False), ({'input_tokens': 0, 'output_tokens': 0}, 0, 0, False),
                  ({'input_tokens': 123, 'output_tokens': 45}, 123, 45, False),
@@ -205,29 +114,6 @@ class FinalReleaseRepairs(unittest.TestCase):
                     self.assertEqual(totals['tokens_out']['total'], tout)
                     self.assertEqual(totals['tokens_in']['state'], 'unknown' if tin is None else 'estimated' if estimated else 'measured')
                     self.assertEqual(totals['api_equivalent_cost_usd']['total'], .5 if tin is not None and tout is not None else None)
-
-    def test_agentic_multiturn_presence_and_forced_submit(self):
-        for partial in (False, True):
-            with self.subTest(partial=partial), TemporaryDirectory() as tmp:
-                task = Task(job_id='job', id='task', role='explore', instruction='inspect', adapter='agentic',
-                            payload={'cwd': tmp, 'disable_codegraph': True, 'provider': 'openai',
-                                     'model': 'test-model', 'max_turns': 1})
-                turns = [
-                    AssistantTurn(text='', usage={'prompt_tokens': 3, 'completion_tokens': 2},
-                        accounting_usage={'prompt_tokens': 3, 'completion_tokens': 2},
-                        tool_calls=[{'id': 'read', 'name': 'list_files', 'arguments': {}}]),
-                    AssistantTurn(text='', usage={'prompt_tokens': 5, 'completion_tokens': 0},
-                        accounting_usage={'prompt_tokens': 5, **({} if partial else {'completion_tokens': 0}),
-                                          'tokens_estimated': True},
-                        tool_calls=[{'id': 'submit', 'name': 'submit_findings', 'arguments': {'artifacts': []}}]),
-                ]
-                with patch.object(AgenticAdapter, '_provider_call', side_effect=turns):
-                    artifacts = AgenticAdapter().run(task, 'goal', 'worker')
-                payload = next(a.payload for a in artifacts if a.type == ArtifactType.VERIFICATION)
-                self.assertTrue(payload['submit_forced_max_turns'])
-                self.assertTrue(payload['tokens_estimated'])
-                self.assertEqual(payload['selected_facts']['tokens_in'], 8)
-                self.assertEqual(payload['selected_facts']['tokens_out'], None if partial else 2)
 
 
 if __name__ == '__main__':

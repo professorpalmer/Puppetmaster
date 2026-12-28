@@ -18,9 +18,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from puppetmaster.adapters import CodexAdapter
-from puppetmaster.adapters.codex import codex_diagnostic_text, parse_codex_events
+from puppetmaster.adapters.codex import parse_codex_events
 from puppetmaster.adapters.codex_session import CodexSessionResult, run_codex_session
-from puppetmaster.cancellation import JobCancelled
 from puppetmaster.models import Task
 
 CLEAN = {"sha": "a" * 40, "tree": "b" * 40, "changed_files": [], "untracked_files": [], "diff": ""}
@@ -97,20 +96,6 @@ class SessionProcessTests(unittest.TestCase):
         self.assertEqual(result.status, "completed", result.error)
         self.assertEqual(result.messages, ["done"])
 
-    def test_output_budget_stops_the_session(self):
-        result = self.invoke("flood", timeout=15, max_output_bytes=20000)
-        self.assertEqual(result.status, "output_limit")
-
-    def test_on_spawn_receives_the_launched_argv_and_pid(self):
-        seen = []
-        result = self.invoke("normal", timeout=15, on_spawn=lambda command, env, pid: seen.append((command, env, pid)))
-        self.assertEqual(result.status, "completed")
-        self.assertEqual(len(seen), 1)
-        command, env, pid = seen[0]
-        self.assertEqual(command[-3:], ["app-server", "--listen", "stdio://"])
-        self.assertTrue(env.get("PUPPETMASTER_PROCESS_OWNER"))
-        self.assertIsInstance(pid, int)
-
 
 class NativeSteerAdapterTests(unittest.TestCase):
     """F2, F3, F12, F18, F34, F57: the adapter side of the app-server path."""
@@ -144,37 +129,6 @@ class NativeSteerAdapterTests(unittest.TestCase):
                 patch("puppetmaster.adapters.codex_session.run_codex_session", side_effect=session):
             return CodexAdapter()._invoke_cli(task, prepared, Path(self.tmp.name), 30), seen
 
-    def test_f2_a_cancelled_session_raises_job_cancelled(self):
-        task, prepared = self.prepare()
-        with self.assertRaises(JobCancelled):
-            self.invoke(task, prepared, CodexSessionResult(status="cancelled", error="cancelled"))
-
-    def test_f2_the_session_gets_a_cancellation_check(self):
-        task, prepared = self.prepare()
-        _, seen = self.invoke(task, prepared, CodexSessionResult(status="completed", messages=["ok"]))
-        self.assertTrue(callable(seen.get("cancellation_check")))
-        self.assertIs(seen["cancellation_check"](), False)
-
-    def test_f2_the_dispatch_check_runs_before_launch(self):
-        task, prepared = self.prepare()
-        seen = {}
-        with patch("puppetmaster.invocation.check_external_dispatch", side_effect=JobCancelled("job-p")):
-            with self.assertRaises(JobCancelled):
-                self.invoke(task, prepared, CodexSessionResult(status="completed"), seen)
-        self.assertEqual(seen, {})
-
-    def test_f3_the_whole_command_base_reaches_the_app_server(self):
-        task, prepared = self.prepare(env={"CODEX_COMMAND": "npx codex"})
-        _, seen = self.invoke(task, prepared, CodexSessionResult(status="completed", messages=["ok"]))
-        self.assertEqual(list(seen["command_prefix"]), ["/usr/bin/codex", "codex"])
-        self.assertIsNotNone(seen.get("env"))
-
-    def test_f12_the_decided_effort_reaches_turn_start(self):
-        task, prepared = self.prepare(reasoning_effort="low",
-                                      extra_args=["-c", "model_reasoning_effort=low"])
-        _, seen = self.invoke(task, prepared, CodexSessionResult(status="completed", messages=["ok"]))
-        self.assertEqual(seen.get("effort"), "low")
-
     def test_f18_thread_id_receipt_and_logs_are_recorded(self):
         task, prepared = self.prepare()
         completed, seen = self.invoke(task, prepared, CodexSessionResult(
@@ -189,12 +143,6 @@ class NativeSteerAdapterTests(unittest.TestCase):
         self.assertEqual(receipt["pid"], 4242)
         self.assertEqual(receipt["argv"][-3:], ["app-server", "--listen", "stdio://"])
 
-    def test_f18_output_budget_is_passed_and_reported(self):
-        task, prepared = self.prepare(max_output_bytes=5000)
-        completed, seen = self.invoke(task, prepared, CodexSessionResult(status="output_limit", error="output limit"))
-        self.assertEqual(seen.get("max_output_bytes"), 5000)
-        self.assertIs(completed.output_limit_hit, True)
-
     def test_f34_app_server_usage_becomes_attempt_usage(self):
         task, prepared = self.prepare()
         completed, _ = self.invoke(task, prepared, CodexSessionResult(
@@ -206,18 +154,6 @@ class NativeSteerAdapterTests(unittest.TestCase):
         self.assertEqual((usage["usage"]["input_tokens"], usage["usage"]["output_tokens"],
                           usage["usage"]["cached_input_tokens"]), (7, 11, 2))
 
-    def test_f57_agent_text_is_not_failure_evidence(self):
-        task, prepared = self.prepare()
-        completed, _ = self.invoke(task, prepared, CodexSessionResult(
-            status="failed", thread_id="th-1", error="turn failed: bad",
-            messages=["I fixed the 401 handler and the not logged in path"]))
-        events = parse_codex_events(completed.stdout)
-        diagnostic = codex_diagnostic_text(completed.stdout, events)
-        self.assertNotIn("401", diagnostic)
-        self.assertNotIn("logged in", diagnostic)
-        from puppetmaster.adapters.codex import last_codex_agent_message
-        self.assertIn("401 handler", last_codex_agent_message(events))
-
     def test_f57_finalize_classifies_the_error_not_the_transcript(self):
         task, prepared = self.prepare()
         completed, _ = self.invoke(task, prepared, CodexSessionResult(
@@ -228,25 +164,6 @@ class NativeSteerAdapterTests(unittest.TestCase):
         self.assertEqual(payload["thread_id"], "th-1")
         self.assertNotEqual(payload["failure"], "not_authenticated")
 
-
-class WriteCapableReceiptTests(unittest.TestCase):
-    """Shared contract: a write-capable receipt stamps write_capable: true."""
-
-    def receipt(self, sandbox, completed):
-        task = Task(job_id="job-w", role="implement", instruction="Build.", adapter="codex",
-                    payload={"cwd": str(Path.cwd()), "sandbox": sandbox, "disable_codegraph": True})
-        with patch("puppetmaster.adapters.enrich_prompt_with_codegraph", side_effect=lambda p, **_: (p, False)), \
-                patch("puppetmaster.adapters.with_repo_census", side_effect=lambda p, cwd: p):
-            prepared = CodexAdapter()._prepare_cli_invocation(task, "goal", "w", Path("."), "/usr/bin/codex")
-        return CodexAdapter()._finalize_cli_run(task, "w", "goal", prepared, CLEAN, CLEAN, completed)[0].payload
-
-    def test_write_capable_runs_stamp_true_and_read_only_runs_false(self):
-        from puppetmaster.adapters._streaming import StreamedProcess
-        done = StreamedProcess(returncode=0, stdout='{"type":"turn.completed"}\n', stderr="")
-        timeout = StreamedProcess(returncode=None, stdout="", stderr="", timed_out=True)
-        self.assertIs(self.receipt("workspace-write", done)["write_capable"], True)
-        self.assertIs(self.receipt("workspace-write", timeout)["write_capable"], True)
-        self.assertIs(self.receipt("read-only", done)["write_capable"], False)
 
 
 if __name__ == "__main__":

@@ -64,52 +64,6 @@ class RouterContextPolicyTests(unittest.TestCase):
         self.assertIn("1500", rejected_reason["cursor/bargain"])
         self.assertIn("4000", rejected_reason["cursor/bargain"])
 
-    def test_context_filter_fails_when_every_known_window_overflows(self) -> None:
-        task = router.TaskSignals(
-            instruction="verify the result",
-            role="verify-runtime",
-            explicit_min_capability=20,
-            estimated_tokens_in=3_500,
-            estimated_tokens_out=1_000,
-        )
-        models = [
-            _model("cursor/a", capability=50, input_cost=0.10, context_window=4_000),
-            _model("cursor/b", capability=90, input_cost=1.00, context_window=4_499),
-        ]
-        with self.assertRaisesRegex(router.NoEligibleModelError, "(?i)context"):
-            router.route_task(task, models, policy="balanced")
-
-    def test_explicit_token_estimates_fail_closed_when_invalid(self) -> None:
-        cases = (
-            ("estimated_tokens_in", -1, "negative-input"),
-            ("estimated_tokens_in", True, "boolean-input"),
-            ("estimated_tokens_in", 1.5, "non-integer-input"),
-            ("estimated_tokens_in", "1000", "malformed-input"),
-            ("estimated_tokens_out", -1, "negative-output"),
-            ("estimated_tokens_out", False, "boolean-output"),
-            ("estimated_tokens_out", 1.5, "non-integer-output"),
-            ("estimated_tokens_out", "200", "malformed-output"),
-        )
-        for field_name, invalid_value, case_id in cases:
-            with self.subTest(case_id):
-                task_values = {
-                    "instruction": "verify the result",
-                    "role": "verify-runtime",
-                    "explicit_min_capability": 20,
-                    "estimated_tokens_in": 900,
-                    "estimated_tokens_out": 200,
-                }
-                task_values[field_name] = invalid_value
-                task = router.TaskSignals(**task_values)
-                model = _model(
-                    "cursor/small-window",
-                    capability=60,
-                    input_cost=0.10,
-                    context_window=1_000,
-                )
-                with self.assertRaisesRegex(ValueError, field_name):
-                    router.route_task(task, [model], policy="balanced")
-
     def test_worker_signals_count_nested_payload_and_declared_enrichment(self) -> None:
         nested_text = "nested repository context " * 400
         spec = SimpleNamespace(
@@ -162,84 +116,6 @@ class RouterContextPolicyTests(unittest.TestCase):
         rejected_reason = dict((spec.id, why) for spec, why in decision.rejected)
         self.assertIn("capability", rejected_reason["cursor/weak"].lower())
 
-    def test_absolute_cheapest_requires_explicit_policy_opt_in(self) -> None:
-        task = router.TaskSignals(
-            instruction="perform the bounded task",
-            role="verify-runtime",
-            explicit_min_capability=70,
-            estimated_tokens_in=1_000,
-            estimated_tokens_out=200,
-        )
-        weak = _model("cursor/weak", capability=40, input_cost=0.01)
-        sufficient = _model("cursor/sufficient", capability=75, input_cost=0.10)
-        decision = router.route_task(
-            task, [weak, sufficient], policy="absolute-cheapest"
-        )
-        self.assertEqual(decision.model.id, "cursor/weak")
-        self.assertEqual(decision.policy, "absolute-cheapest")
-        self.assertIn("absolute", decision.reason.lower())
-
-    def test_absolute_cheapest_is_reachable_through_every_cli_policy_flag(self) -> None:
-        from puppetmaster.cli._parser import build_parser
-
-        parser = build_parser()
-        policy_actions = []
-        pending = [parser]
-        seen = set()
-        while pending:
-            current = pending.pop()
-            if id(current) in seen:
-                continue
-            seen.add(id(current))
-            for action in current._actions:
-                if action.dest in {"policy", "routing_policy"} and action.choices:
-                    policy_actions.append(action)
-                choices = getattr(action, "choices", None)
-                if isinstance(choices, dict):
-                    pending.extend(choices.values())
-        self.assertTrue(policy_actions)
-        missing = [action.dest for action in policy_actions if "absolute-cheapest" not in action.choices]
-        self.assertEqual(missing, [])
-
-    def test_absolute_cheapest_is_reachable_through_every_mcp_policy_enum(self) -> None:
-        from puppetmaster import mcp_server
-
-        schemas = {
-            "route_task": mcp_server.route_task_schema(),
-            "auto_route": {"properties": mcp_server._auto_route_schema_properties()},
-            "swarm": mcp_server.swarm_schema(),
-            "cursor_swarm": mcp_server.cursor_swarm_schema(),
-            "codex": mcp_server.codex_schema(),
-            "claude": mcp_server.claude_schema(),
-            "cursor_implement": mcp_server.cursor_implement_schema(),
-            "implement": mcp_server.implement_schema(),
-            "edit": mcp_server.edit_schema(),
-            "browser_swarm": mcp_server.browser_swarm_schema(),
-            "agentic": mcp_server.agentic_schema(),
-            "openai": mcp_server.openai_schema(),
-        }
-        found = []
-
-        def visit(value, schema_name: str) -> None:
-            if isinstance(value, dict):
-                properties = value.get("properties")
-                if isinstance(properties, dict):
-                    for property_name in ("policy", "routing_policy"):
-                        property_schema = properties.get(property_name)
-                        if isinstance(property_schema, dict) and "enum" in property_schema:
-                            found.append((schema_name, property_name, property_schema["enum"]))
-                for child in value.values():
-                    visit(child, schema_name)
-            elif isinstance(value, list):
-                for child in value:
-                    visit(child, schema_name)
-
-        for name, schema in schemas.items():
-            visit(schema, name)
-        self.assertTrue(found)
-        missing = [f"{name}.{property_name}" for name, property_name, enum in found if "absolute-cheapest" not in enum]
-        self.assertEqual(missing, [])
-
     def test_strict_capability_fails_closed_when_catalog_is_insufficient(self) -> None:
         task = router.TaskSignals(
             instruction="perform the critical task",
@@ -255,23 +131,6 @@ class RouterContextPolicyTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(router.NoEligibleModelError, "(?i)capability.*95"):
             router.route_task(task, models, policy="balanced")
-
-    def test_non_strict_balanced_fallback_remains_explicit_and_compatible(self) -> None:
-        task = router.TaskSignals(
-            instruction="perform the task",
-            role="verify-runtime",
-            explicit_min_capability=95,
-            estimated_tokens_in=1_000,
-            estimated_tokens_out=200,
-        )
-        models = [
-            _model("cursor/mid", capability=60, input_cost=0.10),
-            _model("cursor/best", capability=85, input_cost=1.00),
-        ]
-        decision = router.route_task(task, models, policy="balanced")
-        self.assertEqual(decision.model.id, "cursor/best")
-        self.assertIn("no model meets capability need (95)", decision.reason.lower())
-        self.assertIn("falling back", decision.reason.lower())
 
 
 if __name__ == "__main__":

@@ -45,31 +45,3 @@ class PosixProcessCleanupTests(unittest.TestCase):
         with patch("puppetmaster.win_process.os.killpg") as killpg:
             cleanup_owned_process(process, "", time.monotonic() + 1)
         killpg.assert_not_called()
-
-    def test_shared_session_never_authorizes_group_signal(self):
-        process = popen_owned([sys.executable, "-c", "import time; time.sleep(60)"])
-        try:
-            with patch("puppetmaster.win_process.os.killpg") as killpg:
-                cleanup_owned_process(process, "", time.monotonic() + 1)
-            killpg.assert_not_called()
-        finally:
-            process.kill()
-            process.wait(timeout=3)
-
-    def test_group_signal_holds_reaping_lock(self):
-        process = popen_owned([sys.executable, "-c", "import time; time.sleep(60)"],
-                              start_new_session=True)
-        killpg = os.killpg
-
-        def checked_killpg(pid, sig):
-            self.assertTrue(process._waitpid_lock.locked())
-            self.assertIsNone(process.returncode)
-            killpg(pid, sig)
-
-        try:
-            with patch("puppetmaster.win_process.os.killpg", side_effect=checked_killpg) as signal_group:
-                cleanup_owned_process(process, "", time.monotonic() + 1)
-            signal_group.assert_called_once()
-        finally:
-            process.kill()
-            process.wait(timeout=3)

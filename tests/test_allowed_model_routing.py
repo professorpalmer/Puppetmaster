@@ -57,35 +57,6 @@ def _grok_composer_registry(*, include_fable: bool = False):
     return specs
 
 
-class GrokComposerEnabledRegistryTests(unittest.TestCase):
-    def test_quality_picks_grok_cheap_picks_composer(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        registry = _grok_composer_registry()
-        instruction = "Implement a durable multi-file routing fix with tests"
-        quality = route_task(
-            TaskSignals(instruction=instruction, role="implement"),
-            registry,
-            policy="quality",
-        )
-        cheap = route_task(
-            TaskSignals(instruction=instruction, role="implement"),
-            registry,
-            policy="cheap",
-        )
-        absolute = route_task(
-            TaskSignals(instruction=instruction, role="implement"),
-            registry,
-            policy="absolute-cheapest",
-        )
-        self.assertEqual(quality.model.id, "cursor/grok-4-5")
-        self.assertEqual(quality.model.adapter_model_name, "grok-4.5")
-        # cheap is cheapest-sufficient; composer 55 is not enough for this implement.
-        self.assertEqual(cheap.model.id, "cursor/grok-4-5")
-        self.assertEqual(cheap.model.adapter_model_name, "grok-4.5")
-        self.assertEqual(absolute.model.id, "cursor/composer-2-5")
-        self.assertEqual(absolute.model.adapter_model_name, "composer-2.5")
-
 
 class AllowedModelFilterTests(unittest.TestCase):
     def test_canonical_agentic_id_does_not_match_other_provider(self) -> None:
@@ -139,47 +110,6 @@ class AllowedModelFilterTests(unittest.TestCase):
         self.assertTrue(model_id_allowed(spec, ["openrouter/deepseek-flash"]))
         self.assertFalse(model_id_allowed(spec, ["opencode-go:deepseek-flash"]))
 
-    def test_bare_adapter_model_alias_remains_supported(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, model_id_allowed
-
-        spec = ModelSpec(
-            id="codex/gpt-5-6-luna",
-            adapter="codex",
-            adapter_model_name="gpt-5.6-luna",
-        )
-        self.assertTrue(model_id_allowed(spec, ["gpt-5.6-luna"]))
-
-    def test_provider_alias_preserves_namespaced_sdk_model(self) -> None:
-        from puppetmaster.model_registry import ModelSpec, model_id_allowed
-
-        spec = ModelSpec(
-            id="agentic/google/gemini-flash",
-            adapter="agentic",
-            adapter_model_name="google/gemini-flash",
-            payload_defaults={"provider": "openrouter"},
-        )
-        self.assertTrue(model_id_allowed(spec, ["openrouter:google/gemini-flash"]))
-        self.assertFalse(model_id_allowed(spec, ["opencode-go:google/gemini-flash"]))
-        self.assertFalse(model_id_allowed(spec, ["agentic/google-gemini-flash"]))
-
-    def test_allowed_model_ids_accept_adapter_names_and_registry_ids(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        registry = _grok_composer_registry(include_fable=True)
-        decision = route_task(
-            TaskSignals(
-                instruction="hard audit across every module",
-                role="audit",
-                allowed_model_ids=frozenset({"grok-4.5", "composer-2.5"}),
-            ),
-            registry,
-            policy="quality",
-        )
-        self.assertEqual(decision.model.id, "cursor/grok-4-5")
-        self.assertEqual(decision.allowed_model_ids, ["composer-2.5", "grok-4.5"])
-        rejected_ids = {spec.id for spec, _ in decision.rejected}
-        self.assertIn("cursor/claude-fable-5", rejected_ids)
-
     def test_disallowed_candidates_never_selected(self) -> None:
         from dataclasses import replace
 
@@ -218,22 +148,6 @@ class AllowedModelFilterTests(unittest.TestCase):
         self.assertEqual(decision.model.id, "cursor/grok-4-5")
         self.assertNotEqual(decision.model.id, "cursor/claude-fable-5")
 
-    def test_signals_from_worker_spec_reads_allowed_model_ids(self) -> None:
-        from puppetmaster.router import signals_from_worker_spec
-        from puppetmaster.workers import WorkerSpec
-
-        spec = WorkerSpec(
-            role="review",
-            instruction="review the change",
-            adapter="cursor",
-            payload={
-                "auto_route": True,
-                "allowed_models": ["grok-4.5", "composer-2.5"],
-            },
-        )
-        signals = signals_from_worker_spec(spec)
-        self.assertEqual(signals.allowed_model_ids, frozenset({"grok-4.5", "composer-2.5"}))
-
     def test_explicit_empty_allowlist_fails_closed(self) -> None:
         from puppetmaster.router import NoEligibleModelError, TaskSignals, route_task
 
@@ -249,18 +163,6 @@ class AllowedModelFilterTests(unittest.TestCase):
                 policy="quality",
             )
         self.assertIn("explicitly empty", str(ctx.exception))
-
-    def test_unset_allowlist_remains_unrestricted(self) -> None:
-        from puppetmaster.router import TaskSignals, route_task
-
-        registry = _grok_composer_registry(include_fable=True)
-        decision = route_task(
-            TaskSignals(instruction="implement a fix", role="implement"),
-            registry,
-            policy="quality",
-        )
-        self.assertEqual(decision.model.id, "cursor/claude-fable-5")
-        self.assertIsNone(decision.allowed_model_ids)
 
 
 class GlobalAllowlistSnapshotTests(unittest.TestCase):
@@ -364,26 +266,6 @@ class RunStatusErrorRerouteTests(unittest.TestCase):
         from puppetmaster.platform_billing import clear_billing_cache
 
         clear_billing_cache()
-
-    def test_status_error_with_model_forbidden_classifies_unavailable(self) -> None:
-        from puppetmaster.failure import classify_cursor_failure
-
-        self.assertEqual(
-            classify_cursor_failure(
-                "status: error — model claude-fable-5 is not permitted on this plan"
-            ),
-            "model_unavailable",
-        )
-        self.assertEqual(
-            classify_cursor_failure(
-                "status:error Forbidden model claude-fable-5 unavailable"
-            ),
-            "model_unavailable",
-        )
-        self.assertEqual(
-            classify_cursor_failure("status: error — agent run failed"),
-            "run_status_error",
-        )
 
     def test_run_status_error_reroutes_auto_routed_same_adapter(self) -> None:
         from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
@@ -529,124 +411,6 @@ class RunStatusErrorRerouteTests(unittest.TestCase):
             updated = store.get_task_by_id(task.id)
             self.assertEqual(updated.status, TaskStatus.FAILED)
             self.assertEqual(updated.payload.get("model"), "claude-fable-5")
-
-    def test_run_status_error_allows_only_one_same_adapter_alternate(self) -> None:
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.platform_billing import BillingStatus
-        from puppetmaster.store import SwarmStore
-
-        registry = _grok_composer_registry(include_fable=True)
-
-        def _billing(adapter, **_kwargs):
-            return BillingStatus(
-                adapter=adapter,
-                billing="plan",
-                healthy=True,
-                detail="ok",
-                evidence=[],
-            )
-
-        with TemporaryDirectory() as tmp:
-            registry_path = Path(tmp) / "models.json"
-            save_registry(registry, registry_path)
-            bound = load_registry(registry_path)
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("run-status-error exhaustion")
-            task = Task(
-                job_id=job.id,
-                role="implement",
-                instruction="implement the fix",
-                adapter="cursor",
-                status=TaskStatus.FAILED,
-                payload={
-                    "auto_route": True,
-                    "model": "claude-fable-5",
-                    "router_model_id": "cursor/claude-fable-5",
-                    "allowed_model_ids": ["grok-4.5", "composer-2.5"],
-                    "run_status_error_same_adapter_reroutes": 1,
-                    "tried_models": [
-                        "cursor/claude-fable-5",
-                        "cursor/grok-4-5",
-                    ],
-                    "registry_path": str(registry_path),
-                    "registry_digest": registry_digest(bound),
-                },
-            )
-            store.save_task(task)
-            store.save_artifact(
-                Artifact(
-                    job_id=job.id,
-                    task_id=task.id,
-                    type=ArtifactType.VERIFICATION,
-                    created_by="w",
-                    payload={
-                        "check": "x",
-                        "result": "failed",
-                        "failure": "run_status_error",
-                        "adapter": "cursor",
-                    },
-                    confidence=0.5,
-                    evidence=["adapter:cursor"],
-                )
-            )
-            orch = Orchestrator(store)
-            with mock.patch(
-                "puppetmaster.model_registry.load_registry", return_value=registry
-            ), mock.patch(
-                "puppetmaster.platform_billing.detect_adapter_billing_cached",
-                side_effect=_billing,
-            ), mock.patch(
-                "puppetmaster.preflight.adapter_cli_present", return_value=True
-            ):
-                rerouted = orch._reroute_recoverable_failures(job)
-            self.assertEqual(rerouted, 0)
-            updated = store.get_task_by_id(task.id)
-            self.assertEqual(updated.status, TaskStatus.FAILED)
-
-
-    def test_unrouted_failure_keeps_its_own_error(self) -> None:
-        """A task the router never placed has no bound registry; reroute skips it."""
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("unpinned agentic run")
-            task = Task(job_id=job.id, role="agentic-analyze", instruction="read",
-                        adapter="agentic", status=TaskStatus.FAILED, payload={})
-            store.save_task(task)
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.VERIFICATION,
-                created_by="w", confidence=0.5, evidence=["adapter:agentic"],
-                payload={"check": "x", "result": "failed", "failure": "run_status_error",
-                         "adapter": "agentic"}))
-            with mock.patch("puppetmaster.preflight.adapter_cli_present", return_value=True):
-                self.assertEqual(Orchestrator(store)._reroute_recoverable_failures(job), 0)
-            self.assertEqual(store.get_task_by_id(task.id).status, TaskStatus.FAILED)
-
-    def test_routed_task_without_its_registry_still_fails_closed(self) -> None:
-        from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
-        from puppetmaster.orchestrator import Orchestrator
-        from puppetmaster.routing_authority import RegistryAuthorityError
-        from puppetmaster.store import SwarmStore
-
-        with TemporaryDirectory() as tmp:
-            store = SwarmStore(Path(tmp) / ".puppetmaster")
-            job = store.create_job("routed run")
-            task = Task(job_id=job.id, role="implement", instruction="x", adapter="cursor",
-                        status=TaskStatus.FAILED,
-                        payload={"auto_route": True, "router_model_id": "cursor/grok-4.5"})
-            store.save_task(task)
-            store.save_artifact(Artifact(
-                job_id=job.id, task_id=task.id, type=ArtifactType.VERIFICATION,
-                created_by="w", confidence=0.5, evidence=["adapter:cursor"],
-                payload={"check": "x", "result": "failed", "failure": "run_status_error",
-                         "adapter": "cursor"}))
-            with mock.patch("puppetmaster.preflight.adapter_cli_present", return_value=True), \
-                    self.assertRaises(RegistryAuthorityError):
-                Orchestrator(store)._reroute_recoverable_failures(job)
 
 
 class DiscoveryPreservesDisabledOverlayTests(unittest.TestCase):

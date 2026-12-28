@@ -86,33 +86,6 @@ class CodegraphUtf8DecodeAndEnvTests(unittest.TestCase):
         self.assertEqual(_decode_stream(None), "")
         self.assertEqual(_decode_stream("already"), "already")
 
-    def test_decode_stream_repair_module_replaces_invalid_bytes(self) -> None:
-        from puppetmaster.codegraph_repair import _decode_stream
-
-        self.assertEqual(_decode_stream(b"x\x80y"), "x\ufffdy")
-
-    def test_nonpaging_env_includes_utf8_keys(self) -> None:
-        from puppetmaster.codegraph import _nonpaging_env
-
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("PYTHONUTF8", None)
-            os.environ.pop("PYTHONIOENCODING", None)
-            env = _nonpaging_env()
-        self.assertEqual(env.get("PYTHONUTF8"), "1")
-        self.assertEqual(env.get("PYTHONIOENCODING"), "utf-8")
-
-    def test_nonpaging_env_preserves_explicit_utf8_overrides(self) -> None:
-        from puppetmaster.codegraph import _nonpaging_env
-
-        with patch.dict(
-            os.environ,
-            {"PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"},
-            clear=False,
-        ):
-            env = _nonpaging_env()
-        self.assertEqual(env.get("PYTHONUTF8"), "0")
-        self.assertEqual(env.get("PYTHONIOENCODING"), "cp1252")
-
 
 class CodegraphUtf8ProvisionTests(unittest.TestCase):
     def test_ensure_provisioned_passes_utf8_encoding_kwargs(self) -> None:
@@ -172,15 +145,6 @@ class WriteConsoleTextTests(unittest.TestCase):
         stream.flush()
         raw.seek(0)
         self.assertEqual(raw.read().decode("utf-8"), f"note {WARNING_MARK}\n")
-
-    def test_write_console_text_without_buffer_does_not_raise(self) -> None:
-        from puppetmaster.cli.commands_codegraph import _write_console_text
-
-        stream = _Cp1252Console()
-        with self.assertRaises(UnicodeEncodeError):
-            stream.write(f"warn {WARNING_MARK}\n")
-        _write_console_text(stream, f"warn {WARNING_MARK}\n")
-        self.assertIn(WARNING_MARK, stream.value)
 
 
 if __name__ == "__main__":

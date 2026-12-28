@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Skip a push CI suite when this git tree already has a successful CI run.
+"""Skip a push CI suite when main already has this commit and its tree is green.
 
-Pull requests always run. A tag or main push of dest-into-main bytes that
-already passed on the PR is a third flake lottery; Puppetmaster has no
-installer-adopt path, so that lottery blocks the tag. Lookup failure
-writes skip_suite=false (run the suite).
+Only a commit that is already in main can skip. The head of a pull request is
+not in main, so it always runs, and its checks are the required checks of the
+pull request. Lookup failure writes skip_suite=false (run the suite).
 """
 from __future__ import annotations
 
@@ -30,25 +29,25 @@ def matching_green_run(target_tree, runs, tree_for_sha):
     return None
 
 
-def filter_successful_runs(runs):
-    return [run for run in runs if run.get("conclusion") == "success"]
-
-
 def should_skip_push_suite(
-    event_name, target_tree, runs, tree_for_sha, current_run_id=None
+    in_main, target_tree, runs, tree_for_sha, current_run_id=None
 ):
-    if (event_name or "") != "push":
+    if not in_main:
         return False
-    skip_ids = set()
-    if current_run_id not in (None, ""):
-        skip_ids.add(str(current_run_id))
-    filtered = []
-    for run in filter_successful_runs(runs):
-        run_id = run.get("databaseId") or run.get("id")
-        if run_id is not None and str(run_id) in skip_ids:
-            continue
-        filtered.append(run)
-    return matching_green_run(target_tree, filtered, tree_for_sha) is not None
+    current = str(current_run_id or "")
+    others = [
+        run
+        for run in runs
+        if not current or str(run.get("databaseId") or run.get("id") or "") != current
+    ]
+    return matching_green_run(target_tree, others, tree_for_sha) is not None
+
+
+def is_in_main(sha):
+    """True when origin/main contains this commit."""
+    return (
+        subprocess.call(["git", "merge-base", "--is-ancestor", sha, "origin/main"]) == 0
+    )
 
 
 def write_github_output(name, value, path=None):
@@ -138,23 +137,17 @@ def list_workflow_runs(repo, workflow, limit):
 
 
 def cmd_skip_if_green(args):
-    event_name = args.event or os.environ.get("GITHUB_EVENT_NAME") or ""
-    if (event_name or "") != "push":
-        write_github_output("skip_suite", "false")
-        sys.stdout.write("skip_suite=false event={}\n".format(event_name))
-        return 0
+    skip = False
     try:
-        repo = args.repo or _detect_repo()
-        current_run = args.run_id or os.environ.get("GITHUB_RUN_ID") or ""
-        target_tree = git_tree_sha(args.sha)
-        runs = list_workflow_runs(repo, args.workflow, args.limit)
-        skip = should_skip_push_suite(
-            event_name,
-            target_tree,
-            runs,
-            _tree_resolver(repo),
-            current_run,
-        )
+        if is_in_main(args.sha):
+            repo = args.repo or _detect_repo()
+            skip = should_skip_push_suite(
+                True,
+                git_tree_sha(args.sha),
+                list_workflow_runs(repo, args.workflow, args.limit),
+                _tree_resolver(repo),
+                args.run_id or os.environ.get("GITHUB_RUN_ID") or "",
+            )
     except (
         OSError,
         subprocess.CalledProcessError,
@@ -162,30 +155,14 @@ def cmd_skip_if_green(args):
         TypeError,
         ValueError,
     ) as exc:
-        write_github_output("skip_suite", "false")
-        sys.stdout.write("skip_suite=false lookup failed: {}\n".format(exc))
-        return 0
+        sys.stdout.write("lookup failed: {}\n".format(exc))
     write_github_output("skip_suite", "true" if skip else "false")
-    if skip:
-        sys.stdout.write(
-            "skip_suite=true tree {} already has a successful CI run\n".format(
-                target_tree
-            )
-        )
-    else:
-        sys.stdout.write(
-            "skip_suite=false event={} tree {}\n".format(event_name, target_tree)
-        )
+    sys.stdout.write("skip_suite={}\n".format("true" if skip else "false"))
     return 0
 
 
 def build_parser():
     parser = argparse.ArgumentParser(prog="ci_skip_if_green")
-    parser.add_argument(
-        "--event",
-        default="",
-        help="GitHub event name (default: GITHUB_EVENT_NAME)",
-    )
     parser.add_argument("--repo", default="", help="owner/name")
     parser.add_argument("--run-id", default="", help="current Actions run id")
     parser.add_argument("--sha", default="HEAD", help="git revision")

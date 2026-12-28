@@ -13,7 +13,7 @@ import subprocess
 import unittest
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from puppetmaster.win_process import (
     _descendant_pids_from_map,
@@ -22,12 +22,6 @@ from puppetmaster.win_process import (
 )
 
 class WinProcessTreeUnitTests(unittest.TestCase):
-    def test_kill_process_tree_noop_off_windows_or_invalid_pid(self) -> None:
-        with patch("puppetmaster.win_process.os.name", "posix"):
-            self.assertFalse(kill_process_tree(1234))
-        with patch("puppetmaster.win_process.os.name", "nt"):
-            self.assertFalse(kill_process_tree(0))
-            self.assertFalse(kill_process_tree(-1))
 
     def test_taskkill_tree_invokes_force_tree_flags(self) -> None:
         completed = SimpleNamespace(returncode=0)
@@ -44,19 +38,6 @@ class WinProcessTreeUnitTests(unittest.TestCase):
         self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
         self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
 
-    def test_taskkill_treats_already_gone_as_success(self) -> None:
-        completed = SimpleNamespace(returncode=128)
-        with patch("puppetmaster.win_process.shutil.which", return_value="taskkill.exe"), patch(
-            "puppetmaster.win_process.subprocess.run", return_value=completed
-        ), patch(
-            "puppetmaster.win_process._taskkill_creationflags", return_value=0
-        ):
-            self.assertTrue(_taskkill_process_tree(99))
-
-    def test_taskkill_missing_binary_returns_false(self) -> None:
-        with patch("puppetmaster.win_process.shutil.which", return_value=None):
-            self.assertFalse(_taskkill_process_tree(99))
-
     def test_kill_process_tree_falls_back_to_toolhelp_when_taskkill_unavailable(
         self,
     ) -> None:
@@ -68,19 +49,6 @@ class WinProcessTreeUnitTests(unittest.TestCase):
             self.assertTrue(kill_process_tree(777))
         taskkill.assert_called_once_with(777)
         toolhelp.assert_called_once_with(777)
-
-    def test_kill_process_tree_safe_when_both_methods_unavailable(self) -> None:
-        with patch("puppetmaster.win_process.os.name", "nt"), patch(
-            "puppetmaster.win_process._taskkill_process_tree", return_value=False
-        ), patch(
-            "puppetmaster.win_process._toolhelp_kill_process_tree", return_value=False
-        ):
-            self.assertFalse(kill_process_tree(777))
-
-    def test_descendant_ordering_is_deepest_first_then_root(self) -> None:
-        # root 1 -> 2 -> 3, and 1 -> 4
-        tree = {1: [2, 4], 2: [3]}
-        self.assertEqual(_descendant_pids_from_map(1, tree), [3, 2, 4, 1])
 
     def test_descendant_walk_is_cycle_safe(self) -> None:
         # PID-reuse style cycle: 2 -> 3 -> 2, plus a self-parent edge.

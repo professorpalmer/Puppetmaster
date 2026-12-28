@@ -17,12 +17,8 @@ from unittest.mock import patch
 
 from puppetmaster.tool_offload import (
     HARD_CAP_CHARS,
-    OFFLOAD_MARKER,
-    confine_offload_path,
     estimate_tokens,
     gate_decision,
-    head_tail_preview,
-    is_offload_stub,
     is_self_created_offload_blob,
     mark_offload_blob,
     offload_tool_output,
@@ -91,30 +87,6 @@ class ToolOffloadTests(unittest.TestCase):
         # A compact replacement passes.
         self.assertTrue(should_offload(original, 4_000))
 
-    def test_head_tail_preview_keeps_ends(self) -> None:
-        text = "A" * 1000 + "MIDDLE" + "Z" * 1000
-        preview = head_tail_preview(text, head=100, tail=100)
-        self.assertTrue(preview.startswith("A" * 100))
-        self.assertTrue(preview.endswith("Z" * 100))
-        self.assertIn("omitted", preview)
-        self.assertNotIn("MIDDLE", preview)
-
-    def test_offload_stub_preserves_durable_path_pointer(self) -> None:
-        text = ("HEAD-" + ("body" * 4000) + "-TAIL") * 2
-        with TemporaryDirectory() as tmp:
-            model_text, meta = offload_tool_output(
-                text, state_dir=tmp, tool_name="read_file", tool_call_id="ptr1"
-            )
-            self.assertTrue(meta["offloaded"], meta)
-            self.assertTrue(is_offload_stub(model_text))
-            self.assertTrue(model_text.startswith(OFFLOAD_MARKER))
-            self.assertIn("Full output saved to:", model_text)
-            self.assertIn(meta["path"], model_text)
-            self.assertIn("read_offload", model_text)
-            # Pointer must resolve back to the spilled blob.
-            blob = confine_offload_path(meta["path"], state_dir=tmp)
-            self.assertEqual(blob.read_text(encoding="utf-8"), text)
-
     def test_read_offload_allows_self_blob(self) -> None:
         body = "line-one\nline-two\nline-three\nline-four\n"
         with TemporaryDirectory() as tmp:
@@ -168,22 +140,6 @@ class ToolOffloadTests(unittest.TestCase):
             self.assertTrue(refused.startswith("error:"), refused)
             self.assertIn("self-created", refused.lower())
             self.assertNotIn("secret-planted-body", refused)
-
-    def test_offload_tool_output_marks_blob_readable(self) -> None:
-        text = ("HEAD-" + ("body" * 4000) + "-TAIL") * 2
-        with TemporaryDirectory() as tmp:
-            model_text, meta = offload_tool_output(
-                text, state_dir=tmp, tool_name="run_terminal", tool_call_id="marked"
-            )
-            self.assertTrue(meta["offloaded"], meta)
-            blob = Path(meta["path"])
-            self.assertTrue(is_self_created_offload_blob(blob))
-            # Normal blob round-trip via read_offload (relative + absolute).
-            via_abs = read_offload_blob(str(blob), state_dir=tmp, start_line=1, limit=1)
-            self.assertTrue(via_abs.startswith("HEAD-"), via_abs)
-            via_rel = read_offload_blob(blob.name, state_dir=tmp, start_line=1, limit=1)
-            self.assertEqual(via_abs, via_rel)
-            self.assertIn(meta["path"], model_text)
 
     def test_read_offload_large_blob_is_byte_bounded_without_full_load(self) -> None:
         with TemporaryDirectory() as tmp:

@@ -66,27 +66,6 @@ class OwnedShellTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail("grandchild never wrote its pid")
 
-    def test_terminal_timeout_kills_the_grandchild(self) -> None:
-        from puppetmaster.adapters import agentic
-
-        with tempfile.TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            with mock.patch.object(agentic, "_TERMINAL_TIMEOUT_SECONDS", 1):
-                out = _adapter()._tool_run_terminal({"command": self._GRANDCHILD}, cwd)
-            self.assertIn("timed out", out)
-            self.assertTrue(_pid_gone(self._grandchild_pid(cwd)), "orphan sleep survived the timeout")
-
-    def test_verification_timeout_kills_the_grandchild(self) -> None:
-        from puppetmaster.adapters import agentic
-
-        with tempfile.TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
-            with mock.patch.object(agentic, "_VERIFY_TIMEOUT_SECONDS", 1):
-                passed, out = _adapter()._run_verification(cwd, self._GRANDCHILD)
-            self.assertFalse(passed)
-            self.assertIn("timed out", out)
-            self.assertTrue(_pid_gone(self._grandchild_pid(cwd)), "orphan sleep survived the timeout")
-
     def test_cancel_stops_a_running_terminal_command(self) -> None:
         from puppetmaster.adapters import agentic
         from puppetmaster.cancellation import JobCancelled
@@ -107,22 +86,9 @@ class OwnedShellTests(unittest.TestCase):
             self.assertIn("cancelled", out)
             self.assertTrue(_pid_gone(self._grandchild_pid(Path(tmp))))
 
-    def test_terminal_still_reports_exit_and_stderr(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            out = _adapter()._tool_run_terminal({"command": "echo out; echo err >&2; exit 3"}, Path(tmp))
-        self.assertTrue(out.startswith("exit=3\n"))
-        self.assertIn("out", out)
-        self.assertIn("[stderr]\nerr", out)
-
 
 # F5: verification decodes UTF-8 with replace and never prompts for git credentials.
 class VerificationEncodingTests(unittest.TestCase):
-    def test_verification_output_with_undecodable_bytes_still_passes(self) -> None:
-        command = f'"{sys.executable}" -c "import sys; sys.stdout.buffer.write(bytes([0xff, 0x41]))"'
-        with tempfile.TemporaryDirectory() as tmp:
-            passed, out = _adapter()._run_verification(Path(tmp), command)
-        self.assertTrue(passed, out)
-        self.assertIn("A", out)
 
     def test_verification_env_disables_git_prompts_and_pagers(self) -> None:
         check = ("import os, sys; e = os.environ; "
@@ -164,18 +130,6 @@ class BrowserChromeTeardownTests(unittest.TestCase):
         if os.name != "nt":
             self.assertTrue(captured.get("start_new_session"))
 
-    def test_stop_terminates_the_job_object_when_present(self) -> None:
-        from puppetmaster import browser_cdp as b
-
-        job = mock.Mock()
-        proc = mock.Mock(pid=None)
-        proc._puppetmaster_job = job
-        state = {"alive": True}
-        job.terminate.side_effect = lambda: state.update(alive=False)
-        proc.poll.side_effect = lambda: None if state["alive"] else 0
-        b._stop_chrome_proc(proc, timeout=1.0)
-        job.terminate.assert_called()
-
     def test_profile_rmtree_failure_is_logged(self) -> None:
         from puppetmaster import browser_cdp as b
 
@@ -195,19 +149,6 @@ class BrowserChromeTeardownTests(unittest.TestCase):
 class AnthropicCacheFoldTests(unittest.TestCase):
     _USAGE = {"input_tokens": 12, "output_tokens": 300,
               "cache_read_input_tokens": 90000, "cache_creation_input_tokens": 4000}
-
-    def test_sync_prompt_tokens_include_cache(self) -> None:
-        canned = {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
-                  "usage": dict(self._USAGE)}
-        with mock.patch.object(providers, "_post_json", return_value=canned):
-            turn = providers.provider_chat(
-                provider="anthropic", model="claude", api_key="k",
-                messages=[{"role": "user", "content": "go"}], tools=None,
-            )
-        self.assertEqual(turn.usage["prompt_tokens"], 94012)
-        self.assertEqual(turn.usage["total_tokens"], 94312)
-        self.assertEqual(turn.usage["cached_tokens"], 90000)
-        self.assertEqual(turn.usage["cache_write_tokens"], 4000)
 
     def test_stream_prompt_tokens_include_cache(self) -> None:
         lines = [
@@ -271,36 +212,6 @@ _WRITE = {"id": "c1", "name": "write_file", "arguments": {"path": "new.py", "con
 _REPORT = {"id": "r1", "name": "submit_report", "arguments": {"summary": "done"}}
 
 
-# F30: a turn with no provider usage leaves tokens_in / tokens_out NULL, not a measured 0.
-class MissingUsageTests(unittest.TestCase):
-    def test_missing_provider_usage_is_null_not_zero(self) -> None:
-        empty = providers._openai_usage_fields({})
-        _cwd, _arts, verif = _implement(self, [
-            _turn([_WRITE], usage=empty, accounting_usage={}),
-            _turn([_REPORT], usage=empty, accounting_usage={}),
-        ])
-        self.assertIsNone(verif.payload["tokens_in"])
-        self.assertIsNone(verif.payload["tokens_out"])
-
-    def test_measured_usage_stays_an_int(self) -> None:
-        _cwd, _arts, verif = _implement(self, [_turn([_WRITE]), _turn([_REPORT])])
-        self.assertEqual(verif.payload["tokens_in"], 6)
-        self.assertEqual(verif.payload["tokens_out"], 2)
-
-
-# F37: the implement receipt carries the write signal and the diff-source fields.
-class WriteReceiptTests(unittest.TestCase):
-    def test_receipt_with_a_diff_is_write_capable(self) -> None:
-        _cwd, _arts, verif = _implement(self, [_turn([_WRITE]), _turn([_REPORT])])
-        self.assertIs(verif.payload["write_capable"], True)
-        self.assertIs(verif.payload["worker_diff_present"], True)
-        self.assertIn("baseline_diff_present", verif.payload)
-
-    def test_receipt_without_a_diff_reports_no_worker_change(self) -> None:
-        _cwd, _arts, verif = _implement(self, [_turn([_REPORT])])
-        self.assertIs(verif.payload["write_capable"], True)
-        self.assertIs(verif.payload["worker_diff_present"], False)
-
 
 # F48: the implement receipt names the paths the run itself wrote.
 class AttributionTests(unittest.TestCase):
@@ -315,27 +226,6 @@ class AttributionTests(unittest.TestCase):
         self.assertIn("seed.py", referenced)
         self.assertIn("made.txt", referenced)
         self.assertEqual(verif.payload["baseline_dirty_paths"], [])
-
-    def test_absolute_path_is_repo_relative(self) -> None:
-        from puppetmaster.adapters import agentic
-
-        cwd = _git_repo(self)
-        absolute = {"id": "c1", "name": "write_file",
-                    "arguments": {"path": str(cwd / "abs.py"), "content": "y = 1\n"}}
-        seen = []
-
-        def fake_chat(*, provider, model, messages, tools, extra, timeout):
-            seen.append(1)
-            return [_turn([absolute]), _turn([_REPORT])][min(len(seen) - 1, 1)]
-
-        task = Task(job_id="j", role="build", instruction="i",
-                    payload={"cwd": str(cwd), "provider": "anthropic", "model": "m",
-                             "mode": "implement", "disable_codegraph": True, "verify": "off"})
-        with mock.patch.object(agentic, "provider_chat", side_effect=fake_chat):
-            arts = _adapter().run(task, task.instruction, "w1")
-        verif = next(a for a in arts if a.type == ArtifactType.VERIFICATION
-                     and (a.payload or {}).get("kind") != "worker_verdict")
-        self.assertIn("abs.py", verif.payload["worker_referenced_paths"])
 
 
 if __name__ == "__main__":

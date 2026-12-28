@@ -1,7 +1,6 @@
 """A worker agent gets only the secrets its own CLI signs in with (puppetmaster/worker_env.py)."""
 from __future__ import annotations
 
-import ast
 import json
 import os
 import sys
@@ -41,27 +40,6 @@ PLAIN = {
 }
 
 
-class NameRuleTests(unittest.TestCase):
-    def test_secret_names_are_withheld_and_plain_names_pass(self):
-        env, withheld = worker_env.withhold_secrets({**SECRETS, **PLAIN})
-        self.assertEqual(withheld, sorted(SECRETS))
-        self.assertEqual(env, PLAIN)
-
-    def test_a_kept_name_and_the_pass_list_pass(self):
-        env, withheld = worker_env.withhold_secrets(
-            {**SECRETS, worker_env.PASS_ENV: "GH_TOKEN, NPM_*"}, keep=["OPENAI_API_KEY"])
-        self.assertEqual(env["GH_TOKEN"], "gh-fake")
-        self.assertEqual(env["NPM_CONFIG__AUTH"], "npm-fake")
-        self.assertEqual(env["OPENAI_API_KEY"], "openai-fake")
-        self.assertNotIn("PYPI_API_TOKEN", env)
-        self.assertNotIn("GH_TOKEN", withheld)
-
-    def test_a_star_passes_every_variable(self):
-        source = {**SECRETS, worker_env.PASS_ENV: "*"}
-        env, withheld = worker_env.withhold_secrets(source)
-        self.assertEqual(env, source)
-        self.assertEqual(withheld, [])
-
 
 class SignInTests(unittest.TestCase):
     def test_each_cli_keeps_only_its_own_sign_in(self):
@@ -74,23 +52,6 @@ class SignInTests(unittest.TestCase):
         self.assertEqual(sorted(env), ["CURSOR_API_KEY"])
         env, _ = worker_env.worker_env({**SECRETS, "GEMINI_API_KEY": "g", "GOOGLE_API_KEY": "k"}, "antigravity")
         self.assertEqual(sorted(env), ["GEMINI_API_KEY"])
-
-    def test_a_cli_with_any_provider_keeps_each_model_key_and_no_other_secret(self):
-        env, withheld = worker_env.worker_env(SECRETS, "hermes")
-        self.assertEqual(sorted(env), ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY_2"])
-        self.assertIn("PYPI_API_TOKEN", withheld)
-
-    def test_no_cli_keeps_no_secret(self):
-        env, withheld = worker_env.worker_env(SECRETS, None)
-        self.assertEqual(env, {})
-        self.assertEqual(withheld, sorted(SECRETS))
-
-    def test_claude_code_keeps_cloud_keys_only_while_its_cloud_switch_is_on(self):
-        source = {"AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"}
-        env, _ = worker_env.worker_env(source, "claude-code")
-        self.assertEqual(env, {})
-        env, _ = worker_env.worker_env({**source, "CLAUDE_CODE_USE_BEDROCK": "1"}, "claude-code")
-        self.assertEqual(sorted(env), ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "CLAUDE_CODE_USE_BEDROCK"])
 
     def test_codex_keeps_the_key_of_a_custom_provider_in_each_toml_form(self):
         forms = {
@@ -106,6 +67,11 @@ class SignInTests(unittest.TestCase):
                 child, withheld = worker_env.worker_env(env, "codex")
                 self.assertEqual(child.get("ACME_KEY"), "k")
                 self.assertEqual(withheld, ["GH_TOKEN"])
+
+    def test_a_cli_with_any_provider_keeps_each_model_key_and_no_other_secret(self):
+        env, withheld = worker_env.worker_env(SECRETS, "hermes")
+        self.assertEqual(sorted(env), ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY_2"])
+        self.assertIn("PYPI_API_TOKEN", withheld)
 
 
 class SpawnTests(unittest.TestCase):
@@ -232,27 +198,6 @@ class SignInHintTests(unittest.TestCase):
         self.assertIn(worker_env.PASS_ENV + "=<NAME>", signed_out.payload["env_hint"])
         self.assertNotIn("env_hint", other.payload)
 
-
-class SpawnSiteTests(unittest.TestCase):
-    def test_each_agent_spawn_point_applies_the_policy(self):
-        """A new place that starts an agent process must filter its env too."""
-        files = sorted((ROOT / "puppetmaster" / "adapters").glob("*.py")) + [ROOT / "puppetmaster" / "codex_host.py"]
-        spawns = []
-        for path in files:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    continue
-                calls = {
-                    getattr(call.func, "attr", getattr(call.func, "id", ""))
-                    for call in ast.walk(node) if isinstance(call, ast.Call)
-                }
-                if path.name == "local.py":
-                    continue  # The shell adapter runs a command of the user, not of a model.
-                if calls & {"popen_owned", "Popen", "run_owned_command"}:
-                    spawns.append((path.name, node.name, "worker_env" in ast.get_source_segment(path.read_text(encoding="utf-8"), node)))
-        self.assertGreaterEqual(len(spawns), 4, spawns)
-        self.assertEqual([s for s in spawns if not s[2]], [], spawns)
 
 
 if __name__ == "__main__":

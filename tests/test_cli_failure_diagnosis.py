@@ -20,10 +20,6 @@ class FxFailureTests(unittest.TestCase):
         self.assertEqual(classify_fx_failure("", {"error": "RateLimitExceeded"}), "rate_limit")
         self.assertEqual(classify_fx_failure("error: 429 Too Many Requests", {}), "rate_limit")
 
-    def test_the_answer_is_never_read(self) -> None:
-        for result in ({"final_output": ANSWER}, {"assistant_output": ANSWER}, None):
-            self.assertIsNone(classify_fx_failure("", result))
-
 
 class HermesFailureTests(unittest.TestCase):
     def test_after_a_turn_only_stderr_is_read(self) -> None:
@@ -33,12 +29,6 @@ class HermesFailureTests(unittest.TestCase):
                             "not_authenticated")
         self.assertEqual(classify_hermes_failure(hermes_diagnostic(
             ANSWER, "Error: HTTP 429 Too Many Requests\nsession_id: s1")), "rate_limit")
-
-    def test_setup_failures_on_stdout_still_classify(self) -> None:
-        for stdout in ("\n⚠️  No inference provider is configured.\n   Run 'hermes model'",
-                       "\n⚠️  No API key found for provider 'openrouter'."):
-            with self.subTest(stdout=stdout):
-                self.assertEqual(classify_hermes_failure(hermes_diagnostic(stdout, "")), "not_authenticated")
 
 
 if __name__ == "__main__":

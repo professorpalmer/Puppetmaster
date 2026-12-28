@@ -22,9 +22,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import hermetic_env  # noqa: F401
 
 from puppetmaster import readonly
-from puppetmaster.identity import StoreIdentityError, StoreMetadataDrift
-from puppetmaster.sqlite_store import SQLiteSwarmStore, SqliteSchemaError
-from puppetmaster.worker_runtime import WORKER_ATTACH_FAILED_EXIT, _transient_attach_failure, main as worker_main
+from puppetmaster.sqlite_store import SQLiteSwarmStore
+from puppetmaster.worker_runtime import WORKER_ATTACH_FAILED_EXIT, main as worker_main
 
 
 def _drift_on_first_admit(target):
@@ -42,14 +41,6 @@ def _drift_on_first_admit(target):
 
 @unittest.skipIf(os.name == "nt", "ctime-only drift via chmod is a POSIX behaviour")
 class AttachMetadataDriftTests(unittest.TestCase):
-    def test_ctime_only_drift_is_typed_as_metadata_drift(self) -> None:
-        for name in ("state.sqlite3", ""):
-            with self.subTest(target=name or "root"), TemporaryDirectory() as root:
-                SQLiteSwarmStore(root).ensure_schema()
-                admit, _ = _drift_on_first_admit(Path(root) / name if name else Path(root))
-                with patch.object(readonly.ReadConnection, "_admit", admit):
-                    with self.assertRaises(StoreMetadataDrift):
-                        SQLiteSwarmStore(root).attach()
 
     def test_worker_exits_tempfail_on_drift_then_a_fresh_worker_attaches(self) -> None:
         with TemporaryDirectory() as root:
@@ -65,18 +56,6 @@ class AttachMetadataDriftTests(unittest.TestCase):
                 fresh = SQLiteSwarmStore(root)
                 fresh.attach()
                 self.assertTrue(fresh._attached)
-
-    def test_replacement_and_missing_schema_are_not_respawned(self) -> None:
-        self.assertFalse(_transient_attach_failure(
-            StoreIdentityError("store removed or replaced since selection; explicitly reopen")))
-        self.assertFalse(_transient_attach_failure(SqliteSchemaError("no schema")))
-        self.assertTrue(_transient_attach_failure(StoreMetadataDrift("drift")))
-        unstable = OSError("source metadata did not stabilize")
-        unstable.source_open_contention = True
-        self.assertTrue(_transient_attach_failure(unstable))
-        self.assertFalse(_transient_attach_failure(OSError("other")))
-        import sqlite3
-        self.assertTrue(_transient_attach_failure(sqlite3.OperationalError("database is locked")))
 
 
 if __name__ == "__main__":

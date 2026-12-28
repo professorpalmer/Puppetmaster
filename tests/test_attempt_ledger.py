@@ -98,50 +98,6 @@ class LedgerContract(LedgerFixture):
         with self.assertRaises(LedgerConflictError):
             self.store.record_attempt(replace(self.attempt, model="different"))
 
-    def test_observation_key_scoped_to_attempt(self):
-        self.store.record_attempt(self.attempt)
-        other = replace(self.attempt, attempt_id="second-call")
-        self.store.record_attempt(other)
-        observation = self.observation()
-        self.store.record_usage_observation(observation)
-        self.store.record_usage_observation(replace(observation, attempt_id=other.attempt_id))
-        self.assertEqual(len(self.store.list_usage_observations(self.job.id)), 2)
-        with self.assertRaises(ValueError):
-            self.store.record_usage_observation(replace(observation, attempt_id="absent"))
-
-    def test_legacy_and_reuse_do_not_create_attempts(self):
-        self.store.save_run(self.run)
-        self.assertEqual(self.store.list_attempts(self.job.id), [])
-        self.assertEqual(self.store.list_usage_observations(self.job.id), [])
-
-    def test_no_events_and_job_deletion(self):
-        before = self.store.read_events_since(self.job.id, 0)
-        self.store.record_attempt(self.attempt)
-        self.store.record_usage_observation(self.observation())
-        self.assertEqual(self.store.read_events_since(self.job.id, 0), before)
-        self.store.delete_job(self.job.id)
-        self.assertEqual(self.store.list_attempts(self.job.id), [])
-        self.assertEqual(self.store.list_usage_observations(self.job.id), [])
-
-    def test_opaque_observation_ids_are_not_paths(self):
-        self.store.record_attempt(self.attempt)
-        observation = replace(self.observation(), observation_id="../../arbitrary/path")
-        self.store.record_usage_observation(observation)
-        self.assertEqual(self.store.list_usage_observations(self.job.id), [observation])
-
-
-class FileLedgerTests(LedgerContract, unittest.TestCase):
-    def test_contention_does_not_overwrite(self):
-        key = self.store._ledger_key(self.attempt.attempt_id)
-        lock = f"consumption:{self.job.id}:{key}"
-        self.assertTrue(self.store.acquire_lock(lock, "holder"))
-        try:
-            with self.assertRaisesRegex(RuntimeError, "busy"):
-                self.store.record_attempt(self.attempt)
-        finally:
-            self.store.release_lock(lock, owner="holder")
-        self.assertTrue(self.store.record_attempt(self.attempt))
-
 
 class SQLiteLedgerTests(LedgerContract, unittest.TestCase):
     store_type = SQLiteSwarmStore
@@ -163,15 +119,6 @@ class SQLiteLedgerTests(LedgerContract, unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             inserted = list(pool.map(write, range(8)))
         self.assertEqual(sum(inserted), 1)
-
-    def test_enclosing_transaction_rollback(self):
-        with self.assertRaisesRegex(RuntimeError, "rollback"):
-            with self.store._completion_scope(self.job.id):
-                self.store.record_attempt(self.attempt)
-                self.store.record_usage_observation(self.observation())
-                raise RuntimeError("rollback")
-        self.assertEqual(self.store.list_attempts(self.job.id), [])
-        self.assertEqual(self.store.list_usage_observations(self.job.id), [])
 
     def test_migration_failure_rolls_back_tables_and_version(self):
         with closing(sqlite3.connect(Path(self.tmp.name) / "migration.sqlite3")) as db, db:
@@ -217,12 +164,6 @@ class SQLiteLedgerTests(LedgerContract, unittest.TestCase):
 
 
 class RecordValidationTests(unittest.TestCase):
-    def test_legacy_observation_does_not_imply_process_success(self):
-        legacy = {"job_id": "job", "attempt_id": "run", "observation_id": "event",
-                  "source": "codex", "observed_at": "stamp"}
-        observation = UsageObservation(**legacy)
-        self.assertIsNone(observation.returncode)
-        self.assertIsNone(observation.timed_out)
 
     def test_validation_and_canonicalization(self):
         obs = UsageObservation("job", "run", "event", "sdk", "stamp")

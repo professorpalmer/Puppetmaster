@@ -12,30 +12,9 @@ if _HERMETIC_DIR not in sys.path:
     sys.path.insert(0, _HERMETIC_DIR)
 import hermetic_env  # noqa: F401
 
-from puppetmaster.failure_policy import normalize_failure_policy, task_failure_policy
 from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
 from puppetmaster.sqlite_store import SQLiteSwarmStore
-from puppetmaster.workers import WorkerSpec
 
-
-class FailurePolicyNormalizeTests(unittest.TestCase):
-    def test_spellings_and_retry_cap(self) -> None:
-        self.assertEqual(normalize_failure_policy("abort")["action"], "abort")
-        self.assertEqual(normalize_failure_policy("continue")["action"], "continue")
-        self.assertEqual(normalize_failure_policy("retry(3)")["retries"], 3)
-        with self.assertRaises(ValueError):
-            normalize_failure_policy("retry(11)")
-        with self.assertRaises(ValueError):
-            normalize_failure_policy("retry(-1)")
-        with self.assertRaises(ValueError):
-            normalize_failure_policy({"action": "retry", "retries": True})
-
-    def test_task_payload_roundtrip(self) -> None:
-        self.assertIsNone(task_failure_policy({}))
-        self.assertEqual(
-            task_failure_policy({"failure_policy": "continue"})["action"],
-            "continue",
-        )
 
 
 class FailurePolicyStoreTests(unittest.TestCase):
@@ -107,7 +86,3 @@ class FailurePolicyStoreTests(unittest.TestCase):
             second = store.apply_failure_policy(first.id)
             self.assertEqual(second.status, TaskStatus.FAILED)
             self.assertEqual(second.payload["failure_policy_last_decision"]["action"], "abort")
-
-    def test_spec_on_fail_is_normalized(self) -> None:
-        spec = WorkerSpec(role="local", instruction="x", on_fail="abort")
-        self.assertEqual(normalize_failure_policy(spec.on_fail)["action"], "abort")

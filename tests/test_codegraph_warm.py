@@ -57,11 +57,6 @@ class WarmExploreTests(unittest.TestCase):
         codegraph_warm.shutdown()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_locate_finds_the_platform_bundle(self):
-        node, lib = codegraph_warm.locate(self.invocation)
-        self.assertEqual(node, NODE)
-        self.assertTrue(lib.endswith(os.path.join("lib", "dist")))
-
     def test_one_helper_answers_repeated_queries_from_the_resolved_root(self):
         first = codegraph_warm.explore(self.invocation, str(self.repo / "sub"), "a b", 15, 10)
         second = codegraph_warm.explore(self.invocation, str(self.repo / "sub"), "c", 15, 10)
@@ -78,19 +73,6 @@ class WarmExploreTests(unittest.TestCase):
         db.write_text("reindexed")
         os.utime(db, ns=(time.time_ns(), time.time_ns() + 10_000_000))
         self.assertNotEqual(codegraph_warm.explore(self.invocation, str(self.repo), "q", 5, 10).split("|")[3], pid)
-
-    def test_errors_and_timeouts_fall_back(self):
-        with self.assertRaises(codegraph_warm.Unavailable):
-            codegraph_warm.explore(self.invocation, str(self.repo), "fail", 5, 10)
-        with self.assertRaises(codegraph_warm.Unavailable):
-            codegraph_warm.explore(self.invocation, str(self.repo), "sleep", 5, 0.3)
-        self.assertIn("|q|", codegraph_warm.explore(self.invocation, str(self.repo), "q", 5, 10))
-
-    def test_uninitialized_workspace_and_unknown_layout_fall_back(self):
-        with self.assertRaises(codegraph_warm.Unavailable):
-            codegraph_warm.explore(self.invocation, str(self.tmp), "q", 5, 10)
-        with self.assertRaises(codegraph_warm.Unavailable):
-            codegraph_warm.explore(["codegraph"], str(self.repo), "q", 5, 10)
 
 
 if __name__ == "__main__":

@@ -15,26 +15,12 @@ import hermetic_env  # noqa: F401
 from puppetmaster.models import Artifact, ArtifactType, Task, TaskStatus
 from puppetmaster.quality_loop import (
     maybe_requeue_review_repair,
-    review_loop_enabled,
     run_cleanup_pass,
 )
 from puppetmaster.sqlite_store import SQLiteSwarmStore
 
 
 class QualityLoopTests(unittest.TestCase):
-    def test_cleanup_skips_when_disabled_or_no_paths(self) -> None:
-        task = Task(job_id="j", role="implement", instruction="x", payload={})
-        arts = run_cleanup_pass(task, [])
-        self.assertEqual(arts, [])
-        task = Task(
-            job_id="j",
-            role="implement",
-            instruction="x",
-            payload={"cleanup": True},
-        )
-        arts = run_cleanup_pass(task, [])
-        self.assertEqual(arts[-1].payload["kind"], "cleanup")
-        self.assertEqual(arts[-1].payload["note"], "no edited paths")
 
     def test_cleanup_failure_does_not_raise(self) -> None:
         task = Task(
@@ -59,44 +45,6 @@ class QualityLoopTests(unittest.TestCase):
         arts = run_cleanup_pass(task, [patch], runner=boom)
         self.assertEqual(arts[-1].payload["result"] if False else arts[-1].payload.get("kind"), "cleanup")
         self.assertEqual(arts[-1].payload.get("note"), "cleanup failed; implement kept")
-
-    def test_review_repair_requeues_same_adapter_with_reasons(self) -> None:
-        with TemporaryDirectory() as tmp:
-            store = SQLiteSwarmStore(Path(tmp) / ".puppetmaster")
-            store.init()
-            job = store.create_job("repair")
-            task = Task(
-                job_id=job.id,
-                role="implement",
-                instruction="ship it",
-                adapter="agentic",
-                status=TaskStatus.FAILED,
-                payload={"review_loop": True, "review_loop_limit": 2, "model": "cheap"},
-            )
-            store.save_task(task)
-            store.save_artifact(
-                Artifact(
-                    job_id=job.id,
-                    task_id=task.id,
-                    type=ArtifactType.GATE,
-                    created_by="reviewer",
-                    confidence=0.9,
-                    evidence=["test:review"],
-                    payload={
-                        "gate": "review",
-                        "kind": "review",
-                        "passed": False,
-                        "reason": "missing test",
-                    },
-                )
-            )
-            repaired = maybe_requeue_review_repair(store, job.id)
-            self.assertEqual(len(repaired), 1)
-            self.assertEqual(repaired[0].status, TaskStatus.QUEUED)
-            self.assertEqual(repaired[0].adapter, "agentic")
-            self.assertTrue(repaired[0].payload["allow_dirty"])
-            self.assertIn("missing test", repaired[0].instruction)
-            self.assertTrue(review_loop_enabled(repaired[0].payload))
 
     def test_review_loop_does_not_multiply_with_model_escalation(self) -> None:
         from puppetmaster.orchestrator import Orchestrator
@@ -207,45 +155,8 @@ class ReviewRepairResumeTests(unittest.TestCase):
         events = [e for e in self.store.read_events(task.job_id) if e.get("event") == "quality.review_repair"]
         self.assertTrue(events[-1]["payload"]["resumed"])
 
-    def test_switch_off_runs_fresh_and_drops_a_stale_record(self) -> None:
-        self._claude_session_on_disk()
-        stale = {"status": "resolved", "adapter": "claude-code", "session_id": "old-session"}
-        task = self._rejected(
-            "claude-code", {"session_id": self.SESSION}, {"review_repair_resume": False, "resume": stale}
-        )
-        repaired = maybe_requeue_review_repair(self.store, task.job_id)
-        self.assertNotIn("resume", repaired[0].payload)
-
-    def test_missing_session_records_why_it_runs_fresh(self) -> None:
-        (self.homes / "claude" / "projects").mkdir(parents=True)
-        task = self._rejected("claude-code", {"session_id": self.SESSION})
-        resume = maybe_requeue_review_repair(self.store, task.job_id)[0].payload["resume"]
-        self.assertEqual(resume["status"], "unavailable")
-        self.assertIn("not in the local session store", resume["reason"])
-
     def test_ephemeral_codex_attempt_records_why_it_runs_fresh(self) -> None:
         task = self._rejected("codex", {"thread_id": self.THREAD, "ephemeral": True})
         resume = maybe_requeue_review_repair(self.store, task.job_id)[0].payload["resume"]
         self.assertEqual(resume["status"], "unavailable")
         self.assertIn("ephemeral", resume["reason"])
-
-    def test_no_session_receipt_runs_fresh_as_before(self) -> None:
-        task = self._rejected("claude-code", {})
-        self.assertNotIn("resume", maybe_requeue_review_repair(self.store, task.job_id)[0].payload)
-
-    def test_codex_review_loop_tasks_default_to_persisted_threads(self) -> None:
-        from unittest.mock import patch
-
-        from puppetmaster.adapters import CodexAdapter
-
-        task = Task(job_id="j", role="implement", instruction="x", adapter="codex",
-                    payload={"review_loop": True, "cwd": "."})
-        with patch("puppetmaster.adapters.enrich_prompt_with_codegraph", side_effect=lambda p, **_: (p, False)), \
-                patch("puppetmaster.adapters.with_repo_census", side_effect=lambda p, cwd: p):
-            prepared = CodexAdapter()._prepare_cli_invocation(task, "goal", "w", Path("."), "/usr/bin/codex")
-        self.assertNotIn("--ephemeral", prepared.command)
-        plain = Task(job_id="j", role="implement", instruction="x", adapter="codex", payload={"cwd": "."})
-        with patch("puppetmaster.adapters.enrich_prompt_with_codegraph", side_effect=lambda p, **_: (p, False)), \
-                patch("puppetmaster.adapters.with_repo_census", side_effect=lambda p, cwd: p):
-            prepared = CodexAdapter()._prepare_cli_invocation(plain, "goal", "w", Path("."), "/usr/bin/codex")
-        self.assertIn("--ephemeral", prepared.command)

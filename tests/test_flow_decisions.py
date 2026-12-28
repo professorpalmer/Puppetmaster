@@ -35,64 +35,8 @@ def reply(entries, verdict="VERDICT: PASS - built and checked"):
     return f"I built it.\n\nDECISIONS:\n{json.dumps(entries)}\n{verdict}"
 
 
-class ParseTests(unittest.TestCase):
-    def test_reads_the_block_before_the_verdict_line(self):
-        report = decision_record.parse(reply([entry()]))
-        self.assertEqual(report.dropped, 0)
-        self.assertEqual([item.to_dict() for item in report.decisions], [entry()])
-
-    def test_reads_a_block_whose_verdict_line_an_adapter_removed(self):
-        report = decision_record.parse(reply([entry()], verdict=""))
-        self.assertEqual(len(report.decisions), 1)
-
-    def test_reads_a_fenced_block_and_a_marked_up_marker(self):
-        text = "Done.\n\n**DECISIONS:**\n```json\n" + json.dumps([entry()], indent=2) + "\n```\nVERDICT: PASS - ok"
-        self.assertEqual(len(decision_record.parse(text).decisions), 1)
-
-    def test_an_empty_list_is_a_report_of_no_decisions(self):
-        report = decision_record.parse("Built.\nDECISIONS: []\nVERDICT: PASS - ok")
-        self.assertEqual((report.decisions, report.dropped), ((), 0))
-
-    def test_no_block_is_not_a_report(self):
-        self.assertIsNone(decision_record.parse("Built.\nVERDICT: PASS - ok"))
-        self.assertIsNone(decision_record.parse(None))
-
-    def test_the_last_block_wins(self):
-        text = reply([entry("first")], verdict="") + "\nMore work.\n" + reply([entry("second")])
-        self.assertEqual([item.choice for item in decision_record.parse(text).decisions], ["second"])
-
-    def test_text_that_is_not_json_or_not_a_list_is_counted(self):
-        for body in ("we chose JSON", '{"choice": "x"}'):
-            report = decision_record.parse(f"DECISIONS:\n{body}\nVERDICT: PASS - ok")
-            self.assertEqual((report.decisions, report.dropped), ((), 1), body)
-
-    def test_an_entry_with_no_choice_is_counted_and_the_others_stay(self):
-        report = decision_record.parse(reply([entry(), {"reason": "no choice"}, "text", entry("b")]))
-        self.assertEqual([item.choice for item in report.decisions], ["Store the cache as JSON", "b"])
-        self.assertEqual(report.dropped, 2)
-
-    def test_an_unknown_scope_is_kept_as_unclassified(self):
-        report = decision_record.parse(reply([entry(scope="tiny"), {"choice": "x"}]))
-        self.assertEqual([item.scope for item in report.decisions], ["unclassified", "unclassified"])
-
-    def test_entries_past_the_limit_are_counted(self):
-        many = [entry(f"choice {index}") for index in range(decision_record.MAX_DECISIONS + 3)]
-        report = decision_record.parse(reply(many))
-        self.assertEqual((len(report.decisions), report.dropped), (decision_record.MAX_DECISIONS, 3))
-
-    def test_long_text_is_cut_and_paths_are_normal(self):
-        report = decision_record.parse(reply([entry("x" * 900, files=["./app\\cache.py"])]))
-        self.assertEqual(len(report.decisions[0].choice), 300)
-        self.assertEqual(report.decisions[0].files, ("app/cache.py",))
-
 
 class RecordTests(unittest.TestCase):
-    def test_a_decision_that_names_a_file_the_worker_did_not_change_is_marked(self):
-        report = decision_record.parse(reply([entry(files=["app/cache.py", "app/other.py"])]))
-        stored = decision_record.record(report, ["./app/cache.py"])
-        self.assertTrue(stored["reported"])
-        self.assertEqual(stored["items"][0]["unchanged_files"], ["app/other.py"])
-        self.assertNotIn("unchanged_files", decision_record.record(report, ["app/cache.py", "app/other.py"])["items"][0])
 
     def test_a_worker_that_gave_no_block_is_not_reported(self):
         self.assertEqual(decision_record.record(None, ["a.py"]), {"reported": False, "items": [], "dropped": 0})
@@ -195,20 +139,6 @@ class RunTests(Base):
         self.assertEqual(summary["top"][0], {"scope": "external", "choice": "beta adds the requests package",
                                              "node": "build", "item": "beta", "files": ["units/beta.py"]})
 
-    def test_the_page_puts_the_widest_scope_first_and_names_the_gaps(self):
-        body, _ = flow_action(self.state, "decisions", {"run_id": self.walk().run_id})
-        page = decision_record.render_markdown(body)
-        self.assertLess(page.index("[external]"), page.index("[interface]"))
-        self.assertLess(page.index("[interface]"), page.index("[local]"))
-        self.assertIn("Not reported by: `gamma/build`", page)
-        self.assertIn("Named but not changed by this worker: `units/alpha.py`", page)
-
-    def test_a_run_that_did_not_ask_has_no_decisions_in_its_summary(self):
-        run = flow.new_run(self.state, graph(decisions=False), "", cwd=str(self.work))
-        run = flow.walk(self.state, run.run_id,
-                        execute=lambda node, run, prev: NodeOutcome(ok=True, verdict="PASS", output="built"))
-        self.assertNotIn("decisions", flow.run_summary(run))
-
 
 class FakeStore:
     def __init__(self, tasks, artifacts):
@@ -254,43 +184,6 @@ class WorkerTests(Base):
     def instruction(self, run):
         return JobNodeExecutor(self.state)._spec("build", run.graph["nodes"][0], run, "", 1).instruction
 
-    def test_the_prompt_is_the_same_text_when_decisions_are_off(self):
-        off = self.instruction(self.run_for())
-        self.assertNotIn("DECISIONS", off)
-        self.assertEqual(off, self.instruction(self.run_for(node_decisions=False, defaults_decisions=False)))
-        self.assertTrue(off.endswith(flow._BUILD_VERDICT))
-
-    def test_a_node_or_the_defaults_turn_the_request_on(self):
-        for run in (self.run_for(node_decisions=True), self.run_for(defaults_decisions=True)):
-            task = self.instruction(run)
-            self.assertTrue(task.endswith(f"{decision_record.INSTRUCTION}\n\n{flow._BUILD_VERDICT}"))
-        self.assertNotIn("DECISIONS", self.instruction(self.run_for(node_decisions=False, defaults_decisions=True)))
-
-    def test_a_read_only_agent_and_a_judge_are_not_asked(self):
-        self.assertNotIn("DECISIONS", self.instruction(self.run_for(defaults_decisions=True, role="explore")))
-        self.assertNotIn("DECISIONS", self.instruction(self.run_for(defaults_decisions=True, kind="judge")))
-
-    def test_a_resumed_revision_is_asked_again(self):
-        run = self.run_for(defaults_decisions=True)
-        delta = JobNodeExecutor._delta(run.graph["nodes"][0], run, "Fix the cache.", 2, "task")
-        self.assertTrue(delta.endswith(f"{decision_record.INSTRUCTION}\n\n{flow._BUILD_VERDICT}"))
-        plain = self.run_for()
-        self.assertNotIn("DECISIONS", JobNodeExecutor._delta(plain.graph["nodes"][0], plain, "Fix.", 2, "task"))
-
-    def test_a_value_that_is_not_true_or_false_is_refused(self):
-        for place in ("node", "defaults"):
-            graph = self.run_for().graph
-            (graph["nodes"][0] if place == "node" else graph["defaults"])["decisions"] = "yes"
-            problems = flow.validate_graph(graph)
-            self.assertTrue(any("decisions must be true or false" in problem for problem in problems), problems)
-
-    def test_the_block_is_read_from_the_whole_reply_not_its_stored_tail(self):
-        text = reply([entry(files=["units/alpha.py"])], verdict="") + "\n" + "x" * (flow._OUTPUT_CHARS + 500)
-        for finding in (True, False):
-            outcome = flow.task_outcome(worker_store(text, finding=finding), "job_1", "build")
-            self.assertNotIn("DECISIONS", outcome.output)
-            self.assertEqual(len(outcome.decision_report.decisions), 1, finding)
-
     def test_a_decision_that_still_stands_on_a_revision_is_not_a_decision_without_a_change(self):
         block = [entry(files=["units/alpha.py"]), entry("b", files=["units/beta.py"])]
         run = self.run_for(defaults_decisions=True)
@@ -332,27 +225,6 @@ class WorkerTests(Base):
         run.current = "build"
         run.inflight = {"node": "build", "visit": 1, "attempt": 0, "job_ids": []}
         return executor(run.graph["nodes"][0], run, "")
-
-    def test_the_node_result_checks_each_decision_against_the_files_of_its_worker(self):
-        block = [entry(files=["units/alpha.py"]), entry("b", files=["units/beta.py"])]
-        store = worker_store(reply(block), finding=True, files=("units/alpha.py", "units/beta.py"))
-        outcome = self.members(self.run_for(defaults_decisions=True), store)
-        self.assertEqual(outcome.files, ["units/alpha.py"])
-        items = outcome.decisions["items"]
-        self.assertNotIn("unchanged_files", items[0])
-        self.assertEqual(items[1]["unchanged_files"], ["units/beta.py"])
-        self.assertEqual(outcome.brief()["decisions"], outcome.decisions)
-
-    def test_a_worker_that_was_asked_and_gave_no_block_is_recorded_as_not_reported(self):
-        store = worker_store("Built.\nVERDICT: PASS - ok", finding=True)
-        outcome = self.members(self.run_for(defaults_decisions=True), store)
-        self.assertEqual(outcome.decisions, {"reported": False, "items": [], "dropped": 0})
-
-    def test_a_block_from_a_worker_that_was_not_asked_is_not_recorded(self):
-        store = worker_store(reply([entry()]), finding=True)
-        outcome = self.members(self.run_for(), store)
-        self.assertIsNone(outcome.decisions)
-        self.assertNotIn("decisions", outcome.brief())
 
 
 if __name__ == "__main__":

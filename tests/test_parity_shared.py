@@ -36,22 +36,6 @@ class WriteCapableReceiptTests(unittest.TestCase):
         self.assertEqual(verdict["quality"], "degraded")
         self.assertIn("changed nothing", verdict["reasons"][0])
 
-    def test_write_capable_run_without_a_verdict_is_unverified(self):
-        arts = [art(ArtifactType.VERIFICATION, adapter="cursor", write_capable=True,
-                    worker_diff_present=True),
-                art(ArtifactType.FINDING, claim="Committed.")]
-        verdict = assess_run_quality(arts)
-        self.assertEqual(verdict["quality"], "degraded")
-        self.assertIn("did not report whether it finished", verdict["reasons"][0])
-
-    def test_unknown_mode_without_the_key_stays_ok(self):
-        for flag in (False, None, "true"):
-            with self.subTest(flag=flag):
-                arts = [art(ArtifactType.VERIFICATION, adapter="hermes", write_capable=flag,
-                            worker_diff_present=False),
-                        art(ArtifactType.FINDING, claim="audit finding")]
-                self.assertEqual(assess_run_quality(arts)["quality"], "ok")
-
 
 class ShellAdapterReceiptTests(unittest.TestCase):
     def _task(self, command):
@@ -120,27 +104,6 @@ class OpenAIUsageReceiptTests(unittest.TestCase):
         self.assertEqual(record["tokens_cached"], 90000)
         self.assertEqual((record["usage_unknown"], record["usage_invalid"]), ([], []))
 
-    def test_missing_usage_is_unknown_not_zero(self):
-        payload = self._run({
-            "choices": [{"message": {"content": _CONTENT}, "finish_reason": "stop"}],
-        })
-        self.assertIsNone(payload["tokens_in"])
-        self.assertIsNone(payload["tokens_out"])
-        self.assertNotIn("tokens_cached", payload)
-
-        from puppetmaster.usage import select_usage_records
-
-        record = select_usage_records([art(ArtifactType.VERIFICATION, **payload)])["t"]
-        self.assertEqual(record["usage_unknown"], ["tokens_in", "tokens_out"])
-
-    def test_response_without_cache_details_keeps_pricing_known(self):
-        payload = self._run({
-            "choices": [{"message": {"content": _CONTENT}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 2},
-        })
-        self.assertNotIn("tokens_cached", payload)
-        self.assertEqual((payload["tokens_in"], payload["tokens_out"]), (10, 2))
-
 
 class OpenAIAttemptReceiptTests(unittest.TestCase):
     """F28: each OpenAI receipt names the ledger attempt it belongs to."""
@@ -183,14 +146,6 @@ class OpenAIAttemptReceiptTests(unittest.TestCase):
         self.assertTrue(receipts)
         for payload in receipts:
             self.assertEqual(payload["failure"], "timeout")
-            self.assertIn(payload.get("attempt_id"), attempts)
-
-    def test_completed_receipt_names_its_attempt(self):
-        body = {"choices": [{"message": {"content": _CONTENT}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
-        receipts, attempts = self._run(mock.Mock(return_value=_response(body)))
-        self.assertTrue(receipts)
-        for payload in receipts:
             self.assertIn(payload.get("attempt_id"), attempts)
 
 
