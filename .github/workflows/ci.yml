@@ -1,14 +1,13 @@
 name: CI
 
-# Push to main or a version tag reuses a successful CI run for the same git
-# tree (dest-into-main PR). Re-running the suite on the merge/tag SHA is a
-# second flake lottery on identical bytes, and this repo has no installer
-# adopt path to recover a red tag. Pull requests always run. A
-# conflict-resolution tree with no match fails closed and runs the matrix.
+# Each commit is tested one time, when it is pushed. A pull request shows the
+# checks of its head commit, so it starts no second run. A push of a commit that
+# is already in main skips the suite when its git tree has a green run. A tag
+# starts nothing: it names a commit of main.
 
 on:
   push:
-  pull_request:
+    branches: ["**"]
 
 jobs:
   reuse-green-tree:
