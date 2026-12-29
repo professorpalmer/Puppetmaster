@@ -1,3 +1,15 @@
+## v1.61.0 — 2026-12-29
+
+**Research workers look in different places, so a large swarm does not bring back the same common answers.**
+
+- When two or more read-only workers of a job search the web (`allow_web`), each one starts at another kind of place: a general search, papers, small independent sites, forums, another field or language, code, old archives, or the reference list of a survey. The task of the worker comes first. `payload.web_start` sets the place of one worker, or `false` turns it off. In a small live test with six workers and one question, the workers then cited mailing lists, GitHub issues, a chess programming forum and a genealogy magazine. Without it, they cited mostly scientific papers, some of them the same ones. It was one question, so this is no proof that the final answers are better.
+- `web_search` has a new option `source` for agentic workers: `papers` (Crossref), `forum` (Hacker News), `code` (GitHub repositories) and `archive` (Internet Archive). They need no key.
+- PDF files work with a plain install: `pypdf` is now a dependency. It is the first one, and it is pure Python. `web_fetch` can also read on in a long page or PDF (`start`), and it says when a PDF has only pictures or is damaged.
+- The short digest of a finished job keeps room for findings that only one worker made. Before, eight findings that several workers shared could push out a rare one. `reported_by` counts workers now, not findings.
+- A read-only agentic worker can no longer change the repository with `git remote add`, `git branch NAME`, `git tag NAME` and similar commands. Its git commands now run without a shell.
+- The guard against destructive commands no longer refuses `rm -f` on one named file, or a command that only contains a word such as `shutdown`. It now also stops `rm -r -f /path` and `rm --recursive`.
+- Two almost equal findings about the same file are one finding in the summary. A web page keeps a sentence on one line, and an address with a line break in it stays correct.
+
 ## v1.60.3 — 2026-12-29
 
 **A worker that one model refuses now reaches the other models that you allow.**

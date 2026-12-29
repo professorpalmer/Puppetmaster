@@ -325,6 +325,25 @@ class StitcherDigestTests(unittest.TestCase):
         )
         return Stitcher(store).digest(job.id)["exceptions"]
 
+    def test_a_finding_of_one_worker_keeps_its_place(self) -> None:
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = SQLiteSwarmStore(Path(tmp.name) / ".puppetmaster")
+        store.init()
+        job = store.create_job(GOAL)
+        words = ("alpha", "bravo", "cedar", "delta", "ember", "fjord", "grape", "heron", "igloo", "joker")
+        claims = [(f"{word} {word}x {word}y {word}z", ("a", "b")) for word in words[:9]]
+        claims += [("rare source of 1911", ("a",)), ("same worker twice", ("b", "b"))]
+        store.save_artifacts([
+            Artifact(job_id=job.id, task_id=task, type=ArtifactType.FINDING, created_by=task, confidence=0.6,
+                     evidence=["adapter:agentic"], payload={"claim": claim}, claim_support_status=CLAIM_SUPPORT_INDEPENDENT)
+            for claim, workers in claims for task in workers
+        ])
+        digest = Stitcher(store).digest(job.id)
+        self.assertEqual([row["reported_by"] for row in digest["findings"]], [2] * 6 + [1] * 2)
+        self.assertIn("only one worker", digest["note"])
+        self.assertEqual(digest["truncated"], {"findings": 3})
+
     def test_failed_review_gate_after_passing_receipt_is_an_exception(self) -> None:
         exceptions = self._gate_digest(
             TaskStatus.FAILED,

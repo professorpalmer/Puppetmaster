@@ -13,6 +13,7 @@ from puppetmaster.model_registry import ModelSpec
 from puppetmaster.orchestrator import Orchestrator
 from puppetmaster.router import NoEligibleModelError, route_task, signals_from_worker_spec
 from puppetmaster.store_factory import create_store
+from puppetmaster.web_starts import PLACES, with_web_starts
 from puppetmaster.workers import WorkerSpec
 
 
@@ -56,6 +57,33 @@ class WebForEachAdapterTests(unittest.TestCase):
         self.assertEqual(route_task(signals, both).model.id, "b")
         with self.assertRaisesRegex(NoEligibleModelError, "can search the web"):
             route_task(signals, both[:1])
+
+    def test_each_research_worker_starts_at_another_place(self):
+        web = {"allow_web": True, "read_only": True}
+        specs = [WorkerSpec(f"r{n}", f"Part {n}", adapter="agentic", payload={**web, "prompt": "P"}) for n in range(3)]
+        started = with_web_starts([
+            *specs,
+            WorkerSpec("own", "Q", adapter="agentic", payload={**web, "web_start": "the patent office"}),
+            WorkerSpec("off", "Q", adapter="agentic", payload={**web, "web_start": False}),
+            WorkerSpec("edit", "Q", adapter="agentic", payload={"allow_web": True, "mode": "implement"}),
+            WorkerSpec("sum", "Q", adapter="agentic", depends_on_roles=["r0"], payload=web),
+            WorkerSpec("local", "Q", adapter="agentic"),
+        ])
+        self.assertEqual([spec.payload.get("web_start") for spec in started],
+                         ["general", "papers", "independent", "the patent office", False, None, None, None])
+        for spec, place in zip(started, list(PLACES.values())[:3] + ["the patent office"]):
+            self.assertIn(place, spec.instruction)
+        self.assertTrue(started[1].instruction.startswith("Part 1\n\n"))
+        self.assertTrue(started[1].payload["prompt"].startswith("P\n\nWhere to start on the web: papers"))
+        self.assertEqual([spec.instruction for spec in started[4:]], ["Q"] * 4)
+        self.assertEqual(with_web_starts(started), started)
+        self.assertEqual(with_web_starts(specs[:1]), specs[:1])
+
+        with tempfile.TemporaryDirectory() as root:
+            store = create_store("sqlite", Path(root))
+            store.init()
+            tasks = Orchestrator(store)._create_tasks(store.create_job("g"), specs)
+        self.assertEqual([task.payload["web_start"] for task in tasks], ["general", "papers", "independent"])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 from tests.readonly_fixtures import ProtocolTransport
 import io
 import json
+import os
 import queue
 import sqlite3
 import sys
@@ -26,6 +27,7 @@ class ReadonlyWriteRaceTests(unittest.TestCase):
             path = Path(tmp) / 'state.sqlite3'
             with closing(sqlite3.connect(path)) as c, c:
                 c.execute('CREATE TABLE sample(value)')
+            os.utime(path, (1_000_000_000, 1_000_000_000))  # Two writes in one clock tick look like one.
             original = worker.source_stamp
             written = []
             responses = []

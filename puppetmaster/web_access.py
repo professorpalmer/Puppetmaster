@@ -7,6 +7,7 @@ Two functions, both with the standard library only and with no key:
   search site refuses a burst. When it asks for a check that only a person can
   do, a wait does not help and nothing here goes around it: for some time all
   searches then use the search of Wikipedia, which is open to programs.
+  With a name from :data:`SOURCES` it asks an open index of another kind.
 - :func:`web_fetch` reads one page and gives its text. It connects only to
   public addresses. The address that passed the check is the address that it
   connects to, and each redirect is checked again.
@@ -48,6 +49,16 @@ WIKIPEDIA_SEARCH_URL = (
     "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json"
     "&srprop=snippet&srlimit=8&srsearch={query}"
 )
+# Open indexes that a general search does not show well. Each one answers programs with no key.
+SOURCES = {
+    "papers": ("https://api.crossref.org/works?rows=8&select=title,URL,abstract,published"
+               "&query.bibliographic={query}"),
+    "forum": "https://hn.algolia.com/api/v1/search?hitsPerPage=8&attributesToHighlight=&query={query}",
+    "code": "https://api.github.com/search/repositories?per_page=8&q={query}",
+    "archive": ("https://archive.org/advancedsearch.php?output=json&rows=8&fl%5B%5D=identifier&fl%5B%5D=title"
+                "&fl%5B%5D=description&fl%5B%5D=date&q=mediatype%3Atexts%20AND%20({query})"),
+}
+_SNIPPET_CHARS = 400
 # Seconds between the starts of two searches on the default site.
 SEARCH_INTERVAL_SECONDS = 1.0
 # How long one search waits for its turn, or for a server that has no room.
@@ -329,12 +340,15 @@ def _decode(data: bytes, headers) -> str:
 
 # -- page text -----------------------------------------------------------------
 
+# The block elements of the HTML standard ("Rendering"), and <br>.
 _LINE_TAGS = frozenset({
+    "center", "dialog", "dir", "hgroup", "html", "listing", "menu", "plaintext", "xmp",
     "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "li", "dt", "dd", "caption", "option", "section", "article",
     "address", "aside", "blockquote", "body", "br", "details", "dl", "fieldset", "figcaption", "figure", "footer", "form",
     "header", "hr", "legend", "main", "nav", "ol", "optgroup", "pre", "search", "select", "summary", "table", "tbody",
     "tfoot", "thead", "ul",
 })
+_KEPT_LINES = frozenset({"pre", "listing", "xmp"})
 _HIDDEN_TAGS = frozenset({"script", "style", "head", "title", "noscript", "iframe", "template"})
 _HEAD_TAGS = frozenset({"title", "base", "link", "meta", "script", "style", "noscript", "template"})
 
@@ -344,6 +358,7 @@ class _PageText(html.parser.HTMLParser):
         super().__init__()
         self.parts: list[str] = []
         self.hidden: list[str] = []
+        self.pre = 0
 
     def _end_open_head(self, tag: Optional[str]) -> None:
         """A page can leave out </head>; then a tag of the body, or text, ends the head."""
@@ -357,6 +372,7 @@ class _PageText(html.parser.HTMLParser):
         elif self.hidden:
             return
         elif tag in _LINE_TAGS:
+            self.pre += tag in _KEPT_LINES
             self.parts.append("\n")
         elif tag in ("td", "th"):
             self.parts.append(" ")
@@ -365,7 +381,8 @@ class _PageText(html.parser.HTMLParser):
         if data.strip():
             self._end_open_head(None)
         if not self.hidden:
-            self.parts.append(data)
+            # The source of a page can break a line in a sentence. Only <pre> means it.
+            self.parts.append(data if self.pre else re.sub(r"\s+", " ", data))
 
     def handle_endtag(self, tag):
         if tag in self.hidden:
@@ -375,6 +392,7 @@ class _PageText(html.parser.HTMLParser):
             return
         self._end_open_head(tag)
         if tag in _LINE_TAGS and not self.hidden:
+            self.pre = max(0, self.pre - (tag in _KEPT_LINES))
             self.parts.append("\n")
 
 
@@ -387,22 +405,25 @@ def page_text(markup: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def _pdf_text(data: bytes) -> str:
+def _pdf_text(data: bytes, enough: int = FETCH_CHAR_LIMIT) -> str:
     try:
         import pypdf
     except ImportError:
-        return "error: this address is a PDF, and this machine has no pypdf to read it. Look for an HTML version."
+        return "error: this address is a PDF, and this machine has no pypdf to read it (pip install pypdf). Look for an HTML version."
     pages: list[str] = []
     size = 0
     try:
         for page in pypdf.PdfReader(io.BytesIO(data)).pages:
             pages.append(page.extract_text() or "")
             size += len(pages[-1])
-            if size > FETCH_CHAR_LIMIT:
+            if size > enough:
                 break
     except Exception as exc:  # noqa: BLE001 - a damaged file can raise nearly each type
         if not "".join(pages).strip():
             return f"error: this PDF cannot be read: {str(exc) or type(exc).__name__}"
+        pages.append("... (the rest of this PDF is damaged and cannot be read)")
+    if not "".join(pages).strip():
+        return "error: this PDF has no text. Its pages are probably pictures."
     return "\n".join(pages)
 
 
@@ -421,7 +442,7 @@ def _raw_candidates(url: str) -> list[str]:
     return [f"{raw}/HEAD/README.md", url]
 
 
-def _fetch_one(url: str) -> str:
+def _fetch_one(url: str, start: int = 0) -> str:
     with _open(url) as response:
         kind = response.headers.get_content_type()
         data, more = _read(response, FETCH_MAX_BYTES)
@@ -429,7 +450,9 @@ def _fetch_one(url: str) -> str:
     if kind == "application/pdf" or data[:5] == b"%PDF-":
         if more:
             return f"error: the PDF is larger than {FETCH_MAX_BYTES // 1024 // 1024} MiB"
-        text = _pdf_text(data)
+        text = _pdf_text(data, start + FETCH_CHAR_LIMIT)
+        if text.startswith("error: "):
+            return text
     elif kind.split("/")[0] in ("image", "audio", "video", "font") or (
             b"\x00" in data[:2048] and not _charset(data, headers).startswith(_WIDE_CHARSETS)):
         return f"error: this address is not text ({kind})"
@@ -437,10 +460,12 @@ def _fetch_one(url: str) -> str:
         text = _decode(data, headers)
         if "html" in kind or "xml" in kind:
             text = page_text(text)
-    if len(text) > FETCH_CHAR_LIMIT:
-        return (f"{text[:FETCH_CHAR_LIMIT]}\n\n... (cut at {FETCH_CHAR_LIMIT} characters; "
-                "fetch a more specific address to read more)")
-    return text
+    if start and start >= len(text):
+        return f"error: the text ends at character {len(text)}"
+    end = start + FETCH_CHAR_LIMIT
+    if len(text) > end:
+        return f"{text[start:end]}\n\n... (cut at character {end}; fetch this address with start={end} to read on)"
+    return text[start:]
 
 
 def _plain_error(exc: BaseException) -> str:
@@ -453,12 +478,16 @@ def _plain_error(exc: BaseException) -> str:
     return re.sub(r"(:/+)[^/?#\s]*@", r"\1", text)
 
 
-def web_fetch(url: str) -> str:
-    """The text of the page at *url*, or a line that starts with ``error:``."""
+def web_fetch(url: str, start: object = 0) -> str:
+    """The text of the page at *url* from character *start*, or a line that starts with ``error:``."""
+    try:
+        first = max(0, int(start or 0))
+    except (TypeError, ValueError, OverflowError):
+        return "error: start must be a whole number"
     failure = "the page has no text"
     for candidate in _raw_candidates(str(url or "").strip()):
         try:
-            text = _fetch_one(candidate)
+            text = _fetch_one(candidate, first)
         except (OSError, ValueError, http.client.HTTPException) as exc:
             failure = _plain_error(exc)
             continue
@@ -531,8 +560,73 @@ def _parse_results(text: str) -> list[dict]:
         parser.feed(text)
         parser.close()
         rows = [row for row in parser.results if not row["ad"]]
-    clean = [{key: " ".join(str(row.get(key) or "").split()) for key in ("title", "url", "snippet")} for row in rows]
+    return _clean_rows(rows)
+
+
+def _clean_rows(rows: list[dict]) -> list[dict]:
+    clean = [{
+        **{key: " ".join(str(row.get(key) or "").split()) for key in ("title", "snippet")},
+        # A browser also drops a line end in an address.
+        "url": re.sub(r"[\t\r\n]", "", str(row.get("url") or "")).strip(),
+    } for row in rows]
     return [row for row in clean if row["url"].lower().startswith(("http://", "https://"))][:SEARCH_RESULTS]
+
+
+def _first(value) -> str:
+    """A field that an index gives as a text or as a list of texts."""
+    value = value[0] if isinstance(value, list) and value else value
+    return value if isinstance(value, str) else ""
+
+
+# The tags that stand inside a sentence, from the content of <p> in JATS 1.4. Each other one starts a line.
+_JATS_INLINE = frozenset("""
+    abbrev alternatives award-desc award-id award-name bold chem-struct citation-alternatives element-citation email ext-link
+    fixed-case fn funding-source index-term index-term-range-end inline-formula inline-graphic inline-media
+    inline-supplementary-material italic milestone-end milestone-start mixed-citation monospace named-content nlm-citation
+    open-access overline overline-end overline-start private-char rb related-article related-object roman rp rt ruby sans-serif sc
+    strike styled-content sub sup support-source target tex-math underline underline-end underline-start uri x xref
+""".split())
+_JATS = re.compile(r"<(/?)jats:([\w-]+)")
+
+
+def _jats_tag(tag: "re.Match[str]") -> str:
+    """The HTML tag for a tag of a scientific abstract."""
+    return f"<{tag[1]}{'span' if tag[2] in _JATS_INLINE else 'p'}"
+
+
+def _source_rows(source: str, text: str) -> list[dict]:
+    """The rows of a JSON answer of one of :data:`SOURCES`."""
+    answer = _dict(json.loads(text))
+    rows = []
+    if source == "papers":
+        for item in _dicts(_dict(answer.get("message")).get("items")):
+            dates = _dict(item.get("published")).get("date-parts")
+            year = str(dates[0][0] or "") if isinstance(dates, list) and dates and dates[0] else ""
+            rows.append((_first(item.get("title")), item.get("URL"), year, item.get("abstract")))
+    elif source == "forum":
+        for item in _dicts(answer.get("hits")):
+            thread = f"https://news.ycombinator.com/item?id={item.get('objectID')}"
+            page = item.get("url")
+            rows.append((item.get("title") or item.get("story_title"), page or thread,
+                         f"Thread: {thread}" if page else "", item.get("comment_text") or item.get("story_text")))
+    elif source == "code":
+        for item in _dicts(answer.get("items")):
+            rows.append((item.get("full_name"), item.get("html_url"), "", item.get("description")))
+    else:
+        for item in _dicts(_dict(answer.get("response")).get("docs")):
+            name = urllib.parse.quote(str(item.get("identifier") or ""))
+            rows.append((_first(item.get("title")), name and f"https://archive.org/details/{name}",
+                         str(item.get("date") or "")[:4], _first(item.get("description"))))
+    clean = []
+    for title, url, fact, about in rows:
+        title, about = str(title or ""), str(about or "")
+        if source == "papers":  # XML of its own kind, also in the title.
+            title, about = (_JATS.sub(_jats_tag, text) for text in (title, about))
+            title = page_text(title)
+        if source != "code":  # A description on GitHub is plain text, and so is each other title.
+            about = page_text(about)
+        clean.append({"title": title, "url": url, "snippet": f"{fact} {about[:_SNIPPET_CHARS]}"})
+    return _clean_rows(clean)
 
 
 _BREAK = re.compile(r"</?(?:(?i:br)|p)(?:\s[^<>]*)?/?>")
@@ -554,6 +648,10 @@ def _plain(value) -> str:
 
 def _dict(value) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _dicts(value) -> list[dict]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
 def _article_url(title: str) -> str:
@@ -701,15 +799,22 @@ def _ask_until_served(url: str, *, own: bool = False) -> str:
 _cache: "dict[str, tuple[float, str]]" = {}
 
 
-def _search(query: str) -> str:
+def _search(query: str, source: str = "") -> str:
     own = os.environ.get(SEARCH_URL_ENV, "").strip()
-    url = _with_query(own or DEFAULT_SEARCH_URL, query)
+    if source == "archive":
+        # Its query language gives a meaning to marks and to words such as NOT.
+        query = " ".join(re.sub(r"[^\w\s]", " ", query).split()).lower()
+        if not query:
+            return "No results. Try other words."
+    url = _with_query(SOURCES.get(source) or own or DEFAULT_SEARCH_URL, query)
     with _queue_lock:
         kept = _cache.get(url)
     if kept is not None and time.monotonic() - kept[0] < _SEARCH_CACHE_SECONDS:
         return kept[1]
     note, text = "", None
-    if own:
+    if source:
+        text = _ask_until_served(url)
+    elif own:
         text = _ask_until_served(url, own=True)
     elif _site_turn():
         status, text = _ask(url)
@@ -720,7 +825,7 @@ def _search(query: str) -> str:
         note = ("The general search site does not answer this machine now. "
                 "These results are from Wikipedia only.\n\n")
         text = _ask_until_served(_with_query(WIKIPEDIA_SEARCH_URL, query))
-    rows = _parse_results(text)
+    rows = _source_rows(source, text) if source else _parse_results(text)
     if not rows:
         return note + "No results. Try other words."
     answer = note + "\n\n".join(
@@ -734,13 +839,21 @@ def _search(query: str) -> str:
     return answer
 
 
-def web_search(query: str) -> str:
-    """Titles, addresses and snippets for *query*, or a line that starts with ``error:``."""
+def web_search(query: str, source: str = "") -> str:
+    """Titles, addresses and snippets for *query*, or a line that starts with ``error:``.
+
+    *source* is a name from :data:`SOURCES`; nothing or ``general`` is the general web.
+    """
+    source = source.strip().lower()
+    if source == "general":
+        source = ""
+    if source and source not in SOURCES:
+        return f"error: no source {source!r}; use general, {', '.join(SOURCES)}"
     query = " ".join(str(query or "").split())
     if not query:
         return "error: the query is empty"
     try:
-        return _search(query)
+        return _search(query, source)
     except SearchRefused as exc:
         return f"error: {exc}. Read a page that you know with web_fetch, or search again later."
     except (OSError, ValueError, http.client.HTTPException) as exc:

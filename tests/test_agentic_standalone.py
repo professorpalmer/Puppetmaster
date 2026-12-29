@@ -528,6 +528,38 @@ class AgenticToolTests(unittest.TestCase):
         self.assertIn("exit=0", out)
         self.assertIn("x = 1", out)
 
+    def test_which_commands_are_destructive(self) -> None:
+        from puppetmaster.adapters.agentic import _destructive_command_match
+
+        for command, refused in (
+            ("rm -rf /", True), ("rm -r -f /x/y", True), ("rm --recursive ~/x", True), ("rm build -rf '/'", True),
+            ("rm -rf .", True), ("rm -rf ../ && ls", True), ("rm -rf *", True), ("rm -f *", True), ("rm -f /x/*", True),
+            ("rm -f ~/.zshrc", True), ('rm -rf "$HOME"', True), ("rm -f /tmp/x.log", False), ("rm -rf build", False),
+            ("rm -rf build && ls /", False), ("rm -rf ./build .cache", False), ("rm -f *.pyc", False),
+            ("sudo ls", True), ("cd x && sudo ls", True), ("bash -c 'sudo ls'", True), ("A=1 /sbin/reboot", True),
+            ("ls | xargs -0 sudo rm", True), ("pytest -k shutdown", False), ("grep -rn reboot src", False),
+            ("cat docs/sudo.md", False),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_destructive_command_match(command) is not None, refused)
+
+    def test_read_only_git_commands(self) -> None:
+        from puppetmaster.adapters.agentic import _readonly_git_argv
+
+        for command, reads in (
+            ("git log --format='%h %s' -3", True), ("git -C sub diff HEAD~1", True), ("git log --output=x", False),
+            ("git diff --outpu x", False), ("git branch -avv", True), ("git branch new", False),
+            ("git branch --list 'a*'", True), ("git branch -D x", False), ("git branch --merged main", True),
+            ("git tag", True), ("git tag v1", False), ("git tag -n3", True), ("git tag -d v1", False),
+            ("git remote -v", True), ("git remote get-url origin", True), ("git remote add o u", False),
+            ("git remote -v update", False), ("git reflog HEAD", True), ("git diff --output-indicator-new=+", True), ("git reflog main@{1}", True),
+            ("git reflog expire --all", False), ("git symbolic-ref --short HEAD", True),
+            ("git symbolic-ref HEAD refs/heads/x", False), ("git config --get user.name", True),
+            ("git config user.name x", False), ("git -C", False), ("git", False), ("git show 'x", False),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_readonly_git_argv(command) is not None, reads)
+
     def test_analyze_run_terminal_refuses_mutating_git(self) -> None:
         out = self.adapter._execute_tool(
             "run_terminal",
