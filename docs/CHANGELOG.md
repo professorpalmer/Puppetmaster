@@ -1,3 +1,11 @@
+## v1.60.1 — 2026-12-28
+
+**An agentic worker can read all the files of its task before its first edit.**
+
+- An `agentic` worker that edits files gets 20 turns before its first edit. Before, it stopped after about 8 with "produced no diff", because the token limit counted the whole conversation again in each turn. A task that names ten files to read could not finish.
+- The token limit for this phase (400,000) counts only text that the provider did not have in its cache.
+- A worker gets three warnings before it is stopped. Before, it got one. `edit_progress_max_turns` and `edit_progress_max_tokens` in the payload still set your own limits.
+
 ## v1.60.0 — 2026-12-28
 
 **One failed worker no longer fails the swarm, and a stopped job reads `cancelled`.**

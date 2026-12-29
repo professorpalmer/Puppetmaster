@@ -148,13 +148,18 @@ from .cursor import (
 # starving the actual work, so implement runs a generous turn budget.
 DEFAULT_ANALYZE_MAX_TURNS = 16
 DEFAULT_IMPLEMENT_MAX_TURNS = 64
-DEFAULT_EDIT_PROGRESS_MAX_TURNS = 8
-DEFAULT_EDIT_PROGRESS_MAX_TOKENS = 100_000
+# How long an implement run may read before its first edit. A task that names
+# ten files to read needs a turn for most of them. The token limit counts only
+# text that the provider did not have in its cache: each turn sends the whole
+# conversation again, so the plain sum passes any limit after a few turns.
+DEFAULT_EDIT_PROGRESS_MAX_TURNS = 20
+DEFAULT_EDIT_PROGRESS_MAX_TOKENS = 400_000
+_EDIT_PROGRESS_RECOVERY_TURNS = 3
 _EDIT_PROGRESS_NUDGE = (
     "Edit-progress limit reached before any successful mutation. EDIT NOW: "
     "use write_file, edit_file, delete_file, or apply_hashline to make the "
-    "smallest justified implementation change. You have one recovery turn; "
-    "further exploration without a successful mutation will terminate this run."
+    "smallest justified implementation change. Turns left before this run "
+    "ends without a successful mutation: %d."
 )
 _RECENT_TOOL_NAMES_LIMIT = 12
 DEFAULT_ANALYZE_TIMEOUT_SECONDS = 300
@@ -1380,7 +1385,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
             "edit_progress_max_turns", DEFAULT_EDIT_PROGRESS_MAX_TURNS)))
         edit_progress_max_tokens = max(1, int(task.payload.get(
             "edit_progress_max_tokens", DEFAULT_EDIT_PROGRESS_MAX_TOKENS)))
-        progress_governor_fired = False
+        progress_nudges = 0
         total_tool_calls = 0
         mutating_tool_attempts = 0
         mutating_tool_successes = 0
@@ -1423,10 +1428,11 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 pass
             if implement and not mutated and (
                 turns > edit_progress_max_turns
-                or usage_total["total_tokens"] >= edit_progress_max_tokens
+                or usage_total["total_tokens"] - usage_total["cached_tokens"] >= edit_progress_max_tokens
             ):
-                progress_governor_fired = True
-                messages.append({"role": "user", "content": _EDIT_PROGRESS_NUDGE})
+                messages.append({"role": "user", "content": _EDIT_PROGRESS_NUDGE % (
+                    _EDIT_PROGRESS_RECOVERY_TURNS - progress_nudges)})
+                progress_nudges += 1
                 # The recovery turn must be free to edit, not forced to submit.
                 force_submit_next = False
                 budget_force_pending = False
@@ -1503,7 +1509,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 break
 
             if not turn.tool_calls:
-                if progress_governor_fired and not mutated:
+                if progress_nudges >= _EDIT_PROGRESS_RECOVERY_TURNS and not mutated:
                     stop_reason = "edit_progress_exhausted"
                     break
                 text_present = bool((turn.text or "").strip())
@@ -1693,7 +1699,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                                 tool_name=tname, tool_call_id=call["id"],
                             ),
                         })
-            if progress_governor_fired and not mutated:
+            if progress_nudges >= _EDIT_PROGRESS_RECOVERY_TURNS and not mutated:
                 stop_reason = "edit_progress_exhausted"
                 break
             if submitted_this_turn:
@@ -1805,7 +1811,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
             "mutating_tool_attempts": mutating_tool_attempts,
             "mutating_tool_successes": mutating_tool_successes,
             "last_tool_names": last_tool_names,
-            "progress_governor_fired": progress_governor_fired,
+            "progress_governor_fired": progress_nudges > 0,
             "context_compressions": context_compressions,
             "tokens_cached": usage_total["cached_tokens"],
             "submit_forced_budget": submit_forced_budget,
