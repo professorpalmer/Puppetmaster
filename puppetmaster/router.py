@@ -1007,6 +1007,8 @@ def _route_task_once(
             _cap(spec),
             receipt_quality_tuple(auth),
             1 if spec.is_plan_billed else 0,
+            # Models that are equal in all else: the cheaper one, not the first of the file.
+            -_routing_cost(spec),
         )
 
     # Tie-break helper: when ``prefer_plan_billed`` is on, a subscription-covered
@@ -1690,11 +1692,16 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
     * ``strict_capability`` — fail closed when no eligible model clears need
     """
     from puppetmaster.adapters import wants_web
+    from puppetmaster.output_style import without_directive
     from puppetmaster.platform_lock import canonicalize_adapter
 
     payload = getattr(spec, "payload", {}) or {}
-    instruction = instruction_override or getattr(spec, "instruction", "") or ""
-    payload_size_chars = _nested_payload_string_chars(payload)
+    # The style block says how to write. It does not make the task harder.
+    task_payload = {key: value for key, value in payload.items() if key != "output_style_text"}
+    if isinstance(payload.get("prompt"), str):
+        task_payload["prompt"] = without_directive(payload["prompt"], payload)
+    instruction = without_directive(instruction_override or getattr(spec, "instruction", "") or "", payload)
+    payload_size_chars = _nested_payload_string_chars(task_payload)
 
     # A per-task override wins; otherwise inherit the user's platform lock.
     # A bare ``allowed_adapters: "openai"`` must mean the single adapter, not

@@ -201,3 +201,10 @@ def resolve_output(
     if tier is not None:
         return (tier, directive_for(tier))
     return None
+
+
+def without_directive(text: str, payload: dict) -> str:
+    """``text`` less the style block that the orchestrator put before it."""
+    directive = directive_for(payload.get("output_style")) or normalize_custom_text(payload.get("output_style_text"))
+    head = f"{directive}\n\n" if directive else ""
+    return text[len(head):] if head and text.startswith(head) else text

@@ -79,6 +79,16 @@ def load_bound_registry(payload: dict) -> tuple[Path, list[ModelSpec], str]:
     return path, registry, actual
 
 
+def load_current_registry(payload: dict) -> tuple[Path, list[ModelSpec], str]:
+    """The registry of the task as it is now, with its digest: the authority for a new route.
+
+    The file can change while a job runs (a model switched on or off, new prices).
+    """
+    path = registry_path_from_payload(payload, allow_default=False)
+    registry = model_registry.load_registry(path)
+    return path, registry, registry_digest(registry)
+
+
 def resolve_and_bind_explicit_pin(
     payload: dict,
     *,
