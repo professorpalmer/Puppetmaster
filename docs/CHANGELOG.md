@@ -1,3 +1,16 @@
+## v1.60.3 — 2026-12-29
+
+**A worker that one model refuses now reaches the other models that you allow.**
+
+- When you have a Claude Code or Codex sign-in and your worker may use only provider models, a refused worker stopped after one model. The search looked at Claude Code and Codex first, found that they were not allowed, and ended. Now it goes on to your allowed models.
+- A used-up plan (a 429 that names a usage limit, such as `GoUsageLimitError`) moves the worker to another provider at once. Before, it waited for up to two minutes, or tried the other models of the same empty plan.
+- A refusal costs no work, so a worker can try up to 8 more models after one. The limit of 2 stays for a model that failed during the work.
+- A model list that changes while a job runs no longer ends a worker that must move to another model.
+- The output style (`PUPPETMASTER_OUTPUT_STYLE`) no longer makes a task look harder, so it no longer changes the model. When no model reaches the need of a task and two are equal, the cheaper one is used, not the first in the file.
+- The error of a failed worker names each model that it tried.
+- `allow_api_billing: "false"` (text, not a boolean) is also obeyed when a worker moves to a stronger model. An empty `PUPPETMASTER_OUTPUT_STYLE_TEXT` no longer hides `PUPPETMASTER_OUTPUT_STYLE_FILE`. The text of injected skills is counted once.
+- A required review that could not run no longer sends the task to a stronger, more expensive model.
+
 ## v1.60.2 — 2026-12-28
 
 **A model that your plan does not include no longer stops the worker.**

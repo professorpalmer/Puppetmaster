@@ -317,6 +317,11 @@ _UPSTREAM_BLOCK_PATTERNS = (
 )
 
 
+# A 429 that names the usage limit of a plan (hours to a month), such as the
+# ``GoUsageLimitError`` of OpenCode Go. A wait does not help; another provider does.
+_PLAN_USED_UP = re.compile(r"usage[ _-]?limit", re.IGNORECASE)
+
+
 def is_upstream_provider_block(message: Optional[str] = None) -> bool:
     """True when the body describes an upstream-vendor block, not a bad key."""
     msg = (message or "").lower()
@@ -341,7 +346,7 @@ def classify_provider_failure(
             pass
 
     if http_status == 429:
-        return RATE_LIMIT
+        return BILLING_OR_QUOTA if _PLAN_USED_UP.search(body or "") else RATE_LIMIT
     # Relay 401 "blocked by upstream" is not a rejected local key — classify
     # as a retryable server/upstream failure so health state does not
     # disconnect a valid subscription credential.

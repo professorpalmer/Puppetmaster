@@ -362,11 +362,13 @@ class LocalWorker:
             from puppetmaster.cursor_discovery import fetch_cursor_catalog
 
             catalog_fetcher = fetch_cursor_catalog
+        from puppetmaster.router import api_billing_allowed
+
         try:
             result = preflight_check(
                 task.adapter,
                 model,
-                allow_api_billing=bool(payload.get("allow_api_billing", True)),
+                allow_api_billing=api_billing_allowed(payload),
                 live=bool(payload.get("live_preflight")),
                 catalog_fetcher=catalog_fetcher,
                 identities=(

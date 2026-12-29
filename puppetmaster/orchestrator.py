@@ -46,7 +46,11 @@ from puppetmaster.workers import (
 # how many whole-job fallback sweeps it will run. Bounded so a systematically
 # broken environment (every adapter unfunded) can't loop forever.
 _MAX_FALLBACK_ATTEMPTS = 2
-_MAX_FALLBACK_ROUNDS = 3
+# A refusal at the first call (model not in the plan, plan used up, key rejected)
+# costs no work, so a task can try more models after one.
+_MAX_REFUSAL_ATTEMPTS = 8
+_REFUSALS = frozenset({"model_unavailable", "billing_or_quota", "not_authenticated"})
+_MAX_FALLBACK_ROUNDS = _MAX_REFUSAL_ATTEMPTS + 1
 # Respawns for a worker that died attaching to the store (it claimed nothing).
 _ATTACH_RESPAWN_LIMIT = 2
 # A wait that ends this much too late means that this process was paused.
@@ -159,7 +163,7 @@ def _resolved_output_style(spec: WorkerSpec) -> Optional[tuple[str, str]]:
     )
 
     env_text = os.environ.get(OUTPUT_STYLE_TEXT_ENV)
-    if env_text is None:
+    if not (env_text or "").strip():
         env_text = read_style_file(os.environ.get(OUTPUT_STYLE_FILE_ENV))
     return resolve_output(
         payload_style=spec.payload.get("output_style"),
@@ -1038,9 +1042,10 @@ class Orchestrator:
         """Re-queue each FAILED task with a recoverable failure onto a funded
         adapter. Returns the count re-queued (0 when nothing is re-routable)."""
         from puppetmaster.platform_billing import detect_adapter_billing_cached
-        from puppetmaster.routing_authority import load_bound_registry
+        from puppetmaster.routing_authority import load_current_registry
         from puppetmaster.router import (
             NoEligibleModelError,
+            api_billing_allowed,
             route_task,
         )
 
@@ -1048,13 +1053,17 @@ class Orchestrator:
             task
             for task in self.store.list_tasks(job.id)
             if task.status == TaskStatus.FAILED
-            and int((task.payload or {}).get("fallback_attempts", 0)) < _MAX_FALLBACK_ATTEMPTS
         ]
         if not failed:
             return 0
 
         failure_by_task = self._recoverable_failure_by_task(job)
-        failed = [t for t in failed if t.id in failure_by_task]
+
+        def _tries_left(task: Task) -> bool:
+            limit = _MAX_REFUSAL_ATTEMPTS if failure_by_task[task.id] in _REFUSALS else _MAX_FALLBACK_ATTEMPTS
+            return int((task.payload or {}).get("fallback_attempts", 0)) < limit
+
+        failed = [t for t in failed if t.id in failure_by_task and _tries_left(t)]
         if not failed:
             return 0
 
@@ -1076,7 +1085,7 @@ class Orchestrator:
         for task in failed:
             failed_adapter = task.adapter
             reason = failure_by_task[task.id]
-            allow_api = bool((task.payload or {}).get("allow_api_billing", True))
+            allow_api = api_billing_allowed(task.payload or {})
             payload = task.payload or {}
             # Never silently re-route an explicit hand pin. Router-placed work
             # (auto_route + router_model_id) may still fall back to another model.
@@ -1086,7 +1095,7 @@ class Orchestrator:
             # within; its own outcome stands.
             if not payload.get("registry_path") and not payload.get("router_model_id"):
                 continue
-            registry_path, bound_registry, registry_epoch = load_bound_registry(
+            registry_path, bound_registry, registry_epoch = load_current_registry(
                 payload
             )
             registry = [spec for spec in bound_registry if spec.is_routable]
@@ -1103,20 +1112,24 @@ class Orchestrator:
             if reason == RUN_STATUS_ERROR and run_status_same_adapter_reroutes >= 1:
                 allow_same_adapter = False
             # Agentic hosts many providers behind one adapter. A Bedrock (or
-            # other provider) auth denial must be able to recover onto another
-            # auto-routable provider without requiring a different CLI adapter.
-            # route_task's available_providers gate drops the denied provider.
-            if (
-                reason == "not_authenticated"
-                and failed_adapter == "agentic"
-            ):
+            # other provider) auth denial, or a used-up plan, must be able to
+            # recover onto another auto-routable provider without requiring a
+            # different CLI adapter. route_task's available_providers gate drops
+            # the denied provider; `spent_provider` drops the used-up one.
+            spent_provider = None
+            if failed_adapter == "agentic" and reason in ("not_authenticated", "billing_or_quota"):
                 allow_same_adapter = True
+                if reason == "billing_or_quota":
+                    spent_provider = payload.get("provider")
 
             def _eligible(spec, *, same_adapter_ok: bool) -> bool:
                 if spec.id in tried_models:
                     return False
-                if spec.adapter == failed_adapter and not same_adapter_ok:
-                    return False
+                if spec.adapter == failed_adapter:
+                    if not same_adapter_ok:
+                        return False
+                    if spent_provider and (spec.payload_defaults or {}).get("provider") == spent_provider:
+                        return False
                 if not is_adapter_enabled(spec.adapter):
                     return False
                 status = _funded(spec.adapter)
@@ -1132,32 +1145,33 @@ class Orchestrator:
                     return False
                 return True
 
-            # Prefer a different funded platform (billing/auth recovery). Only
-            # when none exist — and the failure is model-shaped — try another
+            # Prefer a different funded platform (billing/auth recovery). When
+            # none exists, or the task may not use it (allowed_adapters,
+            # allowed_model_ids), and the failure is model-shaped, try another
             # model on the same adapter (single-platform / OMP-style chains).
             # Agentic auth recovery also uses the same-adapter path so a denied
             # Bedrock fingerprint can fall through to OpenAI/Anthropic/etc.
-            candidates = [
-                spec for spec in registry
-                if _eligible(spec, same_adapter_ok=False)
-            ]
-            if not candidates and allow_same_adapter:
+            policy = payload.get("router_policy") or "balanced"
+            decision = None
+            for same_adapter_ok in ((False, True) if allow_same_adapter else (False,)):
                 candidates = [
                     spec for spec in registry
-                    if _eligible(spec, same_adapter_ok=True)
+                    if _eligible(spec, same_adapter_ok=same_adapter_ok)
                 ]
-            if not candidates:
-                continue
-            policy = payload.get("router_policy") or "balanced"
-            try:
-                decision = route_task(
-                    _fallback_route_signals(task),
-                    candidates,
-                    policy=policy,
-                    local_receipts=self._host_local_receipts(),
-                    generation_presence=registry,
-                )
-            except NoEligibleModelError:
+                if not candidates:
+                    continue
+                try:
+                    decision = route_task(
+                        _fallback_route_signals(task),
+                        candidates,
+                        policy=policy,
+                        local_receipts=self._host_local_receipts(),
+                        generation_presence=registry,
+                    )
+                    break
+                except NoEligibleModelError:
+                    continue
+            if decision is None:
                 continue
             if decision.model.id in tried_models:
                 continue
@@ -1282,10 +1296,11 @@ class Orchestrator:
         from puppetmaster.platform_billing import detect_adapter_billing
         from puppetmaster.platform_lock import is_adapter_enabled
         from puppetmaster.preflight import adapter_cli_present
-        from puppetmaster.routing_authority import load_bound_registry
+        from puppetmaster.routing_authority import load_current_registry
         from puppetmaster.scorecards import effective_capability_score
         from puppetmaster.router import (
             NoEligibleModelError,
+            api_billing_allowed,
             route_task,
             signals_from_worker_spec,
         )
@@ -1321,7 +1336,7 @@ class Orchestrator:
             # within; its own outcome stands.
             if not payload.get("registry_path") and not payload.get("router_model_id"):
                 continue
-            registry_path, bound_registry, registry_epoch = load_bound_registry(
+            registry_path, bound_registry, registry_epoch = load_current_registry(
                 payload
             )
             registry = [spec for spec in bound_registry if spec.is_routable]
@@ -1334,7 +1349,7 @@ class Orchestrator:
             if confidence is None or confidence >= threshold:
                 continue
 
-            allow_api = bool(payload.get("allow_api_billing", True))
+            allow_api = api_billing_allowed(payload)
             candidates = []
             for spec in registry:
                 if not is_adapter_enabled(spec.adapter):
@@ -1524,7 +1539,11 @@ class Orchestrator:
 
     @staticmethod
     def _failed_review_task_ids(artifacts: list[Artifact]) -> set[str]:
-        """Task ids whose latest ``review`` GATE artifact rejected the diff."""
+        """Task ids whose latest ``review`` GATE artifact rejected the diff.
+
+        A required review that never ran (no diff, no judge) fails its gate too.
+        A stronger model does not help there.
+        """
         latest: dict[str, tuple[str, bool]] = {}
         for artifact in artifacts:
             if artifact.type != ArtifactType.GATE:
@@ -1534,17 +1553,19 @@ class Orchestrator:
                 continue
             previous = latest.get(artifact.task_id)
             if previous is None or artifact.created_at >= previous[0]:
-                latest[artifact.task_id] = (artifact.created_at, bool(payload.get("passed")))
-        return {task_id for task_id, (_, passed) in latest.items() if not passed}
+                ran = payload.get("review_status") not in ("unavailable", "skipped", "independence_failed")
+                latest[artifact.task_id] = (artifact.created_at, ran and not payload.get("passed"))
+        return {task_id for task_id, (_, rejected) in latest.items() if rejected}
 
     def _reroute_failed_review(self, job: Job) -> int:
         """Re-queue each review-rejected task onto the cheapest strictly-stronger
         funded model. Returns the count re-queued (0 when nothing qualifies)."""
         from puppetmaster.preflight import DispatchReadiness
-        from puppetmaster.routing_authority import load_bound_registry
+        from puppetmaster.routing_authority import load_current_registry
         from puppetmaster.scorecards import effective_capability_score
         from puppetmaster.router import (
             NoEligibleModelError,
+            api_billing_allowed,
             route_task,
             signals_from_worker_spec,
         )
@@ -1573,7 +1594,7 @@ class Orchestrator:
             # within; its own outcome stands.
             if not payload.get("registry_path") and not payload.get("router_model_id"):
                 continue
-            registry_path, bound_registry, registry_epoch = load_bound_registry(
+            registry_path, bound_registry, registry_epoch = load_current_registry(
                 payload
             )
             registry = [spec for spec in bound_registry if spec.is_routable]
@@ -1583,7 +1604,7 @@ class Orchestrator:
             if current_spec is None:
                 continue
 
-            allow_api = bool(payload.get("allow_api_billing", True))
+            allow_api = api_billing_allowed(payload)
             candidates = [
                 spec for spec in registry if ready(spec, allow_api_billing=allow_api)
             ]
@@ -1767,9 +1788,15 @@ class Orchestrator:
                     reasons[task_id] = str(reason)[:300]
         except Exception:
             pass
+        def _why(task: Task) -> str:
+            if task.status != TaskStatus.FAILED or task.id not in reasons:
+                return ""
+            tried = (task.payload or {}).get("tried_models") or []
+            models = f"; models tried: {', '.join(tried)}" if len(tried) > 1 else ""
+            return f" ({reasons[task.id]}{models})"
+
         return [
-            f"{task.role} {task.id} {task.status.value}"
-            + (f" ({reasons[task.id]})" if task.status == TaskStatus.FAILED and task.id in reasons else "")
+            f"{task.role} {task.id} {task.status.value}{_why(task)}"
             for task in self.store.list_tasks(job.id)
             if task.status not in SATISFIED_TASK_STATUSES
             and (allowed_task_ids is None or task.id in allowed_task_ids)
@@ -2565,9 +2592,11 @@ class Orchestrator:
         edits ``instruction`` (every adapter funnels through
         ``payload["prompt"] or instruction``). Off by default; gated by env or
         per-spec ``output_style`` / ``output_style_text``. The directive is a
-        fixed block applied to every candidate model equally, so it does not
-        bias routing — ``estimated_tokens_in`` is intentionally left untouched.
+        fixed block applied to every candidate model equally, and the router
+        scores the task without it (``output_style.without_directive``).
         """
+        from puppetmaster.output_style import CUSTOM
+
         result: list[WorkerSpec] = []
         for spec in specs:
             resolved = _resolved_output_style(spec)
@@ -2576,6 +2605,9 @@ class Orchestrator:
                 continue
             label, directive = resolved
             payload = {**spec.payload, "output_style": label}
+            if label == CUSTOM:
+                # The router finds the block by its text and leaves it out of the score.
+                payload["output_style_text"] = directive
             if isinstance(payload.get("prompt"), str) and payload["prompt"]:
                 # Adapters send payload.prompt in place of instruction.
                 payload["prompt"] = f"{directive}\n\n{payload['prompt']}"

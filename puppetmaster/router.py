@@ -1007,6 +1007,8 @@ def _route_task_once(
             _cap(spec),
             receipt_quality_tuple(auth),
             1 if spec.is_plan_billed else 0,
+            # Models that are equal in all else: the cheaper one, not the first of the file.
+            -_routing_cost(spec),
         )
 
     # Tie-break helper: when ``prefer_plan_billed`` is on, a subscription-covered
@@ -1322,7 +1324,7 @@ def _route_task_once(
         # ones (they only get tried after every sufficient option is exhausted).
         escalation_order = sorted(
             after_cost,
-            key=lambda s: (0 if _cap(s) >= need else 1, *_escalation_key(s)),
+            key=lambda s: (0 if _sufficient(s) else 1, *_escalation_key(s)),
         )
         for spec in escalation_order:
             if spec.id != pick.id:
@@ -1644,6 +1646,14 @@ def _coerce_nonnegative_int(value: object, default: int = 0) -> int:
     return max(0, value)
 
 
+def api_billing_allowed(payload: Mapping) -> bool:
+    """``allow_api_billing`` of a task payload. A config can hold the text "false"."""
+    return _coerce_bool(payload.get("allow_api_billing"), True)
+
+
+_NOT_TASK_TEXT = frozenset({"output_style", "output_style_text", "injected_skills"})
+
+
 def _nested_payload_string_chars(
     value: object, _seen: Optional[set[int]] = None
 ) -> int:
@@ -1690,11 +1700,17 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
     * ``strict_capability`` — fail closed when no eligible model clears need
     """
     from puppetmaster.adapters import wants_web
+    from puppetmaster.output_style import without_directive
     from puppetmaster.platform_lock import canonicalize_adapter
 
     payload = getattr(spec, "payload", {}) or {}
-    instruction = instruction_override or getattr(spec, "instruction", "") or ""
-    payload_size_chars = _nested_payload_string_chars(payload)
+    # The style block says how to write. It does not make the task harder. The text of
+    # injected skills is in ``estimated_tokens_in`` already.
+    task_payload = {key: value for key, value in payload.items() if key not in _NOT_TASK_TEXT}
+    if isinstance(payload.get("prompt"), str):
+        task_payload["prompt"] = without_directive(payload["prompt"], payload)
+    instruction = without_directive(instruction_override or getattr(spec, "instruction", "") or "", payload)
+    payload_size_chars = _nested_payload_string_chars(task_payload)
 
     # A per-task override wins; otherwise inherit the user's platform lock.
     # A bare ``allowed_adapters: "openai"`` must mean the single adapter, not
@@ -1739,7 +1755,7 @@ def signals_from_worker_spec(spec, *, instruction_override: Optional[str] = None
         ),
         strict_capability=_coerce_bool(payload.get("strict_capability"), False),
         prefer_plan_billed=_coerce_bool(payload.get("prefer_plan_billed"), True),
-        allow_api_billing=_coerce_bool(payload.get("allow_api_billing"), True),
+        allow_api_billing=api_billing_allowed(payload),
         allowed_adapters=allowed_adapters,
         needs_web=wants_web(payload),
         allowed_model_ids=allowed_model_ids,
