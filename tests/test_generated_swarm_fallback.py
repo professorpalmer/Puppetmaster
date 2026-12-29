@@ -324,3 +324,12 @@ class StyleAndTieTests(TestCase):
         signals = signals_from_worker_spec(spec)
         self.assertFalse(signals.allow_api_billing)
         self.assertLess(signals.payload_size_chars, 100)
+
+    def test_a_review_that_never_ran_is_no_reason_for_a_stronger_model(self) -> None:
+        def gate(status):
+            return Artifact(job_id="j", task_id=status, type=ArtifactType.GATE, created_by="g", confidence=1.0,
+                            evidence=["x"], payload={"gate": "review", "kind": "review", "passed": False,
+                                                     "review_status": status})
+
+        gates = [gate("completed"), gate("unavailable")]
+        self.assertEqual(Orchestrator._failed_review_task_ids(gates), {"completed"})

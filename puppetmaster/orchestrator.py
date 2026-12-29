@@ -1539,7 +1539,11 @@ class Orchestrator:
 
     @staticmethod
     def _failed_review_task_ids(artifacts: list[Artifact]) -> set[str]:
-        """Task ids whose latest ``review`` GATE artifact rejected the diff."""
+        """Task ids whose latest ``review`` GATE artifact rejected the diff.
+
+        A required review that never ran (no diff, no judge) fails its gate too.
+        A stronger model does not help there.
+        """
         latest: dict[str, tuple[str, bool]] = {}
         for artifact in artifacts:
             if artifact.type != ArtifactType.GATE:
@@ -1549,8 +1553,9 @@ class Orchestrator:
                 continue
             previous = latest.get(artifact.task_id)
             if previous is None or artifact.created_at >= previous[0]:
-                latest[artifact.task_id] = (artifact.created_at, bool(payload.get("passed")))
-        return {task_id for task_id, (_, passed) in latest.items() if not passed}
+                ran = payload.get("review_status") not in ("unavailable", "skipped", "independence_failed")
+                latest[artifact.task_id] = (artifact.created_at, ran and not payload.get("passed"))
+        return {task_id for task_id, (_, rejected) in latest.items() if rejected}
 
     def _reroute_failed_review(self, job: Job) -> int:
         """Re-queue each review-rejected task onto the cheapest strictly-stronger
