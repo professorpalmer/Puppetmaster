@@ -644,7 +644,7 @@ class AgenticLoopTests(unittest.TestCase):
         self.assertEqual(risk.payload["failure"], "auth_failed:401")
         self.assertIn("OPENAI_API_KEY", risk.payload["mitigation"])
 
-    def _progress_run(self, names, **payload):
+    def _progress_run(self, names, usage=None, **payload):
         from puppetmaster.adapters import agentic
         from puppetmaster.providers import AssistantTurn
 
@@ -659,7 +659,7 @@ class AgenticLoopTests(unittest.TestCase):
                 args = {"path": "missing.txt", "old_string": "x", "new_string": "y"}
             return AssistantTurn(text="", tool_calls=[
                 {"id": str(len(seen)), "name": name, "arguments": args}
-            ], usage={"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6})
+            ], usage=dict(usage or {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}))
 
         task = Task(job_id="j", role="build", instruction="implement a thing",
                     payload={"cwd": str(cwd), "provider": "anthropic", "model": "m",
@@ -674,8 +674,21 @@ class AgenticLoopTests(unittest.TestCase):
     def test_edit_progress_token_limit(self):
         v, seen, _, _ = self._progress_run(
             ["list_dir"], edit_progress_max_turns=15, edit_progress_max_tokens=6)
-        self.assertEqual(len(seen), 2)
+        # One turn reaches the limit, then three recovery turns.
+        self.assertEqual(len(seen), 4)
         self.assertEqual(v["stop_reason"], "edit_progress_exhausted")
+
+    def test_a_worker_reads_all_named_files_before_its_first_edit(self):
+        """Live 2026-12-28: a task with ten files to read ended after 8 turns, because each
+        turn counted the whole conversation again (126,030 tokens)."""
+        from puppetmaster.adapters import agentic
+
+        usage = {"prompt_tokens": 40_000, "completion_tokens": 100, "total_tokens": 40_100, "cached_tokens": 36_000}
+        v, seen, _, cwd = self._progress_run(
+            ["list_dir"] * 12 + ["write_file", "submit_report"], usage=usage, max_turns=14,
+            edit_progress_max_turns=agentic.DEFAULT_EDIT_PROGRESS_MAX_TURNS)
+        self.assertFalse(v["progress_governor_fired"])
+        self.assertTrue((cwd / "progress.txt").exists())
 
     def test_implement_noop_is_degraded_and_nudged(self) -> None:
         from puppetmaster.adapters import agentic
