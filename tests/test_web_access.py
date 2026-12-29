@@ -154,7 +154,7 @@ class SearchTests(WebTestCase):
             {"title": "A title", "url": "https://example.org/a?b=1", "snippet": "Some text"}])
 
     def test_own_search_server(self):
-        body = b'{"results": [{"title": "One", "url": "https://one.example/", "content": "about one"}, {"url": "ftp://x"}]}'
+        body = b'{"results": [{"title": "One", "url": " https://one.\\nexample/", "content": "about one"}, {"url": "ftp://x"}]}'
         server = self.site(lambda path: (200, {"Content-Type": "application/json"}, body))
         os.environ[web_access.SEARCH_URL_ENV] = f"http://127.0.0.1:{server.server_port}/s?format=json&q={{query}}"
         self.assertEqual(web_access.web_search("a  b&c"), "1. One\n   https://one.example/\n   about one")
@@ -169,8 +169,8 @@ class SearchTests(WebTestCase):
                        "1. Old ants\n   https://doi.org/1\n   1987 They <walk>."),
             "forum": ('{"hits": [{"story_title": "Ants", "comment_text": "It<p>failed", "objectID": "7"}]}',
                       "1. Ants\n   https://news.ycombinator.com/item?id=7\n   It failed"),
-            "code": ('{"items": [{"full_name": "o/r", "html_url": "https://github.com/o/r", "description": null}, 5]}',
-                     "1. o/r\n   https://github.com/o/r"),
+            "code": ('{"items": [{"full_name": "o/r", "html_url": "https://github.com/o/r", "description": "List<String>"}, 5]}',
+                     "1. o/r\n   https://github.com/o/r\n   List<String>"),
             "archive": ('{"response": {"docs": [{"identifier": "a b", "title": "Ants", "date": "1911-01-01",'
                         ' "description": ["Big", "x"]}]}}',
                         "1. Ants\n   https://archive.org/details/a%20b\n   1911 Big"),
@@ -181,6 +181,7 @@ class SearchTests(WebTestCase):
                 self.assertEqual(web_access.web_search('ant: "x" NOT', source), expected)
                 self.assertNotIn("{query}", ask.call_args.args[0])
         self.assertTrue(ask.call_args.args[0].endswith("(ant%20x%20not)"))
+        self.assertEqual(web_access.web_search("(?", "archive"), "No results. Try other words.")
         self.assertIn("no source 'x'", web_access.web_search("ants", "x"))
 
     def test_a_closed_connection_is_tried_again(self):
@@ -263,6 +264,7 @@ class PageFormTests(unittest.TestCase):
         for markup, expected in {
             "<header>Site</header><nav>Home</nav><main>Body</main><blockquote>Q</blockquote>x": "Site\nHome\nBody\nQ\nx",
             "<title>Name</title><p>Body": "Body",
+            "<p>one line\nof <b>text</b>\n</p><pre>a\nb</pre>c\nd": "one line of text\na\nb\nc d",
             "<head><noscript><link></head><body><p>Body": "Body",
         }.items():
             self.assertEqual(web_access.page_text(markup), expected, markup)

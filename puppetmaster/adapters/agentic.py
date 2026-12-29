@@ -45,10 +45,11 @@ import concurrent.futures
 import json
 import os
 import re
+import shlex
 import subprocess
 from contextvars import copy_context
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from puppetmaster.codegraph import (
     codegraph_context,
@@ -305,27 +306,60 @@ _DESTRUCTIVE_COMMAND_PATTERNS = tuple(
 # Analyze-mode terminal is git-read-only. Workers verifying a fix on a checkout
 # that trails origin/* need ``git show`` / ``git log`` against already-fetched
 # tips; opening a general shell in analyze would erase the read-only contract.
-_ANALYZE_READONLY_GIT_RE = re.compile(
-    r"^\s*git(?:\s+-C\s+\S+)*\s+"
-    r"(?:"
-    r"show|log|status|diff|blame|describe|shortlog|reflog|"
-    r"rev-parse|rev-list|cat-file|merge-base|name-rev|for-each-ref|"
-    r"symbolic-ref|ls-files|ls-tree|branch|remote|tag|"
-    r"config\s+--get(?:-regexp)?"
-    r")\b",
-    re.IGNORECASE,
-)
+_READONLY_GIT = frozenset({
+    "show", "log", "status", "diff", "blame", "describe", "shortlog", "rev-parse", "rev-list", "cat-file",
+    "merge-base", "name-rev", "for-each-ref", "ls-files", "ls-tree",
+})
+_GIT_LIST_FILTERS = ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at")
+_GIT_LIST_OPTIONS = ("--list", "--sort", "--format", "--column", "--no-column", "--color", "--no-color",
+                     "--ignore-case", "--all", "--remotes", "--verbose", "--show-current", "--abbrev",
+                     "--no-abbrev", "--omit-empty", *_GIT_LIST_FILTERS)
 
 
-def _is_analyze_readonly_git_command(command: str) -> bool:
-    """True when ``command`` is a single read-only git invocation (no pipes)."""
-    text = (command or "").strip()
-    if not text:
+def _git_only_reads(verb: str, args: list[str]) -> bool:
+    """True when ``git verb args`` cannot change the repository or write a file."""
+    if any(arg.startswith("--ou") for arg in args):  # --output=FILE, which git also takes when it is cut short.
         return False
+    if verb in _READONLY_GIT:
+        return True
+    first = args[0] if args else ""
+    if verb == "config":
+        return first in ("--get", "--get-all", "--get-regexp", "--get-urlmatch")
+    if verb == "remote":
+        return first in ("", "-v", "--verbose", "show", "get-url") and (first[:1] != "-" or len(args) == 1)
+    if verb == "reflog":
+        return first in ("", "show", "exists", "list") or first.startswith("-") or "/" in first or "@" in first
+    if verb == "symbolic-ref":
+        names = [arg for arg in args if arg not in ("-q", "--quiet", "--short", "--recurse", "--no-recurse")]
+        return len(names) == 1 and not names[0].startswith("-")
+    if verb in ("branch", "tag"):
+        # A bare name makes a branch or a tag. After an option that lists, it is a pattern.
+        options = [arg.partition("=")[0] for arg in args if arg.startswith("-")]
+        short = "[arvil]+" if verb == "branch" else "n[0-9]*|[il]"
+        if not all(option in _GIT_LIST_OPTIONS or re.fullmatch(f"-(?:{short})", option) for option in options):
+            return False
+        lists = any(option in ("--list", "-l", *_GIT_LIST_FILTERS) for option in options)
+        return lists or len(options) == len(args)
+    return False
+
+
+def _readonly_git_argv(command: str) -> Optional[list[str]]:
+    """The arguments of a single read-only git command, or None for each other command."""
     # Refuse shell metacharacters that would chain writeable side effects.
-    if any(ch in text for ch in ("|", ";", "&", "\n", "`", "$(", ">", "<")):
-        return False
-    return bool(_ANALYZE_READONLY_GIT_RE.match(text))
+    if any(mark in command for mark in ("|", ";", "&", "\n", "`", "$(", ">", "<")):
+        return None
+    try:
+        # A backslash is part of a path on Windows, not an escape.
+        argv = shlex.split(command.replace("\\", "\\\\") if os.name == "nt" else command)
+    except ValueError:
+        return None
+    verb = 1
+    while argv[verb:verb + 1] == ["-C"]:
+        verb += 2
+    if argv[:1] != ["git"] or len(argv) <= verb or not _git_only_reads(argv[verb], argv[verb + 1:]):
+        return None
+    return argv
+
 
 _BINARY_SNIFF_BYTES = 8000
 
@@ -2702,7 +2736,8 @@ class AgenticAdapter(FullEditWorkerAdapter):
         command = str(args.get("command", ""))
         if not command.strip():
             return "error: empty command"
-        if analyze_readonly and not _is_analyze_readonly_git_command(command):
+        argv = _readonly_git_argv(command) if analyze_readonly else None
+        if analyze_readonly and argv is None:
             return (
                 "error: analyze-mode terminal is read-only git only "
                 "(git show / log / status / diff / rev-parse / …). "
@@ -2715,8 +2750,9 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 f"(matched guardrail: {blocked}). Narrow the command to a "
                 "specific, reversible action."
             )
+        # The read-only check read the arguments, so no shell reads them again.
         returncode, stdout, stderr, interrupted = _run_owned_shell(
-            command, cwd, _TERMINAL_TIMEOUT_SECONDS)
+            argv or command, cwd, _TERMINAL_TIMEOUT_SECONDS)
         if interrupted == "timeout":
             return f"error: command timed out ({_TERMINAL_TIMEOUT_SECONDS}s)"
         if interrupted == "cancelled":
@@ -2834,7 +2870,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
 
 
 def _run_owned_shell(
-    command: str, cwd: Path, timeout: float
+    command: Union[str, list[str]], cwd: Path, timeout: float
 ) -> "tuple[Optional[int], str, str, Optional[str]]":
     """Run ``command`` as an owned process tree: ``(returncode, stdout, stderr, interrupted)``.
 
@@ -2852,7 +2888,8 @@ def _run_owned_shell(
         "PYTHONUTF8": "1",
     }
     return run_owned_command(
-        command, cwd=str(cwd), env=env, owner=new_id("process"), timeout=timeout, shell=True,
+        command, cwd=str(cwd), env=env, owner=new_id("process"), timeout=timeout,
+        shell=isinstance(command, str),
     )
 
 

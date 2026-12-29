@@ -624,7 +624,8 @@ class Stitcher:
             return True
         if left_loci & right_loci:
             shared_content = Stitcher._content_tokens(left) & Stitcher._content_tokens(right)
-            return len(shared_content) >= Stitcher._LOCUS_GATED_MIN_SHARED_CONTENT
+            if len(shared_content) >= Stitcher._LOCUS_GATED_MIN_SHARED_CONTENT:
+                return True
         return Stitcher._token_similarity(left, right) >= Stitcher._PURE_TOKEN_SIMILARITY
 
     @staticmethod

@@ -45,9 +45,9 @@ def with_web_starts(specs: list[WorkerSpec]) -> list[WorkerSpec]:
     """Give each web research worker its place to start.
 
     ``payload.web_start`` is a name from :data:`PLACES`, or a place in your own
-    words, or false for none. Without it, the places go round when two or more
+    words, or false for none; each worker can have one. Without it, the places go round when two or more
     workers of the job search the web. An editor, a worker that acts on a site
-    and a worker that reads the results of others get none.
+    and a worker that reads the results of others are left out then.
     """
     from puppetmaster.adapters import is_on, wants_web
 
@@ -58,7 +58,8 @@ def with_web_starts(specs: list[WorkerSpec]) -> list[WorkerSpec]:
         if not wants_web(spec.payload) or not is_on(True if place is None else place):
             continue
         if isinstance(place, str) and place.strip().lower() not in ("1", "true", "yes", "on"):
-            chosen[index] = place.strip()
+            name = place.strip()
+            chosen[index] = name.lower() if name.lower() in PLACES else name
         elif not (spec.depends_on_roles or spec_edits_files(spec) or spec_has_side_effects(spec)):
             waiting.append(index)
     if len(waiting) > 1:

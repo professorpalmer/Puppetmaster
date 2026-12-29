@@ -355,6 +355,7 @@ class _PageText(html.parser.HTMLParser):
         super().__init__()
         self.parts: list[str] = []
         self.hidden: list[str] = []
+        self.pre = 0
 
     def _end_open_head(self, tag: Optional[str]) -> None:
         """A page can leave out </head>; then a tag of the body, or text, ends the head."""
@@ -368,6 +369,7 @@ class _PageText(html.parser.HTMLParser):
         elif self.hidden:
             return
         elif tag in _LINE_TAGS:
+            self.pre += tag == "pre"
             self.parts.append("\n")
         elif tag in ("td", "th"):
             self.parts.append(" ")
@@ -376,7 +378,8 @@ class _PageText(html.parser.HTMLParser):
         if data.strip():
             self._end_open_head(None)
         if not self.hidden:
-            self.parts.append(data)
+            # The source of a page can break a line in a sentence. Only <pre> means it.
+            self.parts.append(data if self.pre else re.sub(r"\s+", " ", data))
 
     def handle_endtag(self, tag):
         if tag in self.hidden:
@@ -386,6 +389,7 @@ class _PageText(html.parser.HTMLParser):
             return
         self._end_open_head(tag)
         if tag in _LINE_TAGS and not self.hidden:
+            self.pre = max(0, self.pre - (tag == "pre"))
             self.parts.append("\n")
 
 
@@ -414,6 +418,9 @@ def _pdf_text(data: bytes, enough: int = FETCH_CHAR_LIMIT) -> str:
     except Exception as exc:  # noqa: BLE001 - a damaged file can raise nearly each type
         if not "".join(pages).strip():
             return f"error: this PDF cannot be read: {str(exc) or type(exc).__name__}"
+        pages.append("... (the rest of this PDF is damaged and cannot be read)")
+    if not "".join(pages).strip():
+        return "error: this PDF has no text. Its pages are probably pictures."
     return "\n".join(pages)
 
 
@@ -554,7 +561,11 @@ def _parse_results(text: str) -> list[dict]:
 
 
 def _clean_rows(rows: list[dict]) -> list[dict]:
-    clean = [{key: " ".join(str(row.get(key) or "").split()) for key in ("title", "url", "snippet")} for row in rows]
+    clean = [{
+        **{key: " ".join(str(row.get(key) or "").split()) for key in ("title", "snippet")},
+        # A browser also drops a line end in an address.
+        "url": re.sub(r"[\t\r\n]", "", str(row.get("url") or "")).strip(),
+    } for row in rows]
     return [row for row in clean if row["url"].lower().startswith(("http://", "https://"))][:SEARCH_RESULTS]
 
 
@@ -585,13 +596,15 @@ def _source_rows(source: str, text: str) -> list[dict]:
     else:
         for item in _dicts(_dict(answer.get("response")).get("docs")):
             name = urllib.parse.quote(str(item.get("identifier") or ""))
-            rows.append((_first(item.get("title")), f"https://archive.org/details/{name}",
+            rows.append((_first(item.get("title")), name and f"https://archive.org/details/{name}",
                          str(item.get("date") or "")[:4], _first(item.get("description"))))
-    return _clean_rows([
-        {"title": _plain(title), "url": url,
-         "snippet": f"{fact} {html.unescape(re.sub(r'<[^<>]*>', ' ', str(about or '')))[:_SNIPPET_CHARS]}"}
-        for title, url, fact, about in rows
-    ])
+    clean = []
+    for title, url, fact, about in rows:
+        about = str(about or "")
+        if source != "code":  # These are HTML or XML. A description on GitHub is plain text.
+            title, about = _plain(title), html.unescape(re.sub(r"<[^<>]*>", " ", about))
+        clean.append({"title": title, "url": url, "snippet": f"{fact} {about[:_SNIPPET_CHARS]}"})
+    return _clean_rows(clean)
 
 
 _BREAK = re.compile(r"</?(?:(?i:br)|p)(?:\s[^<>]*)?/?>")
@@ -768,7 +781,9 @@ def _search(query: str, source: str = "") -> str:
     own = os.environ.get(SEARCH_URL_ENV, "").strip()
     if source == "archive":
         # Its query language gives a meaning to marks and to words such as NOT.
-        query = " ".join(re.sub(r"[^\w\s]", " ", query).split()).lower() or query
+        query = " ".join(re.sub(r"[^\w\s]", " ", query).split()).lower()
+        if not query:
+            return "No results. Try other words."
     url = _with_query(SOURCES.get(source) or own or DEFAULT_SEARCH_URL, query)
     with _queue_lock:
         kept = _cache.get(url)
