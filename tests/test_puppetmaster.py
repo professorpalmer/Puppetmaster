@@ -5270,6 +5270,7 @@ class OpenAIAdapterTests(unittest.TestCase):
             classify_openai_failure("maximum context length", None),
             "context_length_exceeded",
         )
+        self.assertEqual(classify_openai_failure("model gave an odd reply in 14042 ms", None), "unknown")
         self.assertEqual(classify_openai_failure("weird error", None), "unknown")
 
     def test_starter_registry_includes_gpt_5_6_family(self) -> None:
