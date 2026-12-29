@@ -33,10 +33,11 @@ PLACES: dict[str, str] = {
 def _text(place: str) -> str:
     return (
         f"Where to start on the web: {PLACES.get(place, place)}\n"
-        "Other workers of this job start from other places. Report what your place shows and a general search "
-        "does not. A rare finding is welcome, but open its page, give the address, and say when no other page "
-        "confirms it. Your task comes first: if it names a source, or if this place has nothing for it, use the "
-        "rest of the web and say so."
+        "Other workers of this job start from other places, and one of them has the general search. Make at least "
+        "your first three searches for your place, and open its pages before others. Report what it shows and a "
+        "general search does not. A rare finding is welcome, but open its page, give the address, and say when no "
+        "other page confirms it. Your task comes first: if it names a source, or if your place has nothing for it "
+        "after these searches, use the rest of the web and say so."
     )
 
 
