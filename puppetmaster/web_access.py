@@ -578,12 +578,18 @@ def _first(value) -> str:
     return value if isinstance(value, str) else ""
 
 
+# The tags that stand inside a sentence. Each other one starts a line.
+_JATS_INLINE = frozenset({
+    "abbrev", "alternatives", "bold", "email", "ext-link", "fixed-case", "inline-formula", "inline-graphic", "italic",
+    "milestone-end", "milestone-start", "monospace", "named-content", "overline", "roman", "sans-serif", "sc", "strike",
+    "styled-content", "sub", "sup", "target", "tex-math", "underline", "uri", "xref",
+})
 _JATS = re.compile(r"<(/?)jats:([\w-]+)")
 
 
 def _jats_tag(tag: "re.Match[str]") -> str:
-    """The HTML tag for a tag of a scientific abstract; a headline is not hidden as a page title is."""
-    return f"<{tag[1]}{'p' if tag[2] in ('title', 'sec', 'list', 'list-item', 'label') else tag[2]}"
+    """The HTML tag for a tag of a scientific abstract."""
+    return f"<{tag[1]}{'span' if tag[2] in _JATS_INLINE else 'p'}"
 
 
 def _source_rows(source: str, text: str) -> list[dict]:

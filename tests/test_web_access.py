@@ -165,7 +165,7 @@ class SearchTests(WebTestCase):
     def test_each_open_index(self):
         answers = {
             "papers": ('{"message": {"items": [{"title": ["Old <jats:italic>ants</jats:italic>"], "URL": "https://doi.org/1",'
-                       ' "published": {"date-parts": [[1987, 2]]}, "abstract": "<jats:title>Aim</jats:title><jats:p>H<jats:sub>2</jats:sub>O &lt;walk&gt;.</jats:p>"}]}}',
+                       ' "published": {"date-parts": [[1987, 2]]}, "abstract": "<jats:title>Aim</jats:title><jats:p>H<jats:sub>2</jats:sub>O<jats:break/>&lt;walk&gt;.</jats:p>"}]}}',
                        "1. Old ants\n   https://doi.org/1\n   1987 Aim H2O <walk>."),
             "forum": ('{"hits": [{"story_title": "Ants", "comment_text": "It<p>failed", "objectID": "7"}]}',
                       "1. Ants\n   https://news.ycombinator.com/item?id=7\n   It failed"),
