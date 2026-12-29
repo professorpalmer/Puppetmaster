@@ -5256,6 +5256,12 @@ class OpenAIAdapterTests(unittest.TestCase):
         self.assertEqual(
             classify_openai_failure("model not found", None), "model_unavailable"
         )
+        from puppetmaster.failure import classify_provider_failure
+
+        # The plan of the user has no right to the model. The task moves to the next model.
+        for text in ("Model m isn't included in OpenCode Go.", "You do not have access to model m"):
+            self.assertEqual(classify_provider_failure("http_status:400", 400, text), "model_unavailable")
+        self.assertEqual(classify_provider_failure("http_status:400", 400, "tool f is not enabled"), "http_status:400")
         self.assertEqual(
             classify_openai_failure('{"error":{"code":"model_not_found"}}', None),
             "model_unavailable",

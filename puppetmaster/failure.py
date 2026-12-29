@@ -96,6 +96,11 @@ def _without_traceback_frames(text: str) -> str:
     return "\n".join(kept)
 
 
+_NO_MODEL_ACCESS = re.compile(
+    r"(?:not|n['\u2019]t) (?:included in|available|enabled|part of|have access)|no access to"
+)
+
+
 def _model_unavailable(lowered: str) -> bool:
     return "model" in lowered and (
         "unavailable" in lowered
@@ -104,6 +109,8 @@ def _model_unavailable(lowered: str) -> bool:
         or "does not exist" in lowered
         or "not supported" in lowered
         or "404" in lowered
+        # The account has no right to this model: the next eligible model can do the task.
+        or _NO_MODEL_ACCESS.search(lowered) is not None
     )
 
 
