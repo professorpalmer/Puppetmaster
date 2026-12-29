@@ -1,3 +1,9 @@
+## v1.60.2 — 2026-12-28
+
+**A model that your plan does not include no longer stops the worker.**
+
+- When a provider answers "Model X isn't included in ...", "not available" or "no access to model X", an auto-routed worker moves to the next model that you allow. Before, the worker ended with `http_status:400`. In one swarm, 14 of 15 workers failed this way at the same moment. A model that you pin yourself is still never replaced.
+
 ## v1.60.1 — 2026-12-28
 
 **An agentic worker can read all the files of its task before its first edit.**
