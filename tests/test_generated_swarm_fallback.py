@@ -280,11 +280,20 @@ class RefusedAgenticWorkerTests(TestCase):
 class StyleAndTieTests(TestCase):
     def test_the_output_style_does_not_change_the_route(self) -> None:
         from puppetmaster.workers import WorkerSpec
-        from puppetmaster.router import classify_capability_needed, signals_from_worker_spec
 
         spec = WorkerSpec(role="implement", instruction="Edit the page.", adapter="agentic",
                           payload={"prompt": "Edit the page."})
-        for env in ({"PUPPETMASTER_OUTPUT_STYLE": "ste"}, {"PUPPETMASTER_OUTPUT_STYLE_TEXT": "Audit security. " * 90}):
+        with TemporaryDirectory() as folder:
+            rules = Path(folder) / "style.md"
+            rules.write_text("Audit security. " * 90, encoding="utf-8")
+            # An empty text does not hide the file.
+            by_file = {"PUPPETMASTER_OUTPUT_STYLE_TEXT": "", "PUPPETMASTER_OUTPUT_STYLE_FILE": str(rules)}
+            self._same_route(spec, {"PUPPETMASTER_OUTPUT_STYLE": "ste"}, by_file)
+
+    def _same_route(self, spec, *envs) -> None:
+        from puppetmaster.router import classify_capability_needed, signals_from_worker_spec
+
+        for env in envs:
             with self.subTest(env=env), TemporaryDirectory() as tmp, patch.dict(os.environ, env):
                 styled = Orchestrator(SwarmStore(Path(tmp)))._with_output_style([spec])[0]
                 self.assertNotEqual(styled.instruction, spec.instruction)
@@ -305,3 +314,13 @@ class StyleAndTieTests(TestCase):
         body = '{"type":"error","error":{"type":"GoUsageLimitError","message":"Weekly usage limit reached"}}'
         self.assertEqual(classify_provider_failure("http_error", http_status=429, body=body), "billing_or_quota")
         self.assertEqual(classify_provider_failure("http_error", http_status=429, body="slow down"), "rate_limit")
+
+    def test_the_payload_is_read_as_it_is_meant(self) -> None:
+        from puppetmaster.router import signals_from_worker_spec
+        from puppetmaster.workers import WorkerSpec
+
+        spec = WorkerSpec(role="implement", instruction="x", adapter="agentic", payload={
+            "allow_api_billing": "false", "injected_skills": [{"name": "n", "body": "b" * 9000}]})
+        signals = signals_from_worker_spec(spec)
+        self.assertFalse(signals.allow_api_billing)
+        self.assertLess(signals.payload_size_chars, 100)

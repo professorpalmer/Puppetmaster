@@ -163,7 +163,7 @@ def _resolved_output_style(spec: WorkerSpec) -> Optional[tuple[str, str]]:
     )
 
     env_text = os.environ.get(OUTPUT_STYLE_TEXT_ENV)
-    if env_text is None:
+    if not (env_text or "").strip():
         env_text = read_style_file(os.environ.get(OUTPUT_STYLE_FILE_ENV))
     return resolve_output(
         payload_style=spec.payload.get("output_style"),
@@ -1045,6 +1045,7 @@ class Orchestrator:
         from puppetmaster.routing_authority import load_current_registry
         from puppetmaster.router import (
             NoEligibleModelError,
+            api_billing_allowed,
             route_task,
         )
 
@@ -1084,7 +1085,7 @@ class Orchestrator:
         for task in failed:
             failed_adapter = task.adapter
             reason = failure_by_task[task.id]
-            allow_api = bool((task.payload or {}).get("allow_api_billing", True))
+            allow_api = api_billing_allowed(task.payload or {})
             payload = task.payload or {}
             # Never silently re-route an explicit hand pin. Router-placed work
             # (auto_route + router_model_id) may still fall back to another model.
@@ -1299,6 +1300,7 @@ class Orchestrator:
         from puppetmaster.scorecards import effective_capability_score
         from puppetmaster.router import (
             NoEligibleModelError,
+            api_billing_allowed,
             route_task,
             signals_from_worker_spec,
         )
@@ -1347,7 +1349,7 @@ class Orchestrator:
             if confidence is None or confidence >= threshold:
                 continue
 
-            allow_api = bool(payload.get("allow_api_billing", True))
+            allow_api = api_billing_allowed(payload)
             candidates = []
             for spec in registry:
                 if not is_adapter_enabled(spec.adapter):
@@ -1558,6 +1560,7 @@ class Orchestrator:
         from puppetmaster.scorecards import effective_capability_score
         from puppetmaster.router import (
             NoEligibleModelError,
+            api_billing_allowed,
             route_task,
             signals_from_worker_spec,
         )
@@ -1596,7 +1599,7 @@ class Orchestrator:
             if current_spec is None:
                 continue
 
-            allow_api = bool(payload.get("allow_api_billing", True))
+            allow_api = api_billing_allowed(payload)
             candidates = [
                 spec for spec in registry if ready(spec, allow_api_billing=allow_api)
             ]

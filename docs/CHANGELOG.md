@@ -8,6 +8,7 @@
 - A model list that changes while a job runs no longer ends a worker that must move to another model.
 - The output style (`PUPPETMASTER_OUTPUT_STYLE`) no longer makes a task look harder, so it no longer changes the model. When no model reaches the need of a task and two are equal, the cheaper one is used, not the first in the file.
 - The error of a failed worker names each model that it tried.
+- `allow_api_billing: "false"` (text, not a boolean) is also obeyed when a worker moves to a stronger model. An empty `PUPPETMASTER_OUTPUT_STYLE_TEXT` no longer hides `PUPPETMASTER_OUTPUT_STYLE_FILE`. The text of injected skills is counted once.
 
 ## v1.60.2 — 2026-12-28
 

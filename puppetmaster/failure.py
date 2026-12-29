@@ -319,7 +319,7 @@ _UPSTREAM_BLOCK_PATTERNS = (
 
 # A 429 that names the usage limit of a plan (hours to a month), such as the
 # ``GoUsageLimitError`` of OpenCode Go. A wait does not help; another provider does.
-_PLAN_USED_UP = re.compile(r"usage[ _]?limit", re.IGNORECASE)
+_PLAN_USED_UP = re.compile(r"usage[ _-]?limit", re.IGNORECASE)
 
 
 def is_upstream_provider_block(message: Optional[str] = None) -> bool:
