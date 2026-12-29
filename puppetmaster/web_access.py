@@ -578,12 +578,14 @@ def _first(value) -> str:
     return value if isinstance(value, str) else ""
 
 
-# The tags that stand inside a sentence. Each other one starts a line.
-_JATS_INLINE = frozenset({
-    "abbrev", "alternatives", "bold", "email", "ext-link", "fixed-case", "inline-formula", "inline-graphic", "italic",
-    "milestone-end", "milestone-start", "monospace", "named-content", "overline", "roman", "sans-serif", "sc", "strike",
-    "styled-content", "sub", "sup", "target", "tex-math", "underline", "uri", "xref",
-})
+# The tags that stand inside a sentence, from the content of <p> in JATS 1.4. Each other one starts a line.
+_JATS_INLINE = frozenset("""
+    abbrev alternatives award-desc award-id award-name bold chem-struct citation-alternatives element-citation email ext-link
+    fixed-case fn funding-source index-term index-term-range-end inline-formula inline-graphic inline-media
+    inline-supplementary-material italic milestone-end milestone-start mixed-citation monospace named-content nlm-citation
+    open-access overline overline-end overline-start private-char rb related-article related-object roman rp rt ruby sans-serif sc
+    strike styled-content sub sup support-source target tex-math underline underline-end underline-start uri x xref
+""".split())
 _JATS = re.compile(r"<(/?)jats:([\w-]+)")
 
 
