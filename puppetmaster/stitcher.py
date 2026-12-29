@@ -45,6 +45,10 @@ def _clip(value: Any, max_chars: int) -> str:
     return text[: max(0, max_chars - 3)].rstrip() + "..."
 
 
+def _workers(cluster: list[Artifact]) -> int:
+    return len({artifact.task_id for artifact in cluster})
+
+
 def _normalize_statement_text(statement: str) -> str:
     return " ".join(str(statement).split())
 
@@ -170,16 +174,23 @@ class Stitcher:
         for name, (members, key) in sections.items():
             clusters = sorted(
                 self._dedup_clusters(members, key) if members else [],
-                key=lambda pair: (-len(pair[1]), -pair[0].confidence),
+                key=lambda pair: (-_workers(pair[1]), -pair[0].confidence),
             )
+            # Agreement comes first, but a job with many workers must not hide what only one found.
+            agreed = [pair for pair in clusters if _workers(pair[1]) > 1]
+            lone = clusters[len(agreed):]
+            room = min(len(lone), max(limit // 4, limit - len(agreed)))
+            shown = agreed[:limit - room] + lone[:room]
             digest[name] = [
                 {
                     "text": _clip(rep.payload.get(key, rep.payload), max_chars),
                     "confidence": round(rep.confidence, 3),
-                    "reported_by": len(cluster),
+                    "reported_by": _workers(cluster),
                 }
-                for rep, cluster in clusters[:limit]
+                for rep, cluster in shown
             ]
+            if name == "findings" and room and len(agreed) > limit - room:
+                digest["note"] = "reported_by 1 = only one worker found it. Check it before you use it."
             if len(clusters) > limit:
                 truncated[name] = len(clusters) - limit
         if conflicts:

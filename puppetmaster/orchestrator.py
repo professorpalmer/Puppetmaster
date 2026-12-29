@@ -1935,6 +1935,10 @@ class Orchestrator:
         specs = self._bind_explicit_model_pins(specs)
         self._enforce_platform_lock(job, specs)
         self._enforce_web_access(specs)
+        # After the routing: where a worker starts does not make its task harder.
+        from puppetmaster.web_starts import with_web_starts
+
+        specs = with_web_starts(specs)
         created: list[Task] = []
         resumed_sessions: dict[str, str] = {}
         for spec in specs:

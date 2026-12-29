@@ -113,6 +113,14 @@ class FetchTests(WebTestCase):
         self.assertEqual(web_access.web_fetch("http://site.example/a b?q=é"), "Café\nFirst\nsecond\nLast")
         self.assertEqual(server.seen, ["/a%20b?q=%C3%A9"])
 
+    def test_a_long_page_is_read_in_parts(self):
+        text = "a" * web_access.FETCH_CHAR_LIMIT + "the rest"
+        self.public(self.site(lambda path: (200, {"Content-Type": "text/plain"}, text.encode())))
+        self.assertIn("start=16000 to read on", web_access.web_fetch("http://site.example/"))
+        self.assertEqual(web_access.web_fetch("http://site.example/", "16000"), "the rest")
+        self.assertEqual(web_access.web_fetch("http://site.example/", 99999), "error: the text ends at character 16008")
+        self.assertEqual(web_access.web_fetch("http://site.example/", "x"), "error: start must be a whole number")
+
     def test_a_redirect_is_checked_again(self):
         def answer(path):
             targets = {"/ok": "http://site.example/end", "/name": "http://inside.example/", "/ip": "http://127.0.0.1:1/",
@@ -153,6 +161,27 @@ class SearchTests(WebTestCase):
         self.assertEqual(web_access.web_search("a b&c"), "1. One\n   https://one.example/\n   about one")
         self.assertEqual(server.seen, ["/s?format=json&q=a%20b%26c"])
         self.assertEqual(web_access.web_search("  "), "error: the query is empty")
+
+    def test_each_open_index(self):
+        answers = {
+            "papers": ('{"message": {"items": [{"title": ["Old ants"], "URL": "https://doi.org/1",'
+                       ' "published": {"date-parts": [[1987, 2]]}, "abstract": "<jats:p>They &lt;walk&gt;.</jats:p>"}]}}',
+                       "1. Old ants\n   https://doi.org/1\n   1987 They <walk>."),
+            "forum": ('{"hits": [{"story_title": "Ants", "comment_text": "It<p>failed", "objectID": "7"}]}',
+                      "1. Ants\n   https://news.ycombinator.com/item?id=7\n   It failed"),
+            "code": ('{"items": [{"full_name": "o/r", "html_url": "https://github.com/o/r", "description": null}, 5]}',
+                     "1. o/r\n   https://github.com/o/r"),
+            "archive": ('{"response": {"docs": [{"identifier": "a b", "title": "Ants", "date": "1911-01-01",'
+                        ' "description": ["Big", "x"]}]}}',
+                        "1. Ants\n   https://archive.org/details/a%20b\n   1911 Big"),
+        }
+        self.assertEqual(set(answers), set(web_access.SOURCES))
+        for source, (body, expected) in answers.items():
+            with self.subTest(source=source), patch.object(web_access, "_ask", return_value=(200, body)) as ask:
+                self.assertEqual(web_access.web_search('ant: "x" NOT', source), expected)
+                self.assertNotIn("{query}", ask.call_args.args[0])
+        self.assertTrue(ask.call_args.args[0].endswith("(ant%20x%20not)"))
+        self.assertIn("no source 'x'", web_access.web_search("ants", "x"))
 
     def test_a_closed_connection_is_tried_again(self):
         os.environ[web_access.SEARCH_URL_ENV] = "http://127.0.0.1:1/"

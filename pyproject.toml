@@ -23,11 +23,12 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Topic :: Software Development :: Build Tools",
 ]
-dependencies = []
+# One pure Python package: a research worker reads papers, and most are PDF files.
+# Its import is lazy, so a source checkout with nothing installed still runs.
+dependencies = ["pypdf>=5"]
 
 [project.optional-dependencies]
-# Optional OpenTelemetry tracing. Without these, telemetry is a hard no-op and
-# Puppetmaster stays zero-dependency; install only if you want swarm traces.
+# Optional OpenTelemetry tracing. Without these, telemetry is a hard no-op; install only if you want swarm traces.
 otel = [
   "opentelemetry-sdk>=1.20",
   "opentelemetry-exporter-otlp-proto-http>=1.20",
@@ -35,7 +36,7 @@ otel = [
 # Registering Puppetmaster as an MCP server in Hermes' config.yaml
 # (`puppetmaster install-hermes-mcp`) edits the YAML Hermes owns, which needs
 # PyYAML. The installer imports it lazily and prints an actionable hint if it's
-# missing, so the core package stays zero-dependency for everyone else.
+# missing, so nobody else has to install it.
 hermes = [
   "pyyaml>=5.1",
 ]
