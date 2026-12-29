@@ -284,22 +284,28 @@ _PROVIDER_ENV_HINTS = {
 # small conservative denylist of unambiguously catastrophic patterns is prudent.
 # It is intentionally narrow -- it blocks the obviously-irreversible, not merely
 # "risky" -- so it never gets in the way of a legitimate `pytest` / `npm test`.
+# Where a program name stands in a command line, so that `pytest -k shutdown` is no shutdown.
+_PROGRAM = (r"(?:^|[;&|(`\n{!]|-c\s+[\"']|\b(?:then|do|else|exec|eval|xargs|env|nohup|time|nice)\s+(?:-\S+\s+)*)"
+            r"\s*(?:\w+=\S*\s+)*(?:[^\s\"']*/)?")
 _DESTRUCTIVE_COMMAND_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
-        r"\brm\s+(-[a-z]*\s+)*-?[a-z]*[rf][a-z]*\s+(-[a-z]*\s+)*(/|~|\$HOME|\.\s*$|\*)",
-        r"\brm\s+-rf\b.*\s(/|~|\*)",
+        # With -r: each absolute path, the home folder, this folder or its parent, and a star.
+        r"\brm\b(?=[^;&|\n]*\s(?:-[a-z]*r|--recursive\b))[^;&|\n]*\s[\"']?"
+        r"(?:/|~|\$\{?HOME|\*|\.\.?/?[\"']?\s*(?:$|[;&|\n]))",
+        # With -f: the home folder, and all files of a folder. One named file is fine.
+        r"\brm\b(?=[^;&|\n]*\s(?:-[a-z]*f|--force\b))[^;&|\n]*\s[\"']?(?:~|\$\{?HOME|(?:[^\s\"']*/)?\*[\"']?(?:\s|$|[;&|]))",
         r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",  # fork bomb
         r"\bmkfs\b",
         r"\bdd\b[^\n]*\bof=/dev/",
         r">\s*/dev/(sd|nvme|disk|hd)",
         r"\bgit\s+push\b[^\n]*(--force\b|\s-f\b)",
         r"\bgit\s+reset\s+--hard\b[^\n]*\borigin/",
-        r"\b(shutdown|reboot|halt|poweroff)\b",
+        _PROGRAM + r"(shutdown|reboot|halt|poweroff)\b",
         r"\bchmod\s+-R\s+0*777\s+/",
         r"\bchown\s+-R\b[^\n]*\s/(?:\s|$)",
         r"\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(sh|bash|zsh)\b",  # pipe-to-shell
-        r"\bsudo\b",
+        _PROGRAM + r"sudo\b",
     )
 )
 
@@ -318,7 +324,7 @@ _GIT_LIST_OPTIONS = ("--list", "--sort", "--format", "--column", "--no-column", 
 
 def _git_only_reads(verb: str, args: list[str]) -> bool:
     """True when ``git verb args`` cannot change the repository or write a file."""
-    if any(arg.startswith("--ou") for arg in args):  # --output=FILE, which git also takes when it is cut short.
+    if any(arg.startswith("--ou") and not arg.startswith("--output-i") for arg in args):  # --output=FILE, which git also takes when it is cut short.
         return False
     if verb in _READONLY_GIT:
         return True
@@ -328,7 +334,7 @@ def _git_only_reads(verb: str, args: list[str]) -> bool:
     if verb == "remote":
         return first in ("", "-v", "--verbose", "show", "get-url") and (first[:1] != "-" or len(args) == 1)
     if verb == "reflog":
-        return first in ("", "show", "exists", "list") or first.startswith("-") or "/" in first or "@" in first
+        return first not in ("expire", "delete", "drop", "write")
     if verb == "symbolic-ref":
         names = [arg for arg in args if arg not in ("-q", "--quiet", "--short", "--recurse", "--no-recurse")]
         return len(names) == 1 and not names[0].startswith("-")

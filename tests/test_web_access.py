@@ -164,9 +164,9 @@ class SearchTests(WebTestCase):
 
     def test_each_open_index(self):
         answers = {
-            "papers": ('{"message": {"items": [{"title": ["Old ants"], "URL": "https://doi.org/1",'
-                       ' "published": {"date-parts": [[1987, 2]]}, "abstract": "<jats:p>They &lt;walk&gt;.</jats:p>"}]}}',
-                       "1. Old ants\n   https://doi.org/1\n   1987 They <walk>."),
+            "papers": ('{"message": {"items": [{"title": ["Old <jats:italic>ants</jats:italic>"], "URL": "https://doi.org/1",'
+                       ' "published": {"date-parts": [[1987, 2]]}, "abstract": "<jats:title>Aim</jats:title><jats:p>H<jats:sub>2</jats:sub>O &lt;walk&gt;.</jats:p>"}]}}',
+                       "1. Old ants\n   https://doi.org/1\n   1987 Aim H2O <walk>."),
             "forum": ('{"hits": [{"story_title": "Ants", "comment_text": "It<p>failed", "objectID": "7"}]}',
                       "1. Ants\n   https://news.ycombinator.com/item?id=7\n   It failed"),
             "code": ('{"items": [{"full_name": "o/r", "html_url": "https://github.com/o/r", "description": "List<String>"}, 5]}',
@@ -264,6 +264,7 @@ class PageFormTests(unittest.TestCase):
         for markup, expected in {
             "<header>Site</header><nav>Home</nav><main>Body</main><blockquote>Q</blockquote>x": "Site\nHome\nBody\nQ\nx",
             "<title>Name</title><p>Body": "Body",
+            "a<center>b</center>c<menu>d</menu>": "a\nb\nc\nd",
             "<p>one line\nof <b>text</b>\n</p><pre>a\nb</pre>c\nd": "one line of text\na\nb\nc d",
             "<head><noscript><link></head><body><p>Body": "Body",
         }.items():

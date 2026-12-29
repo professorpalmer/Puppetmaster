@@ -340,12 +340,15 @@ def _decode(data: bytes, headers) -> str:
 
 # -- page text -----------------------------------------------------------------
 
+# The block elements of the HTML standard ("Rendering"), and <br>.
 _LINE_TAGS = frozenset({
+    "center", "dialog", "dir", "hgroup", "html", "listing", "menu", "plaintext", "xmp",
     "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "li", "dt", "dd", "caption", "option", "section", "article",
     "address", "aside", "blockquote", "body", "br", "details", "dl", "fieldset", "figcaption", "figure", "footer", "form",
     "header", "hr", "legend", "main", "nav", "ol", "optgroup", "pre", "search", "select", "summary", "table", "tbody",
     "tfoot", "thead", "ul",
 })
+_KEPT_LINES = frozenset({"pre", "listing", "xmp"})
 _HIDDEN_TAGS = frozenset({"script", "style", "head", "title", "noscript", "iframe", "template"})
 _HEAD_TAGS = frozenset({"title", "base", "link", "meta", "script", "style", "noscript", "template"})
 
@@ -369,7 +372,7 @@ class _PageText(html.parser.HTMLParser):
         elif self.hidden:
             return
         elif tag in _LINE_TAGS:
-            self.pre += tag == "pre"
+            self.pre += tag in _KEPT_LINES
             self.parts.append("\n")
         elif tag in ("td", "th"):
             self.parts.append(" ")
@@ -389,7 +392,7 @@ class _PageText(html.parser.HTMLParser):
             return
         self._end_open_head(tag)
         if tag in _LINE_TAGS and not self.hidden:
-            self.pre = max(0, self.pre - (tag == "pre"))
+            self.pre = max(0, self.pre - (tag in _KEPT_LINES))
             self.parts.append("\n")
 
 
@@ -575,6 +578,14 @@ def _first(value) -> str:
     return value if isinstance(value, str) else ""
 
 
+_JATS = re.compile(r"<(/?)jats:([\w-]+)")
+
+
+def _jats_tag(tag: "re.Match[str]") -> str:
+    """The HTML tag for a tag of a scientific abstract; a headline is not hidden as a page title is."""
+    return f"<{tag[1]}{'p' if tag[2] in ('title', 'sec', 'list', 'list-item', 'label') else tag[2]}"
+
+
 def _source_rows(source: str, text: str) -> list[dict]:
     """The rows of a JSON answer of one of :data:`SOURCES`."""
     answer = _dict(json.loads(text))
@@ -600,9 +611,12 @@ def _source_rows(source: str, text: str) -> list[dict]:
                          str(item.get("date") or "")[:4], _first(item.get("description"))))
     clean = []
     for title, url, fact, about in rows:
-        about = str(about or "")
-        if source != "code":  # These are HTML or XML. A description on GitHub is plain text.
-            title, about = _plain(title), html.unescape(re.sub(r"<[^<>]*>", " ", about))
+        title, about = str(title or ""), str(about or "")
+        if source == "papers":  # XML of its own kind, also in the title.
+            title, about = (_JATS.sub(_jats_tag, text) for text in (title, about))
+            title = page_text(title)
+        if source != "code":  # A description on GitHub is plain text, and so is each other title.
+            about = page_text(about)
         clean.append({"title": title, "url": url, "snippet": f"{fact} {about[:_SNIPPET_CHARS]}"})
     return _clean_rows(clean)
 
