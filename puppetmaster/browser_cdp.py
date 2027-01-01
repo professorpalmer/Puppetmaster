@@ -7,7 +7,10 @@ rather than requiring the Hermes adapter + agent-browser CLI.
 Design:
 - Launch a local Chrome/Chromium with ``--remote-debugging-port`` and a profile
   directory; discover the page target's websocket via DevTools /json.
-- Default is ``--headless=new`` plus a throwaway ``pm-cdp-*`` profile. Auth
+- Default is the small browser (``puppetmaster.small_browser``) with no window
+  and a throwaway ``pm-cdp-*`` profile. A visible window, or a profile directory
+  that the caller names, uses Chrome: only Chrome reads the sign-ins that it
+  stored. ``PM_BROWSER_SMALL=1`` says that the named directory has none. Auth
   handoff uses ``PM_BROWSER_HEADED=1`` (visible window) and
   ``PM_BROWSER_USER_DATA_DIR`` (durable cookies). ``PM_BROWSER_CDP_PORT``
   publishes a shared debugging port so sibling workers attach instead of
@@ -46,6 +49,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
+from puppetmaster import small_browser
+
 _LOG = logging.getLogger(__name__)
 
 _SNAPSHOT_LIMIT = 12000
@@ -69,6 +74,15 @@ def _find_chrome() -> Optional[str]:
         if found:
             return found
     return None
+
+
+def _small_browser(headed: bool) -> Optional[str]:
+    """The browser with no window, when this launch does not need Chrome."""
+    if headed or os.environ.get("PM_BROWSER_CHROME", "").strip():
+        return None
+    if os.environ.get("PM_BROWSER_USER_DATA_DIR", "").strip() and not _env_truthy("PM_BROWSER_SMALL"):
+        return None
+    return small_browser.ready()
 
 
 def _free_port() -> int:
@@ -167,7 +181,8 @@ def chrome_launch_args(chrome: str, port: int, profile_dir: str, headed: bool) -
     ])
     if headed:
         args.extend(["--new-window", "--window-size=1280,800"])
-    if sys.platform == "darwin" and not (Path.home() / "Library" / "Keychains").is_dir():
+    small = os.path.basename(chrome).startswith("chrome-headless-shell")
+    if sys.platform == "darwin" and (small or not (Path.home() / "Library" / "Keychains").is_dir()):
         # A scratch HOME has no keychain, and macOS then opens a dialog on the screen of the user.
         args.append("--use-mock-keychain")
     args.append("about:blank")
@@ -363,6 +378,8 @@ class _Session:
         self.headed = False
         self.owns_proc = False
         self.owns_profile = False
+        # Can another worker, or the user, still need the browser when this process ends?
+        self.shared = True
 
     def _attach_ws(self, ws_url: str, *, port: int, headed: bool,
                    profile_dir: Optional[str], owns_proc: bool,
@@ -405,9 +422,10 @@ class _Session:
                     "--remote-debugging-port=%d or unset PM_BROWSER_ATTACH_ONLY."
                     % (preferred, preferred)
                 )
-        chrome = _find_chrome()
+        chrome = _small_browser(headed) or _find_chrome()
         if not chrome:
             return "Chrome/Chromium not found; browser tools unavailable. Set PM_BROWSER_CHROME."
+        self.shared = preferred is not None or headed or bool(persist)
         port = preferred if preferred is not None else _free_port()
         profile_dir, owns_profile = _profile_dir_for_launch()
         args = chrome_launch_args(chrome, port, profile_dir, headed)
@@ -479,8 +497,7 @@ class _Session:
         except Exception:
             pass
         self.ws = None
-        shared = (_preferred_port() is not None) or (not self.owns_profile)
-        reap = self.owns_proc and ((not shared) or _JANITOR)
+        reap = self.owns_proc and ((not self.shared) or _JANITOR)
         proc = self.proc
         port = self.port if reap else None
         self.proc = None

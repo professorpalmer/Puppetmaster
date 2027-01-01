@@ -116,6 +116,7 @@ class BrowserChromeTeardownTests(unittest.TestCase):
             return None
 
         env = {k: v for k, v in os.environ.items() if not k.startswith("PM_BROWSER_")}
+        env["PM_BROWSER_SMALL"] = "0"
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(b, "_find_chrome", return_value="/bin/chrome"), \
                 mock.patch.object(b, "_profile_dir_for_launch", return_value=(tmp, True)), \

@@ -53,6 +53,7 @@ from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
+from puppetmaster import small_browser
 from puppetmaster.codegraph import (
     codegraph_context,
     codegraph_query,
@@ -2107,7 +2108,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                              "start": {"type": "integer", "description": "the character to start at, to read on in "
                                                                          "a long text; default 0"}}, ["url"]))
         if self._browser_enabled(task):
-            tools.append(fn("browser_navigate", "Open a URL in a real Chrome browser (headed when PM_BROWSER_HEADED=1). Call browser_snapshot next to see clickable elements.",
+            tools.append(fn("browser_navigate", "Open a URL in a real browser (a visible Chrome when PM_BROWSER_HEADED=1). Call browser_snapshot next to see clickable elements.",
                             {"url": {"type": "string"}}, ["url"]))
             tools.append(fn("browser_snapshot", "Return the current page's interactable elements with @e1-style refs. Snapshot before clicking/typing so you have fresh refs.",
                             {}, []))
@@ -2791,6 +2792,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 f"(matched guardrail: {blocked}). Narrow the command to a "
                 "specific, reversible action."
             )
+        command, note = small_browser.for_command(command)
         # The read-only check read the arguments, so no shell reads them again.
         returncode, stdout, stderr, interrupted = _run_owned_shell(
             argv or command, cwd, _TERMINAL_TIMEOUT_SECONDS)
@@ -2799,7 +2801,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         if interrupted == "cancelled":
             return "error: command cancelled"
         out = stdout + (("\n[stderr]\n" + stderr) if stderr else "")
-        return f"exit={returncode}\n{out}"
+        return f"exit={returncode}\n{out}" + (f"\n{note}" if note else "")
 
     def _model_facing_tool_result(
         self,

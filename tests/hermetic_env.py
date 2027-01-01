@@ -299,6 +299,8 @@ def apply_hermetic_isolation(*, register_atexit: bool = True) -> None:
     # CURSOR_API_KEY cleared.
     _ENV_BEFORE["PUPPETMASTER_AUTODISCOVER"] = os.environ.get("PUPPETMASTER_AUTODISCOVER")
     os.environ["PUPPETMASTER_AUTODISCOVER"] = "0"
+    _ENV_BEFORE["PM_BROWSER_SMALL"] = os.environ.get("PM_BROWSER_SMALL")
+    os.environ["PM_BROWSER_SMALL"] = "0"  # a test never downloads a browser
 
     # Keep process-local provider circuit state from leaking across tests.
     # Pytest also resets via ``pytest_runtest_setup``; double-reset is a no-op.
