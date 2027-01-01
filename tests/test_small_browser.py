@@ -110,14 +110,31 @@ class SmallBrowserTest(unittest.TestCase):
         self.assertFalse(run(PM_BROWSER_CDP_PORT="9"))
         self.assertFalse(run(PM_BROWSER_HEADED="1", PM_BROWSER_USER_DATA_DIR=str(self.home / "mine")))
 
+    def test_a_browser_that_gives_no_page_ends(self):
+        session = browser_cdp._Session()
+        with mock.patch.object(s, "ready", return_value="/small"), \
+                mock.patch.object(browser_cdp, "_wait_for_page_ws", return_value=None), \
+                mock.patch("puppetmaster.win_process.popen_owned"), \
+                mock.patch.object(browser_cdp, "_stop_chrome_proc", return_value=True) as stop:
+            self.assertIn("no DevTools page", session.ensure())
+            self.assertEqual(stop.call_count, 1)
+            self.assertFalse(os.path.exists(session.profile_dir))
+            # "Attach only" never starts a browser, also with no port.
+            os.environ["PM_BROWSER_ATTACH_ONLY"] = "1"
+            self.assertIn("PM_BROWSER_CDP_PORT", session.ensure())
+            self.assertEqual(stop.call_count, 1)
+
     def test_a_typed_chrome_command_uses_it_on_a_mac(self):
         small = "/home/me/.puppetmaster/browser/%s/chrome" % s.VERSION
         found = "/home/me/.puppetmaster/browser/%s/%s" % (s.VERSION, s._inside("mac-arm64").as_posix())
         with mock.patch.object(s.sys, "platform", "darwin"), mock.patch.object(s, "ready", return_value=found):
             for command, expected in (
-                ('"%s" --headless=new --screenshot=a.png x' % CHROME, '"%s" --headless=new --screenshot=a.png x' % small),
+                ('"%s" --headless=new --screenshot=a.png x' % CHROME, small + " --headless=new --screenshot=a.png x"),
                 (CHROME.replace(" ", "\\ ") + " --headless x", small + " --headless x"),
-                ('C="%s"; "$C" --headless x' % CHROME, 'C="%s"; "$C" --headless x' % small),
+                ('C="%s"; "$C" --headless x' % CHROME, 'C=%s; "$C" --headless x' % small),
+                # Only the start with no window changes.
+                ('"%s" https://a.example; "%s" --headless $((1<<2))' % (CHROME, CHROME),
+                 '"%s" https://a.example; %s --headless $((1<<2))' % (CHROME, small)),
                 ("for i in 1 2; do google-chrome --headless x; done", "for i in 1 2; do %s --headless x; done" % small),
             ):
                 changed, note = s.for_command(command)
@@ -126,6 +143,9 @@ class SmallBrowserTest(unittest.TestCase):
             for command in (
                 '"%s" https://example.com' % CHROME,
                 '"%s" --headless --user-data-dir="$HOME/Library/Application Support/Google/Chrome"' % CHROME,
+                '"$HOME%s" --headless x' % CHROME,
+                '"%s Helper" --headless x' % CHROME,
+                'C="%s"; "$C" --headless x; "$C" https://a.example' % CHROME,
                 "ls /tmp/google-chrome --headless",
                 "my-tool --profile=google-chrome --headless",
             ):

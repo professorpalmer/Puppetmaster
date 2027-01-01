@@ -588,11 +588,17 @@ class AgenticToolTests(unittest.TestCase):
             ("rm -f ~/.zshrc", True), ('rm -rf "$HOME"', True), ("rm -f /tmp/x.log", False), ("rm -rf build", False),
             ("rm -rf build && ls /", False), ("rm -rf ./build .cache", False), ("rm -f *.pyc", False),
             ("sudo ls", True), ("cd x && sudo ls", True), ("bash -c 'sudo ls'", True), ("A=1 /sbin/reboot", True),
-            ("ls | xargs -0 sudo rm", True), ("pytest -k shutdown", False), ("grep -rn reboot src", False),
+            ("ls | xargs -0 sudo rm", True), ("pytest -k shutdown", False),
+            ("grep -c 'shutdown' log.txt", False), ("bash -lc 'shutdown now'", True), ("grep -rn reboot src", False),
             ("cat docs/sudo.md", False),
         ):
             with self.subTest(command=command):
                 self.assertEqual(_destructive_command_match(command) is not None, refused)
+
+    def test_words_in_a_read_only_git_command_do_nothing(self) -> None:
+        out = AgenticAdapter()._tool_run_terminal(
+            {"command": "git log -1 --grep='rm -rf /'"}, self.cwd, analyze_readonly=True)
+        self.assertNotIn("refusing", out)
 
     def test_read_only_git_commands(self) -> None:
         from puppetmaster.adapters.agentic import _readonly_git_argv

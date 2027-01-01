@@ -146,23 +146,40 @@ def _download(url: str, target: Path, sha256: str) -> None:
         raise ValueError("the download has a wrong checksum")
 
 
+# A full Chrome as a program of a command line: in quotes, with an escaped space, or by its name on PATH.
+_APP = r"/Applications/(?:Google{0}Chrome|Chromium)\.app/Contents/MacOS/(?:Google{0}Chrome|Chromium)"
 _MAC_CHROME = re.compile(
-    r"/Applications/(?:Google(?:\\ | )Chrome|Chromium)\.app/Contents/MacOS/(?:Google(?:\\ | )Chrome|Chromium)(?![\w/])"
-    r"|(?<![\w/=.\"'-])google-chrome(?:-stable)?(?=\s+-)"
-)
+    r"(?:^|(?<=[\s;|&(`]))(?P<name>[A-Za-z_]\w*=)?"
+    r"(?:\"%s\"|'%s'|%s|google-chrome(?:-stable)?)(?=[\s;|&)]|$)"
+    % (_APP.format(" "), _APP.format(" "), _APP.format(r"\\ ")))
 # The profile of the user has sign-ins that only Chrome reads, and the small browser has no extensions.
 _NEEDS_CHROME = re.compile(r"Support/Google/Chrome|Support/Chromium|--load-extension")
+_HEREDOC = re.compile(r"<<-?\s*[\"'\\]?[A-Za-z_]")
 
 
-def for_command(command: str, *, wait: bool = True) -> tuple[str, str]:
+def _no_window(command: str, at: int) -> bool:
+    """Does the program that stands before ``at`` get ``--headless``?"""
+    return "--headless" in re.split(r"(?<!\\)[\n;|&]", command[at:], maxsplit=1)[0]
+
+
+def _has_no_window(command: str, found: "re.Match[str]") -> bool:
+    if not found["name"]:
+        return _no_window(command, found.end())
+    uses = re.finditer(r"\$(?:%(n)s\b|\{%(n)s\})" % {"n": found["name"][:-1]}, command)
+    ends = [use.end() for use in uses]
+    return bool(ends) and all(_no_window(command, at) for at in ends)
+
+
+def for_command(command: str, *, wait: bool = True) -> "tuple[str, str]":
     """A shell command on a Mac that starts Chrome with no window: the same command
     with the small browser, and a note for the agent. Other commands come back as they are.
 
     With ``wait=False`` a download runs beside the command, which then uses Chrome one more time.
     """
-    if sys.platform != "darwin" or "--headless" not in command:
+    if sys.platform != "darwin" or "--headless" not in command or _NEEDS_CHROME.search(command):
         return command, ""
-    if not _MAC_CHROME.search(command) or _NEEDS_CHROME.search(command):
+    text = _HEREDOC.search(command) and re.search(_APP.format(" ") + "|google-chrome", command)
+    if not text and not any(_has_no_window(command, hit) for hit in _MAC_CHROME.finditer(command)):
         return command, ""
     if path() is None and not wait:
         if program() is not None:
@@ -172,12 +189,14 @@ def for_command(command: str, *, wait: bool = True) -> tuple[str, str]:
     if found is None:
         return command, ""
     start = str(Path(found).parent.parent / "chrome")
-    if shlex.quote(start) != start:
-        return command, ""
-    if "<<" in command:  # the text can be a file of the project
+    if text:  # the text can be a file of the project
         return command, (
             "[Chrome puts an icon in the Dock at each start. For pages with no window use %s, "
             "which takes the same options.]" % start)
-    return _MAC_CHROME.sub(lambda _: start, command), (
+
+    def small(hit: "re.Match[str]") -> str:
+        return (hit["name"] or "") + shlex.quote(start) if _has_no_window(command, hit) else hit[0]
+
+    return _MAC_CHROME.sub(small, command), (
         "[This ran with %s in place of Chrome, so that no icon shows in the Dock. "
         "Use this path in scripts too.]" % start)

@@ -139,7 +139,7 @@ class BrowserChromeTeardownTests(unittest.TestCase):
         s = b._Session()
         s.profile_dir = td
         s.owns_profile = True
-        s.owns_proc = False
+        s.owns_proc, s.shared = True, False
         with mock.patch.object(b.shutil, "rmtree", side_effect=OSError("busy")), \
                 self.assertLogs("puppetmaster.browser_cdp", level="WARNING") as logs:
             s.shutdown()

@@ -416,12 +416,17 @@ class _Session:
                     profile_dir=persist or None, owns_proc=False,
                     owns_profile=False,
                 )
-            if _attach_only():
+        if _attach_only():
+            if preferred is None:
                 return (
-                    "No Chrome DevTools at 127.0.0.1:%d. Start Chrome with "
-                    "--remote-debugging-port=%d or unset PM_BROWSER_ATTACH_ONLY."
-                    % (preferred, preferred)
+                    "PM_BROWSER_ATTACH_ONLY needs the port of a running Chrome in "
+                    "PM_BROWSER_CDP_PORT, and a worker with its own browser cannot use it."
                 )
+            return (
+                "No Chrome DevTools at 127.0.0.1:%d. Start Chrome with "
+                "--remote-debugging-port=%d or unset PM_BROWSER_ATTACH_ONLY."
+                % (preferred, preferred)
+            )
         chrome = _small_browser(headed) or _find_chrome()
         if not chrome:
             return "Chrome/Chromium not found; browser tools unavailable. Set PM_BROWSER_CHROME."
@@ -449,15 +454,14 @@ class _Session:
             return "failed to launch Chrome: %s" % e
         ws_url = _wait_for_page_ws(port, 20)
         if not ws_url:
+            self._end_failed_start(profile_dir, owns_profile)
             # Port may already be a live Chrome we lost the race to launch.
             if preferred is not None:
                 ws_url = _wait_for_page_ws(preferred, 5)
                 if ws_url:
-                    _stop_chrome_proc(self.proc)
-                    self.proc = None
                     return self._attach_ws(
                         ws_url, port=preferred, headed=headed,
-                        profile_dir=profile_dir, owns_proc=False,
+                        profile_dir=persist or None, owns_proc=False,
                         owns_profile=False,
                     )
             return "Chrome started but no DevTools page target appeared."
@@ -466,8 +470,16 @@ class _Session:
             owns_proc=True, owns_profile=owns_profile,
         )
         if err:
-            return err
-        return None
+            self._end_failed_start(profile_dir, owns_profile)
+        return err
+
+    def _end_failed_start(self, profile_dir: str, owns_profile: bool) -> None:
+        """Stops the browser that this session started and cannot use."""
+        self.port = None
+        self.shared = False
+        self.owns_proc = True
+        self.profile_dir, self.owns_profile = profile_dir, owns_profile
+        self.shutdown()
 
     def _cmd(self, method: str, params: Optional[dict] = None, timeout: float = 30.0) -> dict:
         if self.ws is None:
@@ -502,8 +514,9 @@ class _Session:
         port = self.port if reap else None
         self.proc = None
         self.owns_proc = False
-        exited = _stop_chrome_proc(proc, port=port) if reap else True
-        if self.owns_profile and self.profile_dir and os.path.isdir(self.profile_dir):
+        exited = _stop_chrome_proc(proc, port=port) if reap else False
+        # A browser that goes on for other workers still needs its profile.
+        if reap and self.owns_profile and self.profile_dir and os.path.isdir(self.profile_dir):
             if not exited:
                 _LOG.warning("Chrome did not exit; kept profile %s", self.profile_dir)
             else:

@@ -294,7 +294,7 @@ _PROVIDER_ENV_HINTS = {
 # It is intentionally narrow -- it blocks the obviously-irreversible, not merely
 # "risky" -- so it never gets in the way of a legitimate `pytest` / `npm test`.
 # Where a program name stands in a command line, so that `pytest -k shutdown` is no shutdown.
-_PROGRAM = (r"(?:^|[;&|(`\n{!]|-c\s+[\"']|\b(?:then|do|else|exec|eval|xargs|env|nohup|time|nice)\s+(?:-\S+\s+)*)"
+_PROGRAM = (r"(?:^|[;&|(`\n{!]|\b(?:\w*sh|su|script)\s[^;&|\n]*?-\w*c\s+[\"']|\b(?:then|do|else|exec|eval|xargs|env|nohup|time|nice)\s+(?:-\S+\s+)*)"
             r"\s*(?:\w+=\S*\s+)*(?:[^\s\"']*/)?")
 _DESTRUCTIVE_COMMAND_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
@@ -2785,14 +2785,17 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 "(git show / log / status / diff / rev-parse / …). "
                 "Mutating git and non-git shell commands are refused."
             )
-        blocked = _destructive_command_match(command)
+        # A git command that only reads gets no shell, so a word in its arguments does nothing.
+        blocked = _destructive_command_match(command) if argv is None else None
         if blocked is not None:
             return (
                 "error: refusing to run a potentially destructive command "
                 f"(matched guardrail: {blocked}). Narrow the command to a "
                 "specific, reversible action."
             )
-        command, note = small_browser.for_command(command)
+        note = ""
+        if argv is None:
+            command, note = small_browser.for_command(command)
         # The read-only check read the arguments, so no shell reads them again.
         returncode, stdout, stderr, interrupted = _run_owned_shell(
             argv or command, cwd, _TERMINAL_TIMEOUT_SECONDS)
