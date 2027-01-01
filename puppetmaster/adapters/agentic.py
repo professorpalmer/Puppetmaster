@@ -2629,7 +2629,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                         continue
                     read += 1
                     for i, line in enumerate(_text_lines(data.decode("utf-8", "ignore")), 1):
-                        found = pattern.search(line.rstrip("\r"))
+                        found = pattern.search(line)
                         if not found:
                             continue
                         rel = inside if search_root == cwd else fpath.as_posix()
@@ -3295,7 +3295,7 @@ def _text_lines(text: str) -> "list[str]":
 
     Not splitlines(): a form feed is no line. A byte order mark is no text.
     """
-    text = text.removeprefix("\ufeff")
+    text = normalize_text(text)
     return text.removesuffix("\n").split("\n") if text else []
 
 
@@ -3341,18 +3341,20 @@ def _search_globs(glob: str, root: Path) -> "tuple[list[str], list[str]]":
 
 
 def _search_takes(path: str, glob: str) -> bool:
-    """A glob with no slash inside names a file or a folder at any depth, as in ripgrep.
+    """A glob takes a file when it names the file or a folder above it.
 
-    Each other glob is a path from the root of the search.
+    With no slash inside, it names them at any depth, as in ripgrep. Else it is a path from
+    the root of the search.
     """
     name = glob.rstrip("/")
     # A folder name can have brackets: app/[id]/page.tsx.
-    literal = name.replace("[", "[[]")
-    if "/" in name:
-        return path.startswith(name + "/") or path_in_scope(path, [glob, literal])
+    forms = [name, name.replace("[", "[[]")]
     parts = path.split("/")
-    folders = parts[:-1] if glob.endswith("/") else parts
-    return any(fnmatch.fnmatch(part, name) or fnmatch.fnmatch(part, literal) for part in folders)
+    only_folders = glob.endswith("/") and not glob.endswith("**/")
+    for end in range(1, len(parts) + (not only_folders)):
+        if path_in_scope("/".join(parts[:end]) if "/" in name else parts[end - 1], forms):
+            return True
+    return False
 
 
 def _search_skips(folder: Path) -> bool:
@@ -3366,10 +3368,10 @@ def _search_skips(folder: Path) -> bool:
 
 def _search_excerpt(line: str, found: "re.Match[str]") -> str:
     """The line, or the part around the match of a very long line."""
-    if found.end() <= _SEARCH_LINE_CHARS:
-        return line.strip()[:_SEARCH_LINE_CHARS]
+    if len(line.strip()) <= _SEARCH_LINE_CHARS:
+        return line.strip()
     start = max(0, found.start() - 60)
-    return ("..." if start else "") + line[start:start + _SEARCH_LINE_CHARS].strip()
+    return ("..." if line[:start].strip() else "") + line[start:start + _SEARCH_LINE_CHARS].strip()
 
 
 def _items_to_artifacts(task: Task, worker_id: str, items: list[dict]) -> list[Artifact]:

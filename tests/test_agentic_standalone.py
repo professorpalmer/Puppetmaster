@@ -495,6 +495,7 @@ class AgenticToolTests(unittest.TestCase):
             self.assertEqual(found(glob), tests, glob)
         # A name with no slash is a file or a folder at any depth.
         self.assertEqual(found("unit"), tests[1:])
+        self.assertEqual(found("**/unit"), tests[1:])
         self.assertEqual(found("{tests/{unit,none},{none}}/*.py"), tests[1:])
         self.assertEqual(found("*.py,! unit,!build"), tests[:1])
         self.assertEqual(found("app/[id]/*.tsx"), ["app/[id]/page.tsx"])
