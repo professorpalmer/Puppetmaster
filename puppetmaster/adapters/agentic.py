@@ -301,14 +301,14 @@ _DESTRUCTIVE_COMMAND_PATTERNS = tuple(
     for pattern in (
         # With -r: each absolute path, the home folder, this folder or its parent, and a star.
         r"\brm\b(?=[^;&|\n]*\s(?:-[a-z]*r|--recursive\b))[^;&|\n]*\s[\"']?"
-        r"(?:/|~|\$\{?HOME|\*|\.\.?/?[\"']?\s*(?:$|[;&|\n]))",
+        r"(?:/|~|\$\{?HOME|\.?\*|\.\.?/?[\"']?\s*(?:$|[;&|\n]))",
         # With -f: the home folder, and all files of a folder. One named file is fine.
-        r"\brm\b(?=[^;&|\n]*\s(?:-[a-z]*f|--force\b))[^;&|\n]*\s[\"']?(?:~|\$\{?HOME|(?:[^\s\"']*/)?\*[\"']?(?:\s|$|[;&|]))",
+        r"\brm\b(?=[^;&|\n]*\s(?:-[a-z]*f|--force\b))[^;&|\n]*\s[\"']?(?:~|\$\{?HOME|(?:[^\s\"']*/)?\.?\*[\"']?(?:\s|$|[;&|]))",
         r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",  # fork bomb
-        r"\bmkfs\b",
+        _PROGRAM + r"mkfs\b",
         r"\bdd\b[^\n]*\bof=/dev/",
         r">\s*/dev/(sd|nvme|disk|hd)",
-        r"\bgit\s+push\b[^\n]*(--force\b|\s-f\b)",
+        r"\bgit\s+push\b[^;&|\n]*\s(?:--force\b|-[a-z]*f[a-z]*(?:\s|$|[;&|])|\+\S)",
         r"\bgit\s+reset\s+--hard\b[^\n]*\borigin/",
         _PROGRAM + r"(shutdown|reboot|halt|poweroff)\b",
         r"\bchmod\s+-R\s+0*777\s+/",

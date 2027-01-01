@@ -113,16 +113,21 @@ class SmallBrowserTest(unittest.TestCase):
     def test_a_browser_that_gives_no_page_ends(self):
         session = browser_cdp._Session()
         with mock.patch.object(s, "ready", return_value="/small"), \
+                mock.patch.object(tempfile, "tempdir", str(self.home)), \
                 mock.patch.object(browser_cdp, "_wait_for_page_ws", return_value=None), \
                 mock.patch("puppetmaster.win_process.popen_owned"), \
                 mock.patch.object(browser_cdp, "_stop_chrome_proc", return_value=True) as stop:
             self.assertIn("no DevTools page", session.ensure())
             self.assertEqual(stop.call_count, 1)
-            self.assertFalse(os.path.exists(session.profile_dir))
+            self.assertEqual(list(self.home.glob("pm-cdp-*")), [])
+            with mock.patch("puppetmaster.win_process.popen_owned", side_effect=OSError("gone")):
+                self.assertIn("gone", session.ensure())
+            self.assertEqual(list(self.home.glob("pm-cdp-*")), [])
+            self.assertEqual(stop.call_count, 2)
             # "Attach only" never starts a browser, also with no port.
             os.environ["PM_BROWSER_ATTACH_ONLY"] = "1"
             self.assertIn("PM_BROWSER_CDP_PORT", session.ensure())
-            self.assertEqual(stop.call_count, 1)
+            self.assertEqual(stop.call_count, 2)
 
     def test_a_typed_chrome_command_uses_it_on_a_mac(self):
         small = "/home/me/.puppetmaster/browser/%s/chrome" % s.VERSION
@@ -135,6 +140,8 @@ class SmallBrowserTest(unittest.TestCase):
                 # Only the start with no window changes.
                 ('"%s" https://a.example; "%s" --headless $((1<<2))' % (CHROME, CHROME),
                  '"%s" https://a.example; %s --headless $((1<<2))' % (CHROME, small)),
+                ("google-chrome 'http://a/?x=1&y=2;z' 2>&1 --headless", small + " 'http://a/?x=1&y=2;z' 2>&1 --headless"),
+                ("google-chrome $(google-chrome --headless x)", "google-chrome $(%s --headless x)" % small),
                 ("for i in 1 2; do google-chrome --headless x; done", "for i in 1 2; do %s --headless x; done" % small),
             ):
                 changed, note = s.for_command(command)

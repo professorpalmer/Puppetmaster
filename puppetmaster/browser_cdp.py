@@ -451,6 +451,7 @@ class _Session:
                 # would kill it when this process exits.
                 self.proc = subprocess.Popen(args, **popen_kw)
         except Exception as e:
+            self._end_failed_start(profile_dir, owns_profile)
             return "failed to launch Chrome: %s" % e
         ws_url = _wait_for_page_ws(port, 20)
         if not ws_url:
@@ -480,6 +481,7 @@ class _Session:
         self.owns_proc = True
         self.profile_dir, self.owns_profile = profile_dir, owns_profile
         self.shutdown()
+        self.profile_dir = None
 
     def _cmd(self, method: str, params: Optional[dict] = None, timeout: float = 30.0) -> dict:
         if self.ws is None:

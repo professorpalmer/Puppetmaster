@@ -150,22 +150,33 @@ def _download(url: str, target: Path, sha256: str) -> None:
 _APP = r"/Applications/(?:Google{0}Chrome|Chromium)\.app/Contents/MacOS/(?:Google{0}Chrome|Chromium)"
 _MAC_CHROME = re.compile(
     r"(?:^|(?<=[\s;|&(`]))(?P<name>[A-Za-z_]\w*=)?"
-    r"(?:\"%s\"|'%s'|%s|google-chrome(?:-stable)?)(?=[\s;|&)]|$)"
+    r"(?:\"%s\"|'%s'|%s|(?P<q>[\"']?)google-chrome(?:-stable)?(?P=q))(?=[\s;|&)`]|$)"
     % (_APP.format(" "), _APP.format(" "), _APP.format(r"\\ ")))
 # The profile of the user has sign-ins that only Chrome reads, and the small browser has no extensions.
 _NEEDS_CHROME = re.compile(r"Support/Google/Chrome|Support/Chromium|--load-extension")
 _HEREDOC = re.compile(r"<<-?\s*[\"'\\]?[A-Za-z_]")
 
 
+# Text that the shell reads as one piece: quotes, an escaped character, and another command in $( ) or ` `.
+_PIECE = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|\$?\((?:[^()]|\([^()]*\))*\)|`[^`]*`)"""
+# The rest of one command, with redirections such as 2>&1.
+_ARGUMENTS = re.compile(r"""(?:[^\n;|&"'\\<>()`]|%s|[<>]&?\|?|&>)*""" % _PIECE, re.DOTALL)
+_HEADLESS = re.compile(r"(?:^|\s)--headless(?:=\w+)?(?=[\s<>&]|$)")
+
+
 def _no_window(command: str, at: int) -> bool:
     """Does the program that stands before ``at`` get ``--headless``?"""
-    return "--headless" in re.split(r"(?<!\\)[\n;|&]", command[at:], maxsplit=1)[0]
+    def plain(piece: "re.Match[str]") -> str:
+        text = piece[0]
+        return text[1:-1] if text[1:11] == "--headless" else "" if text == "\\\n" else "_"
+
+    return bool(_HEADLESS.search(re.sub(_PIECE, plain, _ARGUMENTS.match(command, at)[0], flags=re.DOTALL)))
 
 
 def _has_no_window(command: str, found: "re.Match[str]") -> bool:
     if not found["name"]:
         return _no_window(command, found.end())
-    uses = re.finditer(r"\$(?:%(n)s\b|\{%(n)s\})" % {"n": found["name"][:-1]}, command)
+    uses = re.finditer(r"\$(?:%(n)s\b|\{%(n)s\})\"?" % {"n": found["name"][:-1]}, command)
     ends = [use.end() for use in uses]
     return bool(ends) and all(_no_window(command, at) for at in ends)
 
