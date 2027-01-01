@@ -364,6 +364,12 @@ class WorkerRuntime:
                 except Exception:
                     pass
                 artifacts = self._stamp_evaluator_metadata(task, artifacts)
+                try:
+                    from puppetmaster.execution_provenance import share_usage_known
+
+                    artifacts = share_usage_known(artifacts)
+                except Exception:
+                    pass
                 # Optional worker claims are persisted separately from the
                 # runtime's non-bypassable gates. Missing or ambiguous claims
                 # remain absent; neither can imply a PASS.

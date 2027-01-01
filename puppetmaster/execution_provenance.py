@@ -355,6 +355,29 @@ def stamp_execution_provenance(
     return replace(artifact, payload=payload, sha256=None)
 
 
+def share_usage_known(artifacts: list) -> list:
+    """Mark the claims of one worker run as measured when its receipt is.
+
+    The tokens stay on the receipt only, so no reader adds them up twice.
+    """
+    measured = any(
+        artifact.type == ArtifactType.VERIFICATION
+        and _coerce_nonneg_int((artifact.payload or {}).get("tokens_in")) is not None
+        for artifact in artifacts
+    )
+    if not measured:
+        return artifacts
+    out = []
+    for artifact in artifacts:
+        if artifact.type in _PROVENANCE_TYPES and artifact.type != ArtifactType.VERIFICATION:
+            payload = dict(artifact.payload or {})
+            known = payload.get(PROVENANCE_KEY)
+            payload[PROVENANCE_KEY] = {**(known if isinstance(known, dict) else {}), "usage_known": True}
+            artifact = replace(artifact, payload=payload, sha256=None)
+        out.append(artifact)
+    return out
+
+
 def unknown_provenance_error(exc: BaseException) -> dict[str, Any]:
     """Fail-closed provenance stamp for hot paths that must not raise."""
     return {

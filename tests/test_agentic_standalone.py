@@ -475,6 +475,46 @@ class AgenticToolTests(unittest.TestCase):
         out = self.adapter._execute_tool("search_code", {"query": "SECRET_MATCH"}, self.cwd, False, _task())
         self.assertIn("a.py:3", out)
 
+    def test_search_code_takes_a_path_and_says_what_it_read(self) -> None:
+        for name in ("tests/test_a.py", "tests/unit/test_b.py", "app/[id]/page.tsx", "build/made.py", "notes.md"):
+            path = self.cwd / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x\n" + "y" * 300 + " call_me()\n", encoding="utf-8")
+        (self.cwd / "env").mkdir()
+        (self.cwd / "env" / "pyvenv.cfg").write_text("call_me()", encoding="utf-8")
+
+        def found(glob: str) -> list:
+            out = self.adapter._execute_tool(
+                "search_code", {"query": "call_me\\(", "glob": glob}, self.cwd, False, _task())
+            self.assertIn("call_me()", out, glob)
+            return [line.split(":")[0] for line in out.splitlines()]
+
+        tests = ["tests/test_a.py", "tests/unit/test_b.py"]
+        for glob in ("tests/**/*.py", "tests/", "tests", "./tests/**", "test_*.py", "**/test_*.py",
+                     "tests/**/*.{py,pyi}", f"{self.cwd}/tests/**/*.py", f"{self.cwd.resolve()}/tests", "*.py,!build,"):
+            self.assertEqual(found(glob), tests, glob)
+        self.assertEqual(found("app/[id]/*.tsx"), ["app/[id]/page.tsx"])
+        self.assertEqual(found("build/*.py"), ["build/made.py"])
+        self.assertEqual(found(""), ["notes.md", "app/[id]/page.tsx", *tests])
+
+        def reply(**args: str) -> str:
+            return self.adapter._execute_tool("search_code", args, self.cwd, False, _task())
+
+        self.assertTrue(reply(query="absent", glob="tests/**").startswith("(no matches in 2 files"))
+        self.assertIn("not searched: build, env", reply(query="absent"))
+        self.assertIn("nothing was searched", reply(query="call_me", glob="test/**/*.py"))
+
+    def test_search_code_reads_each_file_of_a_large_tree(self) -> None:
+        for number in range(450):
+            (self.cwd / "sub" / f"f{number:03}.txt").write_text("nothing", encoding="utf-8")
+        (self.cwd / "z.txt").write_text("LAST_ONE", encoding="utf-8")
+        (self.cwd / "sub" / "z.txt").write_text("LAST_ONE", encoding="utf-8")
+        out = self.adapter._execute_tool("search_code", {"query": "LAST_ONE"}, self.cwd, False, _task())
+        self.assertEqual(out.splitlines(), ["z.txt:1: LAST_ONE", "sub/z.txt:1: LAST_ONE"])
+        with mock.patch("puppetmaster.adapters.agentic._SEARCH_SECONDS", -1.0):
+            out = self.adapter._execute_tool("search_code", {"query": "LAST_ONE"}, self.cwd, False, _task())
+        self.assertIn("INCOMPLETE", out)
+
     def test_write_tool_unavailable_in_analyze_mode(self) -> None:
         out = self.adapter._execute_tool(
             "write_file", {"path": "x", "content": "y"}, self.cwd, False, _task()

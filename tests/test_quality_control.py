@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 _HERMETIC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +30,7 @@ from puppetmaster.execution_provenance import (
     PROVENANCE_KEY,
     _merge_provenance,
     provenance_from_task_and_payload,
+    share_usage_known,
     stamp_execution_provenance,
 )
 from puppetmaster.models import Artifact, ArtifactType, Task
@@ -237,6 +239,14 @@ class ExecutionProvenanceTests(unittest.TestCase):
         self.assertFalse(prov["cost_known"])
         self.assertFalse(prov["priced"])
         self.assertEqual(prov["cost_source"], "unknown")
+
+        # The receipt of the same run has the tokens, so the claim says "known"
+        # and copies no number.
+        receipt = replace(art, type=ArtifactType.VERIFICATION, payload={"check": "c", "result": "passed", "tokens_in": 7})
+        claim = stamp_execution_provenance(share_usage_known([receipt, art])[1], task=task)
+        self.assertTrue(claim.payload[PROVENANCE_KEY]["usage_known"])
+        self.assertNotIn("tokens_in", claim.payload[PROVENANCE_KEY])
+        self.assertEqual(share_usage_known([art]), [art])
 
 
 class ContradictoryPeerTests(unittest.TestCase):

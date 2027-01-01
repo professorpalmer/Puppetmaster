@@ -42,11 +42,13 @@ before they enter an artifact.
 from __future__ import annotations
 
 import concurrent.futures
+import fnmatch
 import json
 import os
 import re
 import shlex
 import subprocess
+import time
 from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
@@ -57,6 +59,7 @@ from puppetmaster.codegraph import (
     codegraph_ready,
     enrich_prompt_with_codegraph,
 )
+from puppetmaster.conflicts import path_in_scope
 from puppetmaster.cancellation import JobCancelled, check_cancellation, is_cancelled
 from puppetmaster.models import Artifact, ArtifactType, Task, new_id
 from puppetmaster.worker_verdict import parse_structured_verdict, worker_verdict_artifact
@@ -231,8 +234,13 @@ _VERIFY_TIMEOUT_SECONDS = 300
 DEFAULT_CONTEXT_TOKEN_BUDGET = 120_000
 
 _TOOL_OUTPUT_LIMIT = 12000  # artifact stdout tail / excerpt cap (not model-facing)
-_SEARCH_FILE_CAP = 400  # files scanned per search_code call
+_SEARCH_SECONDS = 15.0  # reading time of one search_code call
 _SEARCH_HIT_CAP = 60
+_SEARCH_LINE_CHARS = 200
+# Folders that a search leaves out unless its glob names them. The answer lists them.
+_SEARCH_SKIP_DIRS = frozenset(
+    {".git", "node_modules", ".venv", "__pycache__", "dist", "build", ".codegraph"}
+)
 _TERMINAL_TIMEOUT_SECONDS = 120
 _MUTATING_TOOLS = frozenset({"write_file", "edit_file", "delete_file", "apply_hashline"})
 _EXTRA_READ_ROOTS_ENV = "PUPPETMASTER_EXTRA_READ_ROOTS"
@@ -1996,8 +2004,9 @@ class AgenticAdapter(FullEditWorkerAdapter):
                ["path"]),
             fn("list_dir", "List entries of a directory within the workspace or an operator extra-read root.",
                {"path": {"type": "string"}}, ["path"]),
-            fn("search_code", "Plain-text/regex search over the workspace and operator extra-read roots; returns matching path:line snippets. Best for log strings, config values, and comments.",
-               {"query": {"type": "string"}, "glob": {"type": "string", "description": "optional filename filter, e.g. *.py"}},
+            fn("search_code", "Plain-text/regex search over the workspace and operator extra-read roots; returns matching path:line snippets. Best for log strings, config values, and comments. "
+               "With no match it says how many files it read.",
+               {"query": {"type": "string"}, "glob": {"type": "string", "description": "optional file filter: a name (*.py), a path (tests/**/*.py), or a folder (tests/)"}},
                ["query"]),
         ]
         if graph_on:
@@ -2573,18 +2582,13 @@ class AgenticAdapter(FullEditWorkerAdapter):
 
     def _tool_search_code(self, args: dict, cwd: Path) -> str:
         query = str(args.get("query", ""))
-        glob = str(args.get("glob") or "")
         if not query:
             return "error: empty query"
-        import fnmatch
-        import re as _re
+        glob = str(args.get("glob") or "").strip()
         try:
-            pattern = _re.compile(query)
-        except _re.error:
-            pattern = _re.compile(_re.escape(query))
-        hits: list[str] = []
-        scanned = 0
-        skip_dirs = {".git", "node_modules", ".venv", "__pycache__", "dist", "build", ".codegraph"}
+            pattern = re.compile(query)
+        except re.error:
+            pattern = re.compile(re.escape(query))
         search_roots = [cwd]
         for extra in getattr(self, "_extra_read_roots", None) or []:
             try:
@@ -2593,31 +2597,61 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 continue
             if extra_root not in search_roots:
                 search_roots.append(extra_root)
+        hits: list[str] = []
+        read = unreadable = 0
+        left_out: set[str] = set()
+        deadline = time.monotonic() + _SEARCH_SECONDS
         for search_root in search_roots:
+            wanted, unwanted = _search_globs(glob, search_root)
+            named = {part for item in wanted for part in item.split("/")}
             for root, dirs, files in os.walk(search_root):
-                dirs[:] = [d for d in dirs if d not in skip_dirs]
-                for fname in files:
-                    if glob and not fnmatch.fnmatch(fname, glob):
-                        continue
-                    scanned += 1
-                    if scanned > _SEARCH_FILE_CAP:
-                        hits.append("... (search file cap reached)")
-                        return "\n".join(hits)
+                skipped = {d for d in dirs if d not in named and _search_skips(Path(root) / d)}
+                left_out |= skipped - {".git", "__pycache__", ".codegraph"}
+                dirs[:] = sorted(d for d in dirs if d not in skipped)
+                for fname in sorted(files):
                     fpath = Path(root) / fname
-                    try:
-                        for i, line in enumerate(fpath.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-                            if pattern.search(line):
-                                try:
-                                    rel = fpath.relative_to(cwd)
-                                except ValueError:
-                                    rel = fpath
-                                hits.append(f"{rel}:{i}: {line.strip()[:200]}")
-                                if len(hits) >= _SEARCH_HIT_CAP:
-                                    hits.append("... (hit cap reached)")
-                                    return "\n".join(hits)
-                    except (OSError, ValueError):
+                    inside = fpath.relative_to(search_root).as_posix()
+                    if wanted and not any(_search_takes(inside, item) for item in wanted):
                         continue
-        return "\n".join(hits) if hits else "(no matches)"
+                    if any(_search_takes(inside, item) for item in unwanted):
+                        continue
+                    if time.monotonic() > deadline:
+                        hits.append(
+                            f"... (INCOMPLETE: the time limit ended the search after {read} files. "
+                            "Use a glob to search fewer files.)"
+                        )
+                        return "\n".join(hits)
+                    try:
+                        data = fpath.read_bytes()
+                    except OSError:
+                        unreadable += 1
+                        continue
+                    if b"\0" in data[:8192]:
+                        continue
+                    read += 1
+                    # Not splitlines(): read_file counts the same lines.
+                    for i, line in enumerate(data.decode("utf-8", "ignore").split("\n"), 1):
+                        found = pattern.search(line.rstrip("\r"))
+                        if not found:
+                            continue
+                        rel = inside if search_root == cwd else fpath.as_posix()
+                        hits.append(f"{rel}:{i}: {_search_excerpt(line, found)}")
+                        if len(hits) >= _SEARCH_HIT_CAP:
+                            hits.append(
+                                "... (INCOMPLETE: hit cap reached, more matches can exist. "
+                                "Use a glob or a narrower query.)"
+                            )
+                            return "\n".join(hits)
+        if hits:
+            return "\n".join(hits)
+        if not read and glob:
+            return (
+                f"error: no text file matches the glob {glob!r}, so nothing was searched. "
+                "This is not proof that the text is absent."
+            )
+        note = f"; {unreadable} could not be read" if unreadable else ""
+        note += f"; folders not searched: {', '.join(sorted(left_out)[:12])}" if left_out else ""
+        return f"(no matches in {read} file{'' if read == 1 else 's'}{note})"
 
     def _tool_graph_search(self, args: dict, cwd: Path, task: Task) -> str:
         query = str(args.get("query", "")).strip()
@@ -2630,7 +2664,10 @@ class AgenticAdapter(FullEditWorkerAdapter):
         )
         if not result.get("ok"):
             return f"error: codegraph unavailable ({result.get('error') or result.get('stderr') or 'unknown'})"
-        return str(result.get("stdout") or "(no matches)")
+        return str(
+            result.get("stdout")
+            or "(no matches in the symbol index; confirm with search_code before you report absence)"
+        )
 
     def _tool_graph_context(self, args: dict, cwd: Path, task: Task) -> str:
         query = str(args.get("task", "")).strip()
@@ -3253,6 +3290,64 @@ def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
     elif isinstance(criteria_raw, dict):
         criteria.append(dict(criteria_raw))
     return normalized, criteria
+
+
+def _search_globs(glob: str, root: Path) -> "tuple[list[str], list[str]]":
+    """The wanted and the unwanted patterns of a search glob, relative to ``root``.
+
+    Models write ``*.{ts,tsx}``, ``*.py,*.pyi``, ``./tests/**`` and absolute paths.
+    """
+    pending, plain = [glob.replace("\\", "/")], []
+    while pending and len(plain) < 200:
+        text = pending.pop(0)
+        group = re.search(r"\{([^{}]*)\}", text)
+        if group:
+            pending[:0] = [text[:group.start()] + part + text[group.end():] for part in group.group(1).split(",")]
+        else:
+            plain += text.split(",")
+    wanted: list[str] = []
+    unwanted: list[str] = []
+    bases = {path.as_posix().rstrip("/") + "/" for path in (root, root.resolve())}
+    for item in plain:
+        item = item.strip()
+        target = unwanted if item.startswith("!") else wanted
+        item = item.lstrip("!")
+        if not item:
+            continue
+        for base in bases:
+            if (item.rstrip("/") + "/").startswith(base):
+                item = item[len(base):]
+                break
+        while item.startswith("./"):
+            item = item[2:]
+        target.append("**" if item in ("", ".") else item)
+    return wanted, unwanted
+
+
+def _search_takes(path: str, glob: str) -> bool:
+    """A glob with no slash names files or a folder, as in ripgrep. Else it is a path."""
+    folder = glob.rstrip("/")
+    # A folder name can have brackets: app/[id]/page.tsx.
+    if path.startswith(folder + "/") or path_in_scope(path, [glob, glob.replace("[", "[[]")]):
+        return True
+    return "/" not in glob and fnmatch.fnmatch(path.rsplit("/", 1)[-1], glob)
+
+
+def _search_skips(folder: Path) -> bool:
+    """Generated folders: known names, a virtual environment, a marked cache."""
+    return (
+        folder.name in _SEARCH_SKIP_DIRS
+        or (folder / "pyvenv.cfg").is_file()
+        or (folder / "CACHEDIR.TAG").is_file()
+    )
+
+
+def _search_excerpt(line: str, found: "re.Match[str]") -> str:
+    """The line, or the part around the match of a very long line."""
+    if found.end() <= _SEARCH_LINE_CHARS:
+        return line.strip()[:_SEARCH_LINE_CHARS]
+    start = max(0, found.start() - 60)
+    return "..." + line[start:start + _SEARCH_LINE_CHARS].strip()
 
 
 def _items_to_artifacts(task: Task, worker_id: str, items: list[dict]) -> list[Artifact]:
