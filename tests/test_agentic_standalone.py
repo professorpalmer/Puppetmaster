@@ -493,6 +493,10 @@ class AgenticToolTests(unittest.TestCase):
         for glob in ("tests/**/*.py", "tests/", "tests", "./tests/**", "test_*.py", "**/test_*.py",
                      "tests/**/*.{py,pyi}", f"{self.cwd}/tests/**/*.py", f"{self.cwd.resolve()}/tests", "*.py,!build,"):
             self.assertEqual(found(glob), tests, glob)
+        # A name with no slash is a file or a folder at any depth.
+        self.assertEqual(found("unit"), tests[1:])
+        self.assertEqual(found("{tests/{unit,none},{none}}/*.py"), tests[1:])
+        self.assertEqual(found("*.py,! unit,!build"), tests[:1])
         self.assertEqual(found("app/[id]/*.tsx"), ["app/[id]/page.tsx"])
         self.assertEqual(found("build/*.py"), ["build/made.py"])
         self.assertEqual(found(""), ["notes.md", "app/[id]/page.tsx", *tests])
@@ -503,6 +507,12 @@ class AgenticToolTests(unittest.TestCase):
         self.assertTrue(reply(query="absent", glob="tests/**").startswith("(no matches in 2 files"))
         self.assertIn("not searched: build, env", reply(query="absent"))
         self.assertIn("nothing was searched", reply(query="call_me", glob="test/**/*.py"))
+        self.assertIn("alternatives", reply(query="call_me", glob="{a,b}" * 12))
+        # The same lines as read_file: no byte order mark, no line after the last line end.
+        (self.cwd / "bom.txt").write_bytes(b"\xef\xbb\xbffirst\r\nNEEDLE" + b"z" * 300 + b"\r\n")
+        self.assertEqual(reply(query="^first$", glob="bom.txt"), "bom.txt:1: first")
+        self.assertEqual(reply(query="^$", glob="bom.txt").split(" in ")[0], "(no matches")
+        self.assertTrue(reply(query="NEEDLEz+", glob="bom.txt").startswith("bom.txt:2: NEEDLE"))
 
     def test_search_code_reads_each_file_of_a_large_tree(self) -> None:
         for number in range(450):

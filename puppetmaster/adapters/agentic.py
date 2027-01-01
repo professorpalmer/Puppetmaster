@@ -1982,8 +1982,8 @@ class AgenticAdapter(FullEditWorkerAdapter):
         )
         if hashline_enabled():
             read_file_desc = (
-                "Read a UTF-8 text file within the workspace. Returns `[path#TAG]` "
-                "plus `N:line` rows — use that TAG with `apply_hashline` or "
+                "Read a UTF-8 text file within the workspace or an operator extra-read root. "
+                "Returns `[path#TAG]` plus `N:line` rows — use that TAG with `apply_hashline` or "
                 "`edit_file.expected_tag` for safe mutations."
             )
         tools = [
@@ -2522,9 +2522,8 @@ class AgenticAdapter(FullEditWorkerAdapter):
         if _looks_binary(path):
             return "error: refusing to read an apparent binary file as text"
         text = self._read_text_cached(path)
-        # Not splitlines(): a form feed is no line for the hashline tags.
         text = text.removeprefix("\ufeff")  # The tags count no byte order mark.
-        lines = text.removesuffix("\n").split("\n") if text else []
+        lines = _text_lines(text)
         start = max(1, int(args["start_line"])) if args.get("start_line") else 1
         limit = max(1, int(args["limit"])) if args.get("limit") else len(lines)
         chunk = lines[start - 1:start - 1 + limit]
@@ -2629,8 +2628,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                     if b"\0" in data[:8192]:
                         continue
                     read += 1
-                    # Not splitlines(): read_file counts the same lines.
-                    for i, line in enumerate(data.decode("utf-8", "ignore").split("\n"), 1):
+                    for i, line in enumerate(_text_lines(data.decode("utf-8", "ignore")), 1):
                         found = pattern.search(line.rstrip("\r"))
                         if not found:
                             continue
@@ -3292,26 +3290,44 @@ def _coerce_submit_findings(args: object) -> tuple[list[dict], list[dict]]:
     return normalized, criteria
 
 
+def _text_lines(text: str) -> "list[str]":
+    """The lines as read_file, search_code and the hashline tags count them.
+
+    Not splitlines(): a form feed is no line. A byte order mark is no text.
+    """
+    text = text.removeprefix("\ufeff")
+    return text.removesuffix("\n").split("\n") if text else []
+
+
 def _search_globs(glob: str, root: Path) -> "tuple[list[str], list[str]]":
     """The wanted and the unwanted patterns of a search glob, relative to ``root``.
 
     Models write ``*.{ts,tsx}``, ``*.py,*.pyi``, ``./tests/**`` and absolute paths.
     """
-    pending, plain = [glob.replace("\\", "/")], []
-    while pending and len(plain) < 200:
-        text = pending.pop(0)
-        group = re.search(r"\{([^{}]*)\}", text)
-        if group:
-            pending[:0] = [text[:group.start()] + part + text[group.end():] for part in group.group(1).split(",")]
-        else:
-            plain += text.split(",")
+    plain = [glob.replace("\\", "/")]
+    while True:
+        grown: list[str] = []
+        for text in plain:
+            group = re.search(r"\{([^{}]*)\}", text)
+            if group:
+                grown += [text[:group.start()] + part + text[group.end():] for part in group.group(1).split(",")]
+            else:
+                grown.append(text)
+        if len(grown) > 1000:
+            raise ValueError("the glob has more than 1000 alternatives; use a simpler one")
+        # Groups in groups give the same pattern more than once.
+        grown = list(dict.fromkeys(grown))
+        if grown == plain:
+            break
+        plain = grown
+    plain = [item for text in plain for item in text.split(",")]
     wanted: list[str] = []
     unwanted: list[str] = []
     bases = {path.as_posix().rstrip("/") + "/" for path in (root, root.resolve())}
     for item in plain:
         item = item.strip()
         target = unwanted if item.startswith("!") else wanted
-        item = item.lstrip("!")
+        item = item.lstrip("! ")
         if not item:
             continue
         for base in bases:
@@ -3325,12 +3341,18 @@ def _search_globs(glob: str, root: Path) -> "tuple[list[str], list[str]]":
 
 
 def _search_takes(path: str, glob: str) -> bool:
-    """A glob with no slash names files or a folder, as in ripgrep. Else it is a path."""
-    folder = glob.rstrip("/")
+    """A glob with no slash inside names a file or a folder at any depth, as in ripgrep.
+
+    Each other glob is a path from the root of the search.
+    """
+    name = glob.rstrip("/")
     # A folder name can have brackets: app/[id]/page.tsx.
-    if path.startswith(folder + "/") or path_in_scope(path, [glob, glob.replace("[", "[[]")]):
-        return True
-    return "/" not in glob and fnmatch.fnmatch(path.rsplit("/", 1)[-1], glob)
+    literal = name.replace("[", "[[]")
+    if "/" in name:
+        return path.startswith(name + "/") or path_in_scope(path, [glob, literal])
+    parts = path.split("/")
+    folders = parts[:-1] if glob.endswith("/") else parts
+    return any(fnmatch.fnmatch(part, name) or fnmatch.fnmatch(part, literal) for part in folders)
 
 
 def _search_skips(folder: Path) -> bool:
@@ -3347,7 +3369,7 @@ def _search_excerpt(line: str, found: "re.Match[str]") -> str:
     if found.end() <= _SEARCH_LINE_CHARS:
         return line.strip()[:_SEARCH_LINE_CHARS]
     start = max(0, found.start() - 60)
-    return "..." + line[start:start + _SEARCH_LINE_CHARS].strip()
+    return ("..." if start else "") + line[start:start + _SEARCH_LINE_CHARS].strip()
 
 
 def _items_to_artifacts(task: Task, worker_id: str, items: list[dict]) -> list[Artifact]:

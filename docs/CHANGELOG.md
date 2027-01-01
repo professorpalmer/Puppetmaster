@@ -1,3 +1,13 @@
+## v1.61.1 — 2027-01-01
+
+**A worker that searches code no longer reports "no matches" when it did not look.**
+
+- `search_code` compared a glob with the file name only. A glob with a folder, such as `tests/**/*.py`, matched no file, and the worker read "(no matches)". In one real swarm, a worker then missed the only real call of a function. A glob is now a name, a path, a folder, a list with commas or braces, or `!` for what to leave out. A name with no slash is found at any depth.
+- When a glob matches no file, the worker reads an error that says that nothing was searched. Before, this looked like proof that the text is absent.
+- The search stopped after 400 files and did not say so. It now reads each text file. A search that reaches its time limit (15 seconds) or 60 hits says INCOMPLETE. A search with no hit names the number of files and the folders that it left out.
+- Line numbers are the same as in `read_file`. A long line shows the part with the hit.
+- Findings of a worker now say `usage_known: true` when the tokens of the run were measured. Before, each finding said `false`.
+
 ## v1.61.0 — 2026-12-29
 
 **Research workers look in different places, so a large swarm does not bring back the same common answers.**

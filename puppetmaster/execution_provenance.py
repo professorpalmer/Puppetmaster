@@ -362,8 +362,9 @@ def share_usage_known(artifacts: list) -> list:
     """
     measured = any(
         artifact.type == ArtifactType.VERIFICATION
-        and _coerce_nonneg_int((artifact.payload or {}).get("tokens_in")) is not None
+        and _coerce_nonneg_int((artifact.payload or {}).get(key)) is not None
         for artifact in artifacts
+        for key in ("tokens_in", "tokens_out")
     )
     if not measured:
         return artifacts

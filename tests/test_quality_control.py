@@ -242,7 +242,7 @@ class ExecutionProvenanceTests(unittest.TestCase):
 
         # The receipt of the same run has the tokens, so the claim says "known"
         # and copies no number.
-        receipt = replace(art, type=ArtifactType.VERIFICATION, payload={"check": "c", "result": "passed", "tokens_in": 7})
+        receipt = replace(art, type=ArtifactType.VERIFICATION, payload={"check": "c", "result": "passed", "tokens_out": 7})
         claim = stamp_execution_provenance(share_usage_known([receipt, art])[1], task=task)
         self.assertTrue(claim.payload[PROVENANCE_KEY]["usage_known"])
         self.assertNotIn("tokens_in", claim.payload[PROVENANCE_KEY])
