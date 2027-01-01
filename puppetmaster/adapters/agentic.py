@@ -53,6 +53,7 @@ from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
+from puppetmaster import small_browser
 from puppetmaster.codegraph import (
     codegraph_context,
     codegraph_query,
@@ -293,21 +294,21 @@ _PROVIDER_ENV_HINTS = {
 # It is intentionally narrow -- it blocks the obviously-irreversible, not merely
 # "risky" -- so it never gets in the way of a legitimate `pytest` / `npm test`.
 # Where a program name stands in a command line, so that `pytest -k shutdown` is no shutdown.
-_PROGRAM = (r"(?:^|[;&|(`\n{!]|-c\s+[\"']|\b(?:then|do|else|exec|eval|xargs|env|nohup|time|nice)\s+(?:-\S+\s+)*)"
+_PROGRAM = (r"(?:^|[;&|(`\n{!]|\b(?:\w*sh|su|script)\s[^;&|\n]*?-\w*c\s+[\"']|\b(?:then|do|else|exec|eval|xargs|env|nohup|time|nice)\s+(?:-\S+\s+)*)"
             r"\s*(?:\w+=\S*\s+)*(?:[^\s\"']*/)?")
 _DESTRUCTIVE_COMMAND_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
         # With -r: each absolute path, the home folder, this folder or its parent, and a star.
         r"\brm\b(?=[^;&|\n]*\s(?:-[a-z]*r|--recursive\b))[^;&|\n]*\s[\"']?"
-        r"(?:/|~|\$\{?HOME|\*|\.\.?/?[\"']?\s*(?:$|[;&|\n]))",
+        r"(?:/|~|\$\{?HOME|\.?\*|\.\.?/?[\"']?\s*(?:$|[;&|\n]))",
         # With -f: the home folder, and all files of a folder. One named file is fine.
-        r"\brm\b(?=[^;&|\n]*\s(?:-[a-z]*f|--force\b))[^;&|\n]*\s[\"']?(?:~|\$\{?HOME|(?:[^\s\"']*/)?\*[\"']?(?:\s|$|[;&|]))",
+        r"\brm\b(?=[^;&|\n]*\s(?:-[a-z]*f|--force\b))[^;&|\n]*\s[\"']?(?:~|\$\{?HOME|(?:[^\s\"']*/)?\.?\*[\"']?(?:\s|$|[;&|]))",
         r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",  # fork bomb
-        r"\bmkfs\b",
+        _PROGRAM + r"mkfs\b",
         r"\bdd\b[^\n]*\bof=/dev/",
         r">\s*/dev/(sd|nvme|disk|hd)",
-        r"\bgit\s+push\b[^\n]*(--force\b|\s-f\b)",
+        r"\bgit\s+push\b[^;&|\n]*\s(?:--force\b|-[a-z]*f[a-z]*(?:\s|$|[;&|])|\+\S)",
         r"\bgit\s+reset\s+--hard\b[^\n]*\borigin/",
         _PROGRAM + r"(shutdown|reboot|halt|poweroff)\b",
         r"\bchmod\s+-R\s+0*777\s+/",
@@ -2107,7 +2108,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
                              "start": {"type": "integer", "description": "the character to start at, to read on in "
                                                                          "a long text; default 0"}}, ["url"]))
         if self._browser_enabled(task):
-            tools.append(fn("browser_navigate", "Open a URL in a real Chrome browser (headed when PM_BROWSER_HEADED=1). Call browser_snapshot next to see clickable elements.",
+            tools.append(fn("browser_navigate", "Open a URL in a real browser (a visible Chrome when PM_BROWSER_HEADED=1). Call browser_snapshot next to see clickable elements.",
                             {"url": {"type": "string"}}, ["url"]))
             tools.append(fn("browser_snapshot", "Return the current page's interactable elements with @e1-style refs. Snapshot before clicking/typing so you have fresh refs.",
                             {}, []))
@@ -2784,13 +2785,17 @@ class AgenticAdapter(FullEditWorkerAdapter):
                 "(git show / log / status / diff / rev-parse / …). "
                 "Mutating git and non-git shell commands are refused."
             )
-        blocked = _destructive_command_match(command)
+        # A git command that only reads gets no shell, so a word in its arguments does nothing.
+        blocked = _destructive_command_match(command) if argv is None else None
         if blocked is not None:
             return (
                 "error: refusing to run a potentially destructive command "
                 f"(matched guardrail: {blocked}). Narrow the command to a "
                 "specific, reversible action."
             )
+        note = ""
+        if argv is None:
+            command, note = small_browser.for_command(command)
         # The read-only check read the arguments, so no shell reads them again.
         returncode, stdout, stderr, interrupted = _run_owned_shell(
             argv or command, cwd, _TERMINAL_TIMEOUT_SECONDS)
@@ -2799,7 +2804,7 @@ class AgenticAdapter(FullEditWorkerAdapter):
         if interrupted == "cancelled":
             return "error: command cancelled"
         out = stdout + (("\n[stderr]\n" + stderr) if stderr else "")
-        return f"exit={returncode}\n{out}"
+        return f"exit={returncode}\n{out}" + (f"\n{note}" if note else "")
 
     def _model_facing_tool_result(
         self,

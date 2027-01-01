@@ -116,6 +116,7 @@ class BrowserChromeTeardownTests(unittest.TestCase):
             return None
 
         env = {k: v for k, v in os.environ.items() if not k.startswith("PM_BROWSER_")}
+        env["PM_BROWSER_SMALL"] = "0"
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(b, "_find_chrome", return_value="/bin/chrome"), \
                 mock.patch.object(b, "_profile_dir_for_launch", return_value=(tmp, True)), \
@@ -138,7 +139,7 @@ class BrowserChromeTeardownTests(unittest.TestCase):
         s = b._Session()
         s.profile_dir = td
         s.owns_profile = True
-        s.owns_proc = False
+        s.owns_proc, s.shared = True, False
         with mock.patch.object(b.shutil, "rmtree", side_effect=OSError("busy")), \
                 self.assertLogs("puppetmaster.browser_cdp", level="WARNING") as logs:
             s.shutdown()

@@ -1,3 +1,13 @@
+## v1.62.0 — 2027-01-01
+
+**Workers use a small browser with no window. Chrome no longer shows in the Dock.**
+
+- The browser tools of a worker use `chrome-headless-shell`, the browser from Google that has no window. It downloads one time (about 110 MB) to `~/.puppetmaster/browser`, and its SHA-256 is checked. Chrome still opens when a person must sign in to a site, and a profile that Chrome made still opens in Chrome. `PM_BROWSER_SMALL=0` turns the small browser off. `PM_BROWSER_CHROME` names your own.
+- On a Mac, a shell command of an agentic worker that starts Chrome with `--headless` runs with the small browser. The output of the command says so. A Chrome start with a window does not change.
+- A worker that uses its own browser now stops it at the end. A browser that starts and gives no page is stopped too, and its temporary profile is removed.
+- `PM_BROWSER_ATTACH_ONLY` never starts a browser, also with no port set.
+- The guard against destructive commands reads the command more exactly. It now refuses a force push in each form (`-fu`, `+main`) and `rm -rf .*`. It no longer refuses `grep -c 'shutdown' log.txt`, `echo mkfs`, or a read-only git command that searches for such a word.
+
 ## v1.61.1 — 2027-01-01
 
 **A worker that searches code no longer reports "no matches" when it did not look.**
