@@ -95,6 +95,7 @@ class SmallBrowserTest(unittest.TestCase):
             os.environ.pop("PM_BROWSER_CDP_PORT", None)
             with mock.patch.dict(os.environ, env), \
                     mock.patch.object(s, "ready", return_value="/small"), \
+                    mock.patch.object(browser_cdp, "_find_chrome", return_value="/chrome"), \
                     mock.patch.object(browser_cdp, "_wait_for_page_ws", side_effect=lambda port, sec: "ws" if sec == 20 else None), \
                     mock.patch.object(browser_cdp, "_WS", return_value=Socket()), \
                     mock.patch.object(session, "_cmd"), \
@@ -129,6 +130,7 @@ class SmallBrowserTest(unittest.TestCase):
             self.assertIn("PM_BROWSER_CDP_PORT", session.ensure())
             self.assertEqual(stop.call_count, 2)
 
+    @unittest.skipIf(os.name == "nt", "a Mac path has no backslash")
     def test_a_typed_chrome_command_uses_it_on_a_mac(self):
         small = "/home/me/.puppetmaster/browser/%s/chrome" % s.VERSION
         found = "/home/me/.puppetmaster/browser/%s/%s" % (s.VERSION, s._inside("mac-arm64").as_posix())
