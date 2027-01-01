@@ -153,6 +153,8 @@ class SmallBrowserTest(unittest.TestCase):
                 '"$HOME%s" --headless x' % CHROME,
                 '"%s Helper" --headless x' % CHROME,
                 'C="%s"; "$C" --headless x; "$C" https://a.example' % CHROME,
+                "google-chrome x  # not --headless",
+                'google-chrome "--headless x"',
                 "ls /tmp/google-chrome --headless",
                 "my-tool --profile=google-chrome --headless",
             ):

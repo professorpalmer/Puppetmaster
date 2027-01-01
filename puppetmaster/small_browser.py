@@ -159,8 +159,8 @@ _HEREDOC = re.compile(r"<<-?\s*[\"'\\]?[A-Za-z_]")
 
 # Text that the shell reads as one piece: quotes, an escaped character, and another command in $( ) or ` `.
 _PIECE = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|\$?\((?:[^()]|\([^()]*\))*\)|`[^`]*`)"""
-# The rest of one command, with redirections such as 2>&1.
-_ARGUMENTS = re.compile(r"""(?:[^\n;|&"'\\<>()`]|%s|[<>]&?\|?|&>)*""" % _PIECE, re.DOTALL)
+# The rest of one command, with redirections such as 2>&1, up to a comment.
+_ARGUMENTS = re.compile(r"""(?:[^\n;|&"'\\<>()`#]|(?<!\s)#|%s|[<>]&?\|?|&>)*""" % _PIECE, re.DOTALL)
 _HEADLESS = re.compile(r"(?:^|\s)--headless(?:=\w+)?(?=[\s<>&]|$)")
 
 
@@ -168,7 +168,7 @@ def _no_window(command: str, at: int) -> bool:
     """Does the program that stands before ``at`` get ``--headless``?"""
     def plain(piece: "re.Match[str]") -> str:
         text = piece[0]
-        return text[1:-1] if text[1:11] == "--headless" else "" if text == "\\\n" else "_"
+        return text[1:-1] if re.fullmatch(r"--headless(?:=\w+)?", text[1:-1]) else "" if text == "\\\n" else "_"
 
     return bool(_HEADLESS.search(re.sub(_PIECE, plain, _ARGUMENTS.match(command, at)[0], flags=re.DOTALL)))
 
