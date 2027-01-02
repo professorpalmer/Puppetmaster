@@ -671,6 +671,27 @@ class ReviewFixTests(Base):
         self.assertIn('["state"]["item"]["regions"]', run.reason)
         self.assertEqual(spawned, [])
 
+    def test_a_host_program_runs_the_shell_commands(self):
+        command = 'echo "a  b" && exit 3'
+        code = "import os, sys; print('host', os.getcwd() == sys.argv[1], sys.argv[-1]); sys.exit(4)"
+        host = json.dumps([sys.executable, "-c", code, os.path.realpath(self.work)])
+
+        def walked(program):
+            run = flow.new_run(self.state, graph([{"id": "step", "kind": "shell", "command": command}]), cwd=str(self.work))
+            with patch.dict(os.environ, {"PUPPETMASTER_FLOW_SHELL": program}):
+                return flow.walk(self.state, run.run_id, execute=JobNodeExecutor(self.state))
+
+        run = walked(host)
+        self.assertEqual((run.steps[0]["error"], run.outputs["step"].strip()), ("exit 4", f"host True {command}"))
+        self.assertIn("JSON list", walked("sh -c").reason)
+
+    def test_a_short_time_limit_is_named_exactly(self):
+        command = f'"{sys.executable}" -c "import time;time.sleep(60)"'
+        g = graph([{"id": "slow", "kind": "shell", "command": command, "timeoutMs": 300}])
+        run = flow.new_run(self.state, g, cwd=str(self.work))
+        finished = flow.walk(self.state, run.run_id, execute=JobNodeExecutor(self.state))
+        self.assertEqual(finished.steps[0]["error"], "timed out after 0.3s")
+
     def test_cut_kills_a_shell_command_and_takes_the_fail_edge(self):
         g = graph([{"id": "slow", "kind": "shell", "command": f'"{sys.executable}" -c "import time;time.sleep(60)"'},
                    {"id": "after", "kind": "set", "values": {"routed": "yes"}}],
