@@ -2300,7 +2300,7 @@ class JobNodeExecutor:
             deadline = time.monotonic() + timeout
             interrupted = None
             while process.poll() is None:
-                interrupted = (f"timed out after {timeout:.0f}s" if time.monotonic() >= deadline
+                interrupted = (f"timed out after {timeout:g}s" if time.monotonic() >= deadline
                                else _interruption(self.state_dir, run))
                 if interrupted:
                     if not _kill_tree(process.pid):
