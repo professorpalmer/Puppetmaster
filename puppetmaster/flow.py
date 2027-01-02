@@ -2268,7 +2268,7 @@ class JobNodeExecutor:
         """
         from puppetmaster.fs_permissions import write_private_text
 
-        command = render(node["command"], run, prev, shell=True)
+        command, by_shell = _step_command(render(node["command"], run, prev, shell=True))
         cwd = run.graph["cwd"]
         if node.get("cwd"):
             cwd = str((Path(run.graph["cwd"]) / render(node["cwd"], run, prev, shell=True)).resolve())
@@ -2288,7 +2288,7 @@ class JobNodeExecutor:
         }, default=str))
         log = directory / f"{stem}.log"
         env = {**os.environ, "PM_FLOW_CONTEXT": str(context), "PM_FLOW_RUN_ID": run.run_id}
-        kwargs: dict[str, Any] = {"shell": True, "cwd": cwd, "env": env, "stdin": subprocess.DEVNULL}
+        kwargs: dict[str, Any] = {"shell": by_shell, "cwd": cwd, "env": env, "stdin": subprocess.DEVNULL}
         if os.name == "nt":
             kwargs["creationflags"] = 0x00000200  # NEW_PROCESS_GROUP
         else:
@@ -2344,6 +2344,25 @@ class JobNodeExecutor:
                 return interrupted
             time.sleep(0.5)
         return None
+
+
+def _step_command(command: str) -> tuple[Any, bool]:
+    """What to start for a shell node, and if the shell of the system starts it.
+
+    ``PUPPETMASTER_FLOW_SHELL`` names a program of the host: a JSON list of words. It gets the
+    command as its last word and runs it, for example with a check before each delete. A value
+    that is no such list ends the run: without that program, the step has no check.
+    """
+    named = os.environ.get("PUPPETMASTER_FLOW_SHELL")
+    if not named:
+        return command, True
+    try:
+        program = json.loads(named)
+    except ValueError:
+        program = None
+    if not isinstance(program, list) or not program or not all(isinstance(word, str) and word for word in program):
+        raise GraphError("PUPPETMASTER_FLOW_SHELL must be a JSON list of words, such as [\"/path/to/program\"]")
+    return [*program, command], False
 
 
 class _InflightWatch:

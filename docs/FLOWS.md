@@ -631,6 +631,12 @@ a resumed walker kills the command the dead walker left running (when the pid
 still names that command) and runs it again. A pid that now names another
 process is left alone.
 
+A host can run each shell command through its own program, for example to check
+it first. Set `PUPPETMASTER_FLOW_SHELL` in the environment of the walker to a
+JSON list of words, such as `["/path/to/program", "--step"]`. The program gets
+the command as its last word, in the folder of the step, and its exit code is
+the result of the step. A value that is no such list ends the run.
+
 ### Event log and run history
 
 Each run writes `events.jsonl` next to its `run.json`. The log is for people

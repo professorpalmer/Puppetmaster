@@ -1,3 +1,9 @@
+## v1.63.0 — 2027-01-02
+
+**A host can check each shell command of a flow before it runs.**
+
+- `PUPPETMASTER_FLOW_SHELL` names a program of the host, as a JSON list of words. Each shell step then starts that program in the folder of the step, with the command as its last word, and uses its exit code. Marionette uses it to stop a step that would delete the whole project or the home folder. With no such variable, a step runs as before.
+
 ## v1.62.0 — 2027-01-01
 
 **Workers use a small browser with no window. Chrome no longer shows in the Dock.**
